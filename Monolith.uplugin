@@ -1,7 +1,7 @@
 {
 	"FileVersion": 3,
 	"Version": 1,
-	"VersionName": "0.7.0",
+	"VersionName": "0.8.0",
 	"FriendlyName": "Monolith",
 	"Description": "Unified Unreal Engine MCP server consolidating 9 domains into one plugin — Blueprints, Materials, Animation, Niagara, Editor, Config, Project Index, and Engine Source intelligence.",
 	"Category": "Editor",
@@ -12,7 +12,7 @@
 	"CanContainContent": false,
 	"IsBetaVersion": true,
 	"IsExperimentalVersion": false,
-	"Installed": false,
+	"Installed": true,
 	"EnabledByDefault": true,
 	"Plugins": [
 		{
@@ -25,6 +25,14 @@
 		},
 		{
 			"Name": "EnhancedInput",
+			"Enabled": true
+		},
+		{
+			"Name": "EditorScriptingUtilities",
+			"Enabled": true
+		},
+		{
+			"Name": "PoseSearch",
 			"Enabled": true
 		}
 	],

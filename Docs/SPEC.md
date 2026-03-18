@@ -12,13 +12,13 @@
 
 ## 1. Overview
 
-Monolith is a unified Unreal Engine editor plugin that consolidates 9 separate MCP (Model Context Protocol) servers and 4 C++ plugins into a single plugin with an embedded HTTP MCP server. It reduces ~219 individual tools down to 12 MCP tools (172 total actions), cutting AI assistant context consumption by ~95%.
+Monolith is a unified Unreal Engine editor plugin that consolidates 9 separate MCP (Model Context Protocol) servers and 4 C++ plugins into a single plugin with an embedded HTTP MCP server. It reduces ~220 individual tools down to 12 MCP tools (220 total actions), cutting AI assistant context consumption by ~95%.
 
 ### What It Replaces
 
 | Original Server/Plugin | Actions | Replaced By |
 |------------------------|---------|-------------|
-| unreal-blueprint-mcp + BlueprintReader | 6 | MonolithBlueprint |
+| unreal-blueprint-mcp + BlueprintReader | 46 | MonolithBlueprint |
 | unreal-material-mcp + MaterialMCPReader | 46 | MonolithMaterial |
 | unreal-animation-mcp + AnimationMCPReader | 62 | MonolithAnimation (62 actions) |
 | unreal-niagara-mcp + NiagaraMCPBridge | 70 | MonolithNiagara |
@@ -35,14 +35,14 @@ Monolith is a unified Unreal Engine editor plugin that consolidates 9 separate M
 ```
 Monolith.uplugin
   MonolithCore          — HTTP server, tool registry, discovery, settings, auto-updater
-  MonolithBlueprint     — Blueprint graph reading (6 actions)
+  MonolithBlueprint     — Blueprint inspection, variable/component/graph CRUD, node operations, compile (46 actions)
   MonolithMaterial      — Material inspection + graph editing + CRUD (25 actions)
   MonolithAnimation     — Animation sequences, montages, ABPs, curves, notifies, skeletons, PoseSearch (62 actions)
-  MonolithNiagara       — Niagara particle systems (41 actions)
+  MonolithNiagara       — Niagara particle systems, HLSL module/function creation (47 actions)
   MonolithEditor        — Build triggers, live compile, log capture, compile output, crash context (13 actions)
   MonolithConfig        — Config/INI resolution and search (6 actions)
   MonolithIndex         — SQLite FTS5 deep project indexer, 14 internal indexers (5 MCP actions)
-  MonolithSource        — Engine source + API lookup (10 actions)
+  MonolithSource        — Engine source + API lookup (11 actions)
 ```
 
 ### Discovery/Dispatch Pattern
@@ -84,8 +84,8 @@ All domain modules register actions with `FMonolithToolRegistry` (central single
 | Class | Responsibility |
 |-------|---------------|
 | `FMonolithCoreModule` | IModuleInterface. Starts HTTP server, registers core tools, owns `TUniquePtr<FMonolithHttpServer>` |
-| `FMonolithHttpServer` | Embedded MCP HTTP server. JSON-RPC 2.0 dispatch over HTTP. Fully stateless (no session tracking) |
-| `FMonolithToolRegistry` | Central singleton action registry. `TMap<FString, FRegisteredAction>` keyed by "namespace.action". Thread-safe — releases lock before executing handlers |
+| `FMonolithHttpServer` | Embedded MCP HTTP server. JSON-RPC 2.0 dispatch over HTTP. Fully stateless (no session tracking). `tools/list` response embeds per-action param schemas in the `params` property description (`*name(type)` format, `*` = required) so AI clients see param names without calling `monolith_discover` first |
+| `FMonolithToolRegistry` | Central singleton action registry. `TMap<FString, FRegisteredAction>` keyed by "namespace.action". Thread-safe — releases lock before executing handlers. Validates required params from schema before dispatch (skips `asset_path` — `GetAssetPath()` handles aliases itself). Returns descriptive error listing missing + provided keys |
 | `FMonolithJsonUtils` | Static JSON-RPC 2.0 helpers. Standard error codes (-32700 through -32603). Declares `LogMonolith` category |
 | `FMonolithAssetUtils` | Asset loading with 4-tier fallback: StaticLoadObject(resolved) -> PackageName.ObjectName -> FindObject+_C suffix -> ForEachObjectWithPackage |
 | `UMonolithSettings` | UDeveloperSettings (config=Monolith). ServerPort, bAutoUpdateEnabled, DatabasePathOverride, EngineSourceDBPathOverride, EngineSourcePath, 8 module enable toggles (functional — checked at registration time), LogVerbosity. Settings UI customized via `FMonolithSettingsCustomization` (IDetailCustomization) with re-index buttons for project and source databases |
@@ -111,12 +111,13 @@ All domain modules register actions with `FMonolithToolRegistry` (central single
 
 | Class | Responsibility |
 |-------|---------------|
-| `FMonolithBlueprintModule` | Registers 6 blueprint actions |
+| `FMonolithBlueprintModule` | Registers 47 blueprint actions |
 | `FMonolithBlueprintActions` | Static handlers. Uses `FMonolithAssetUtils::LoadAssetByPath<UBlueprint>` |
 | `MonolithBlueprintInternal` | Helpers: AddGraphArray, FindGraphByName, PinTypeToString, SerializePin/Node, TraceExecFlow, FindEntryNode |
 
-#### Actions (6 — namespace: "blueprint")
+#### Actions (47 — namespace: "blueprint")
 
+**Read Actions (13)**
 | Action | Params | Description |
 |--------|--------|-------------|
 | `list_graphs` | `asset_path` | List all graphs with name/type/node_count. Graph types: event_graph, function, macro, delegate_signature |
@@ -125,6 +126,66 @@ All domain modules register actions with `FMonolithToolRegistry` (central single
 | `get_variables` | `asset_path` | All NewVariables: name, type (with container prefix), default (from CDO), category, flags (editable, read_only, expose_on_spawn, replicated, transient) |
 | `get_execution_flow` | `asset_path`, `entry_point` | Linearized exec trace from entry point. Handles branching (multiple exec outputs). MaxDepth=100 |
 | `search_nodes` | `asset_path`, `query` | Case-insensitive search by title, class name, or function name |
+| `get_components` | `asset_path` | List all components in the component hierarchy |
+| `get_component_details` | `asset_path`, `component_name` | Full property reflection for a named component |
+| `get_functions` | `asset_path` | List all functions with signatures, access, and purity flags |
+| `get_event_dispatchers` | `asset_path` | List all event dispatchers with parameter signatures |
+| `get_parent_class` | `asset_path` | Return the parent class of the Blueprint |
+| `get_interfaces` | `asset_path` | List all implemented interfaces |
+| `get_construction_script` | `asset_path` | Get the construction script graph |
+
+**Variable CRUD (7)**
+| Action | Params | Description |
+|--------|--------|-------------|
+| `add_variable` | `asset_path`, `variable_name`, `variable_type` | Add a new variable to the Blueprint |
+| `remove_variable` | `asset_path`, `variable_name` | Remove a variable by name |
+| `rename_variable` | `asset_path`, `old_name`, `new_name` | Rename a variable |
+| `set_variable_type` | `asset_path`, `variable_name`, `variable_type` | Change a variable's type |
+| `set_variable_defaults` | `asset_path`, `variable_name`, `default_value` | Set a variable's default value |
+| `add_local_variable` | `asset_path`, `function_name`, `variable_name`, `variable_type` | Add a local variable inside a function graph |
+| `remove_local_variable` | `asset_path`, `function_name`, `variable_name` | Remove a local variable from a function graph |
+
+**Component CRUD (6)**
+| Action | Params | Description |
+|--------|--------|-------------|
+| `add_component` | `asset_path`, `component_class`, `component_name` | Add a component to the Blueprint |
+| `remove_component` | `asset_path`, `component_name` | Remove a component by name |
+| `rename_component` | `asset_path`, `old_name`, `new_name` | Rename a component |
+| `reparent_component` | `asset_path`, `component_name`, `new_parent` | Change a component's parent in the hierarchy |
+| `set_component_property` | `asset_path`, `component_name`, `property_name`, `value` | Set a property on a component via reflection |
+| `duplicate_component` | `asset_path`, `component_name`, `new_name` | Duplicate a component with all its settings |
+
+**Graph Management (9)**
+| Action | Params | Description |
+|--------|--------|-------------|
+| `add_function` | `asset_path`, `function_name` | Add a new function graph |
+| `remove_function` | `asset_path`, `function_name` | Remove a function graph |
+| `rename_function` | `asset_path`, `old_name`, `new_name` | Rename a function graph |
+| `add_macro` | `asset_path`, `macro_name` | Add a new macro graph |
+| `add_event_dispatcher` | `asset_path`, `dispatcher_name` | Add a new event dispatcher |
+| `set_function_params` | `asset_path`, `function_name`, `params` | Set input/output parameters on a function |
+| `implement_interface` | `asset_path`, `interface_class` | Add an interface to the Blueprint |
+| `remove_interface` | `asset_path`, `interface_class` | Remove an interface from the Blueprint |
+| `reparent_blueprint` | `asset_path`, `new_parent_class` | Change the Blueprint's parent class |
+
+**Node & Pin Operations (6)**
+| Action | Params | Description |
+|--------|--------|-------------|
+| `add_node` | `asset_path`, `graph_name`, `node_class`, `position` | Add a node to a graph. Accepts common aliases (e.g. `CallFunction`, `VariableGet`) and tries `K2_` prefix fallback for function calls |
+| `remove_node` | `asset_path`, `graph_name`, `node_id` | Remove a node by ID |
+| `connect_pins` | `asset_path`, `graph_name`, `source_node`, `source_pin`, `target_node`, `target_pin` | Connect two pins |
+| `disconnect_pins` | `asset_path`, `graph_name`, `source_node`, `source_pin`, `target_node`, `target_pin` | Disconnect two pins |
+| `set_pin_default` | `asset_path`, `graph_name`, `node_id`, `pin_name`, `default_value` | Set a pin's default value |
+| `set_node_position` | `asset_path`, `graph_name`, `node_id`, `x`, `y` | Set a node's position in the graph |
+
+**Compile & Create (5)**
+| Action | Params | Description |
+|--------|--------|-------------|
+| `compile_blueprint` | `asset_path` | Compile the Blueprint and return errors/warnings |
+| `validate_blueprint` | `asset_path` | Validate Blueprint without full compile — checks for broken references and missing overrides |
+| `create_blueprint` | `save_path`, `parent_class` | Create a new Blueprint asset |
+| `duplicate_blueprint` | `asset_path`, `new_path` | Duplicate a Blueprint asset to a new path |
+| `get_dependencies` | `asset_path` | List all hard and soft asset dependencies |
 
 ---
 
@@ -141,7 +202,7 @@ All domain modules register actions with `FMonolithToolRegistry` (central single
 
 #### Actions (25 — namespace: "material")
 
-**Read Actions (14)**
+**Read Actions (10)**
 | Action | Description |
 |--------|-------------|
 | `get_all_expressions` | Get all expression nodes in a base material |
@@ -153,20 +214,20 @@ All domain modules register actions with `FMonolithToolRegistry` (central single
 | `get_thumbnail` | Return thumbnail as base64 PNG or save to file |
 | `get_layer_info` | Material Layer / Material Layer Blend info |
 | `get_material_parameters` | List all parameter types (scalar, vector, texture, static switch) with values. Works on UMaterial and UMaterialInstanceConstant |
-| `get_compilation_stats` | Sampler count, texture estimates, UV scalars, blend mode, expression count |
+| `get_compilation_stats` | Sampler count, texture estimates, UV scalars, blend mode, expression count, vertex/pixel shader instruction counts (`num_vertex_shader_instructions`, `num_pixel_shader_instructions` via `UMaterialEditingLibrary::GetStatistics`) |
 
-**Write Actions (11)**
+**Write Actions (15)**
 | Action | Description |
 |--------|-------------|
 | `create_material` | Create new UMaterial at path with configurable defaults (blend mode, shading model, material domain) |
 | `create_material_instance` | Create UMaterialInstanceConstant from parent material with optional parameter overrides |
 | `set_material_property` | Set material properties (blend_mode, shading_model, two_sided, etc.) via UMaterialEditingLibrary |
-| `build_material_graph` | Build entire graph from JSON spec in single undo transaction (4 phases: standard nodes, Custom HLSL, wires, output properties) |
-| `disconnect_expression` | Disconnect inputs or outputs on a named expression (supports expr→expr and expr→material property) |
+| `build_material_graph` | Build entire graph from JSON spec in single undo transaction (4 phases: standard nodes, Custom HLSL, wires, output properties). The spec must be passed as `{ "graph_spec": { "nodes": [...], "connections": [...], ... } }` — not as a bare object |
+| `disconnect_expression` | Disconnect inputs or outputs on a named expression (supports expr→expr and expr→material property; supports targeted single-connection disconnection via optional `input_name`/`output_name` params) |
 | `delete_expression` | Delete expression node by name from material graph |
 | `create_custom_hlsl_node` | Create Custom HLSL expression with inputs, outputs, and code |
-| `set_expression_property` | Set properties on expression nodes (e.g., DefaultValue on scalar param) |
-| `connect_expressions` | Wire expression outputs to expression inputs or material property inputs |
+| `set_expression_property` | Set properties on expression nodes (e.g., DefaultValue on scalar param). Calls `PostEditChangeProperty` with the actual `FProperty*` so `MaterialGraph->RebuildGraph()` fires and the editor display updates correctly |
+| `connect_expressions` | Wire expression outputs to expression inputs or material property inputs. Returns blend mode validation warnings (e.g. Opacity on Opaque/Masked, OpacityMask on non-Masked) |
 | `set_instance_parameter` | Set scalar/vector/texture/static switch parameters on material instances |
 | `duplicate_material` | Duplicate material asset to new path |
 | `recompile_material` | Force material recompile |
@@ -313,7 +374,7 @@ All domain modules register actions with `FMonolithToolRegistry` (central single
 
 | Class | Responsibility |
 |-------|---------------|
-| `FMonolithNiagaraModule` | Registers 41 Niagara actions |
+| `FMonolithNiagaraModule` | Registers 47 Niagara actions |
 | `FMonolithNiagaraActions` | Static handlers + extensive private helpers |
 | `MonolithNiagaraHelpers` | 6 reimplemented NiagaraEditor functions (non-exported APIs) |
 
@@ -326,13 +387,19 @@ These exist because Epic's `FNiagaraStackGraphUtilities` functions lack `NIAGARA
 3. `GetModuleIsEnabled` — Module enabled state
 4. `RemoveModuleFromStack` — Module removal
 5. `GetParametersForContext` — System user store params
-6. `GetStackFunctionInputs` — Input pin enumeration (best-effort type reconstruction)
+6. `GetStackFunctionInputs` — Full input enumeration via engine's `FNiagaraStackGraphUtilities::GetStackFunctionInputs` with `FCompileConstantResolver`. Returns all input types (floats, vectors, colors, data interfaces, enums, bools) — not just static switch pins
 
-#### Actions (41 — namespace: "niagara")
+#### Actions (47 — namespace: "niagara")
 
 > **Note:** All Niagara actions accept `asset_path` (preferred) or `system_path` (backward compatible) for the system asset path parameter.
+>
+> **Input name conventions:** `get_module_inputs` returns short names (no `Module.` prefix). All write actions that accept input names (`set_module_input_value`, `set_module_input_binding`, `set_module_input_di`, `set_curve_value`) accept both short names and `Module.`-prefixed names. For CustomHlsl modules, `get_module_inputs` and `set_module_input_value` fall back to reading/writing the FunctionCall node's typed input pins directly (CustomHlsl inputs don't appear in the ParameterMap history).
+>
+> **Param name aliases:** The canonical param names registered in schemas are `module_node` and `input`. All module write actions also accept these aliases: `module_node` → `module_name`, `module`; `input` → `input_name`. Use the canonical names when possible — aliases exist for backward compatibility.
+>
+> **Emitter name matching:** `FindEmitterHandleIndex` does NOT auto-select a single emitter when a specific non-matching name is passed. If a name is provided it must match exactly (case-insensitive). Numeric index strings (`"0"`, `"1"`, etc.) are also accepted as a fallback.
 
-**System (10)**
+**System (14)**
 | Action | Description |
 |--------|-------------|
 | `add_emitter` | Add an emitter (UE 5.7: takes FGuid VersionGuid) |
@@ -340,17 +407,21 @@ These exist because Epic's `FNiagaraStackGraphUtilities` functions lack `NIAGARA
 | `duplicate_emitter` | Duplicate an emitter within a system. Accepts `emitter` as alias for `source_emitter` |
 | `set_emitter_enabled` | Enable/disable an emitter |
 | `reorder_emitters` | Reorder emitters (direct handle assignment + PostEditChange + MarkPackageDirty for proper change notifications) |
-| `set_emitter_property` | Set property: SimTarget, bLocalSpace, bDeterminism, RandomSeed, AllocationMode, PreAllocationCount, bRequiresPersistentIDs, MaxGPUParticlesSpawnPerFrame |
-| `request_compile` | Request system compilation |
+| `set_emitter_property` | Set property: SimTarget, bLocalSpace, bDeterminism, RandomSeed, AllocationMode, PreAllocationCount, bRequiresPersistentIDs, MaxGPUParticlesSpawnPerFrame, CalculateBoundsMode |
+| `set_system_property` | Set a system-level property (WarmupTime, bDeterminism, etc.) |
+| `request_compile` | Request system compilation. Params: `force` (bool), synchronous (bool) |
 | `create_system` | Create new system (blank or from template via DuplicateAsset) |
-| `list_emitters` | List all emitters with name, index, enabled, sim_target, renderer_count |
-| `list_renderers` | List all renderers across emitters with class, index, enabled, material |
+| `list_emitters` | List all emitters with name, index, enabled, sim_target, renderer_count, GUID |
+| `list_renderers` | List all renderers across emitters with class (short `type` name), index, enabled, material |
+| `list_module_scripts` | Search available Niagara module scripts by keyword. Returns matching script asset paths |
+| `list_renderer_properties` | List editable properties on a renderer. Params: `asset_path`, `emitter`, `renderer` |
+| `get_system_diagnostics` | Compile errors, warnings, renderer/SimTarget incompatibility, GPU+dynamic bounds warnings, per-script stats (op count, registers, compile status). Added 2026-03-13 |
 
-**Module (12)**
+**Module (13)**
 | Action | Description |
 |--------|-------------|
 | `get_ordered_modules` | Get ordered modules in a script stage |
-| `get_module_inputs` | Get inputs with override values and linked params |
+| `get_module_inputs` | Get all inputs (floats, vectors, colors, data interfaces, enums, bools) with override values, linked params, and actual DI curve data. Uses engine's `FNiagaraStackGraphUtilities::GetStackFunctionInputs`. Returns short names (no `Module.` prefix). LinearColor/vector defaults deserialized from JSON string if needed |
 | `get_module_graph` | Node graph of a module script |
 | `add_module` | Add module to script stage (uses FNiagaraStackGraphUtilities) |
 | `remove_module` | Remove module from stack |
@@ -358,9 +429,10 @@ These exist because Epic's `FNiagaraStackGraphUtilities` functions lack `NIAGARA
 | `set_module_enabled` | Enable/disable a module |
 | `set_module_input_value` | Set input value (float, int, bool, vec2/3/4, color, string) |
 | `set_module_input_binding` | Bind input to a parameter |
-| `set_module_input_di` | Set data interface on input (with optional config JSON) |
-| `create_module_from_hlsl` | **STUB — returns error** (NiagaraEditor APIs not exported) |
-| `create_function_from_hlsl` | **STUB — returns error** |
+| `set_module_input_di` | Set data interface on input. Required: `di_class` (class name — `U` prefix optional, e.g. `NiagaraDataInterfaceCurve` or `UNiagaraDataInterfaceCurve`), optional `config` object (supports FRichCurve keys for curve DIs). Validates input exists and is DataInterface type. Accepts both short names and `Module.`-prefixed names |
+| `set_static_switch_value` | Set a static switch value on a module |
+| `create_module_from_hlsl` | Create a Niagara module script from custom HLSL. Params: `name`, `save_path`, `hlsl` (body), optional `inputs[]`/`outputs[]` (`{name, type}` objects), `description`. **HLSL body rules:** use bare input/output names (no `Module.` prefix — compiler adds `In_`/`Out_` automatically). Write particle attributes via `Particles.X` ParameterMap tokens directly in the body. No swizzle via dot on map variables. |
+| `create_function_from_hlsl` | Create a Niagara function script from custom HLSL. Same params as `create_module_from_hlsl`. Script usage is set to `Function` instead of `Module`. |
 
 **Parameter (9)**
 | Action | Description |
@@ -373,7 +445,7 @@ These exist because Epic's `FNiagaraStackGraphUtilities` functions lack `NIAGARA
 | `add_user_parameter` | Add user parameter with optional default |
 | `remove_user_parameter` | Remove a user parameter |
 | `set_parameter_default` | Set parameter default value |
-| `set_curve_value` | Set curve keys on a module input |
+| `set_curve_value` | Set curve keys on a module input. Params: `emitter`, `module_node`, `input`, `keys` (array of `{time, value}` objects) |
 
 **Renderer (6)**
 | Action | Description |
@@ -388,8 +460,8 @@ These exist because Epic's `FNiagaraStackGraphUtilities` functions lack `NIAGARA
 **Batch (2)**
 | Action | Description |
 |--------|-------------|
-| `batch_execute` | Execute multiple operations in one undo transaction (15 sub-op types) |
-| `create_system_from_spec` | Full declarative system builder from JSON spec |
+| `batch_execute` | Execute multiple operations in one undo transaction (23 sub-op types — all write ops including: remove_user_parameter, set_parameter_default, set_module_input_di, set_curve_value, reorder_emitters, duplicate_emitter, set_renderer_binding, request_compile) |
+| `create_system_from_spec` | Full declarative system builder from JSON spec. Uses `UNiagaraSystemFactoryNew::InitializeSystem` for proper system creation |
 
 **Data Interface (1)**
 | Action | Description |
@@ -518,18 +590,19 @@ All marked with "UE 5.7 FIX" comments:
 
 **Dependencies:** Core, CoreUObject, Engine, MonolithCore, SQLiteCore, EditorSubsystem, UnrealEd, Json, JsonUtilities, Slate, SlateCore
 
-**Note:** Module structure was flattened — the vestigial outer stub has been removed. MonolithSource now properly registers 10-11 actions (read_source, find_references, find_callers, find_callees, search_source, get_class_hierarchy, get_module_info, get_symbol_context, read_file, trigger_reindex).
+**Note:** Module structure was flattened — the vestigial outer stub has been removed. MonolithSource registers 11 actions. The engine source indexer is a native C++ implementation (`UMonolithSourceSubsystem` builds `EngineSource.db` in-process). The legacy Python tree-sitter indexer (`Scripts/source_indexer/`) is no longer used.
 
 #### Classes
 
 | Class | Responsibility |
 |-------|---------------|
-| `FMonolithSourceModule` | Registers 10 source actions (properly registers all actions after stub removal fix) |
-| `UMonolithSourceSubsystem` | UEditorSubsystem. Owns read-only engine source DB. Manages Python indexer subprocess |
+| `FMonolithSourceModule` | Registers 11 source actions |
+| `UMonolithSourceSubsystem` | UEditorSubsystem. Owns engine source DB. Runs native C++ source indexer. Exposes `TriggerReindex()` (full engine re-index) and `TriggerProjectReindex()` (project C++ only, incremental) |
 | `FMonolithSourceDatabase` | Read-only SQLite wrapper. Thread-safe via FCriticalSection. FTS queries with prefix matching |
-| `FMonolithSourceActions` | 10 handlers. Helpers: IsForwardDeclaration (regex), ExtractMembers (smart class outline) |
+| `FMonolithSourceActions` | 11 handlers. Helpers: IsForwardDeclaration (regex), ExtractMembers (smart class outline) |
+| `UMonolithQueryCommandlet` | UCommandlet. Offline CLI — run via `UnrealEditor-Cmd.exe ProjectName -run=MonolithQuery`. Replaces `monolith_offline.py` for read/query operations without a full editor session |
 
-#### Actions (10 — namespace: "source")
+#### Actions (11 — namespace: "source")
 
 | Action | Params | Description |
 |--------|--------|-------------|
@@ -542,26 +615,38 @@ All marked with "UE 5.7 FIX" comments:
 | `get_module_info` | `module_name` | Module stats: file count, symbol counts, key classes |
 | `get_symbol_context` | `symbol`, `context_lines` | Definition with surrounding context |
 | `read_file` | `file_path`, `start_line`, `end_line` | Read source lines by path (absolute -> DB exact -> DB suffix match) |
-| `trigger_reindex` | none | Trigger Python indexer subprocess |
+| `trigger_reindex` | none | Trigger full C++ engine source re-index (replaces entire EngineSource.db) |
+| `trigger_project_reindex` | none | Trigger incremental project-only C++ source re-index (updates project symbols in EngineSource.db without a full rebuild) |
 
 **DB Location:** `Plugins/Monolith/Saved/EngineSource.db`
 
 ---
 
-## 4. Python Source Indexer
+## 4. Source Indexer
+
+### 4.1 C++ Indexer (current)
+
+The engine source indexer is a native C++ implementation within `MonolithSource`. `UMonolithSourceSubsystem` builds and maintains `EngineSource.db` in-process. Indexing is triggered via:
+
+- **`trigger_reindex`** — full engine source re-index
+- **`trigger_project_reindex`** — incremental project-only C++ re-index (faster; only updates project symbols)
+
+### 4.2 Python Source Indexer (legacy)
+
+> **LEGACY:** The Python tree-sitter indexer in `Scripts/source_indexer/` has been superseded by the native C++ indexer. It is no longer invoked by MonolithSource and is retained only for reference.
 
 **Location:** `Scripts/source_indexer/`
 **Entry point:** `python -m source_indexer --source PATH --db PATH [--shaders PATH]`
 **Dependencies:** tree-sitter>=0.21.0, tree-sitter-cpp>=0.21.0, Python 3.10+
 
-### Pipeline (IndexingPipeline)
+#### Pipeline (IndexingPipeline)
 
 1. **Module Discovery** — Walks Runtime, Editor, Developer, Programs under Engine/Source + Engine/Plugins. Optionally Engine/Shaders
 2. **File Processing** — C++ files -> CppParser (tree-sitter AST) -> symbols, includes. Shader files -> ShaderParser (regex) -> symbols, includes
 3. **Source Line FTS** — Chunks source in batches of 10 lines into source_fts table
 4. **Finalization** — Resolves inheritance, runs ReferenceBuilder for call/type cross-references
 
-### Parsers
+#### Parsers
 
 | Parser | Technology | Handles |
 |--------|-----------|---------|
@@ -585,17 +670,85 @@ All marked with "UE 5.7 FIX" comments:
 
 ---
 
-## 5. Skills (9 bundled)
+## 5. Offline CLI
+
+Two options for offline access (no full editor session required):
+
+### 5.1 MonolithQueryCommandlet (preferred)
+
+**Class:** `UMonolithQueryCommandlet`
+**Run via:**
+```
+"C:\Program Files (x86)\UE_5.7\Engine\Binaries\Win64\UnrealEditor-Cmd.exe" YourProject -run=MonolithQuery [args...]
+```
+
+Replaces `monolith_offline.py` as the primary offline access path. Uses the same C++ DB layer as the live MCP server, so query results are identical.
+
+### 5.2 monolith_offline.py (legacy)
+
+> **LEGACY:** `monolith_offline.py` is superseded by `MonolithQueryCommandlet`. It remains functional as a zero-dependency fallback requiring only Python stdlib and no UE installation.
+
+**Location:** `Saved/monolith_offline.py`
+**Dependencies:** Python stdlib only (sqlite3, argparse, json, re, pathlib) — no pip installs required
+**Python version:** 3.8+
+
+A companion CLI that queries `EngineSource.db` and `ProjectIndex.db` directly without the Unreal Editor running. Intended as a fallback when MCP is unavailable (editor down, CI environments, quick terminal lookups).
+
+**Scope:** Read/query operations only. Write operations require the editor and MCP.
+
+### Usage
+
+```
+python Saved/monolith_offline.py <namespace> <action> [args...]
+```
+
+### Namespaces and Actions
+
+**Source (9 actions)** — mirrors `source_query` MCP tool:
+
+| Action | Positional | Key Options | Description |
+|--------|-----------|-------------|-------------|
+| `search_source` | `query` | `--limit`, `--module`, `--kind` | FTS across symbols + source lines, BM25 ranked |
+| `read_source` | `symbol` | `--max-lines`, `--members-only`, `--no-header` | Source for a class/function/struct; FTS fallback on no exact match |
+| `find_references` | `symbol` | `--ref-kind`, `--limit` | All usage sites |
+| `find_callers` | `symbol` | `--limit` | Functions that call the given function |
+| `find_callees` | `symbol` | `--limit` | Functions called by the given function |
+| `get_class_hierarchy` | `symbol` | `--direction up\|down\|both`, `--depth` | Inheritance tree traversal |
+| `get_module_info` | `module_name` | — | File count, symbol counts by kind, key classes |
+| `get_symbol_context` | `symbol` | `--context-lines` | Definition with surrounding context |
+| `read_file` | `file_path` | `--start`, `--end` | Read source lines; resolves via absolute path → DB exact → DB suffix match |
+
+**Project (5 actions)** — mirrors `project_query` MCP tool:
+
+| Action | Positional | Key Options | Description |
+|--------|-----------|-------------|-------------|
+| `search` | `query` | `--limit` | FTS across assets FTS + nodes FTS, BM25 ranked |
+| `find_by_type` | `asset_class` | `--limit`, `--offset` | Filter assets by class with pagination |
+| `find_references` | `asset_path` | — | Bidirectional: depends_on + referenced_by |
+| `get_stats` | — | — | Row counts for all tables + top 20 asset class breakdown |
+| `get_asset_details` | `asset_path` | — | Nodes, variables, parameters for one asset |
+
+### Implementation Notes
+
+- Opens DBs with `PRAGMA query_only=ON` + `PRAGMA journal_mode=DELETE`. The DELETE journal mode override is mandatory — WAL mode silently returns 0 rows on Windows when opened in any read-only mode (same bug that affected the C++ module; see CLAUDE.md Key Lessons).
+- FTS escaping mirrors `EscapeFTS()` in C++: `::` replaced with space, non-word chars stripped, each token wrapped as `"token"*` for prefix match.
+- `read_source` defaults to `--header` (includes `.h` declarations). Pass `--no-header` to skip header files.
+- `read_file` with `--end 0` (default) reads 200 lines from `--start`.
+- Source output is plain text. Project output is JSON.
+
+---
+
+## 6. Skills (9 bundled)
 
 | Skill | Trigger Words | Entry Point | Actions |
 |-------|--------------|-------------|---------|
 | unreal-animation | animation, montage, ABP, blend space, notify, curves, compression, PoseSearch | `animation_query()` | 67 |
-| unreal-blueprints | Blueprint, BP, event graph, node, variable | `blueprint_query()` | 6 |
+| unreal-blueprints | Blueprint, BP, event graph, node, variable | `blueprint_query()` | 46 |
 | unreal-build | build, compile, Live Coding, hot reload, rebuild | `editor_query()` | 13 |
-| unreal-cpp | C++, header, include, UCLASS, Build.cs, linker error | `source_query()` + `config_query()` | 10+6 |
+| unreal-cpp | C++, header, include, UCLASS, Build.cs, linker error | `source_query()` + `config_query()` | 11+6 |
 | unreal-debugging | build error, crash, log, debug, stack trace | `editor_query()` | 13 |
 | unreal-materials | material, shader, PBR, texture, material graph | `material_query()` | 25 |
-| unreal-niagara | Niagara, particle, VFX, emitter | `niagara_query()` | 41 |
+| unreal-niagara | Niagara, particle, VFX, emitter | `niagara_query()` | 46 |
 | unreal-performance | performance, optimization, FPS, frame time | Cross-domain | config + material + niagara |
 | unreal-project-search | find asset, search project, dependencies | `project_query()` | 5 |
 
@@ -603,7 +756,7 @@ All skills follow a common structure: YAML frontmatter, Discovery section, Asset
 
 ---
 
-## 6. Configuration
+## 7. Configuration
 
 **Settings location:** Editor Preferences > Plugins > Monolith
 **Config file:** `Config/MonolithSettings.ini` section `[/Script/MonolithCore.MonolithSettings]`
@@ -629,7 +782,7 @@ All skills follow a common structure: YAML frontmatter, Discovery section, Asset
 
 ---
 
-## 7. Templates
+## 8. Templates
 
 | File | Purpose |
 |------|---------|
@@ -638,10 +791,10 @@ All skills follow a common structure: YAML frontmatter, Discovery section, Asset
 
 ---
 
-## 8. File Structure
+## 9. File Structure
 
 ```
-D:\Unreal Projects\Leviathan\Plugins\Monolith\
+YourProject/Plugins/Monolith/
   Monolith.uplugin
   README.md
   LICENSE                          (MIT)
@@ -669,7 +822,7 @@ D:\Unreal Projects\Leviathan\Plugins\Monolith\
     .mcp.json.example
     CLAUDE.md.example
   Scripts/
-    source_indexer/                (Python tree-sitter indexer)
+    source_indexer/                (LEGACY: Python tree-sitter indexer — superseded by C++ indexer in MonolithSource)
       db/schema.py
       ...
   MCP/
@@ -687,15 +840,18 @@ D:\Unreal Projects\Leviathan\Plugins\Monolith\
     MonolithSource/                (8 source files)
   Saved/
     .gitkeep
+    monolith_offline.py              (Offline CLI — query DBs without the editor)
+    EngineSource.db                  (Engine source index, ~1.8GB — not in git)
+    ProjectIndex.db                  (Project asset index — not in git)
 ```
 
 ---
 
-## 9. Deployment
+## 10. Deployment
 
 ### Development & Release Workflow
 
-Everything lives in one place: `D:\Unreal Projects\Leviathan\Plugins\Monolith\`
+Everything lives in one place: `YourProject/Plugins/Monolith/`
 
 This folder is both the working copy and the git repo (`git@github.com:tumourlove/monolith.git`). Edit, build, commit, push, and release all happen here — no file copying.
 
@@ -733,29 +889,30 @@ This folder is both the working copy and the git repo (`git@github.com:tumourlov
 
 ---
 
-## 10. Known Issues & Workarounds
+## 11. Known Issues & Workarounds
 
 See `TODO.md` for the full list. Key architectural constraints:
 
-- **Niagara HLSL creation stubs** — NiagaraEditor APIs not exported by Epic
-- **6 reimplemented NiagaraEditor helpers** — Same non-export issue
+- **6 reimplemented NiagaraEditor helpers** — NiagaraEditor APIs not exported by Epic; Monolith reimplements them locally
 - **SSE is stub-only** — GET endpoint returns single event and close, not full streaming
+- **MaterialExpressionNoise fails on Lumen card passes** — Compiles for base pass but errors on Lumen card capture shaders ("function signature unavailable"). Engine limitation, not a Monolith bug. Workaround: use custom HLSL noise or pre-baked noise textures instead.
+- **MaterialExpressionRadialGradientExponential does not exist** — Despite appearing in some community references, this expression class is not in UE 5.7. Use a Custom HLSL node with `pow(1.0 - saturate(length(UV - 0.5) * 2.0), Exponent)` instead.
 
 ---
 
-## 11. Action Count Summary
+## 12. Action Count Summary
 
 | Module | Namespace | Actions |
 |--------|-----------|---------|
 | MonolithCore | monolith | 4 |
-| MonolithBlueprint | blueprint | 6 |
+| MonolithBlueprint | blueprint | 47 |
 | MonolithMaterial | material | 25 |
 | MonolithAnimation | animation | 62 |
-| MonolithNiagara | niagara | 41 |
+| MonolithNiagara | niagara | 47 |
 | MonolithEditor | editor | 13 |
 | MonolithConfig | config | 6 |
 | MonolithIndex | project | 5 |
-| MonolithSource | source | 10 |
-| **Total** | | **172** |
+| MonolithSource | source | 11 |
+| **Total** | | **220** |
 
-**Note:** All skill files now correctly reflect the C++ action counts (172 total). The original Python server had higher counts (~231 tools) due to fragmented action design.
+**Note:** PoseSearch's 5 actions are included in Animation's 62 — they are not additive. The original Python server had higher counts (~231 tools) due to fragmented action design.
