@@ -6,12 +6,14 @@
 #include "Actions/ProjectFindByTypeAction.h"
 #include "Actions/ProjectGetStatsAction.h"
 #include "Actions/ProjectGetAssetDetailsAction.h"
+#include "Actions/ProjectMoveAssetAction.h"
+#include "Actions/ProjectFixupRedirectorsAction.h"
 
 #define LOCTEXT_NAMESPACE "FMonolithIndexModule"
 
 void FMonolithIndexModule::StartupModule()
 {
-	UE_LOG(LogMonolithIndex, Verbose, TEXT("Monolith -- Index module loaded (5 actions, SQLite+FTS5)"));
+	UE_LOG(LogMonolithIndex, Verbose, TEXT("Monolith -- Index module loaded (7 actions, SQLite+FTS5)"));
 
 	FMonolithToolRegistry& Registry = FMonolithToolRegistry::Get();
 
@@ -39,6 +41,16 @@ void FMonolithIndexModule::StartupModule()
 		FProjectGetAssetDetailsAction::GetDescription(),
 		FMonolithActionHandler::CreateStatic(&FProjectGetAssetDetailsAction::Execute),
 		FProjectGetAssetDetailsAction::GetSchema());
+
+	Registry.RegisterAction(TEXT("project"), FProjectMoveAssetAction::GetName(),
+		FProjectMoveAssetAction::GetDescription(),
+		FMonolithActionHandler::CreateStatic(&FProjectMoveAssetAction::Execute),
+		FProjectMoveAssetAction::GetSchema());
+
+	Registry.RegisterAction(TEXT("project"), FProjectFixupRedirectorsAction::GetName(),
+		FProjectFixupRedirectorsAction::GetDescription(),
+		FMonolithActionHandler::CreateStatic(&FProjectFixupRedirectorsAction::Execute),
+		FProjectFixupRedirectorsAction::GetSchema());
 }
 
 void FMonolithIndexModule::ShutdownModule()

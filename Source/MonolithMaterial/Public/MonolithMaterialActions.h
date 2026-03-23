@@ -81,6 +81,9 @@ public:
 	static FMonolithActionResult BatchRecompile(const TSharedPtr<FJsonObject>& Params);
 	static FMonolithActionResult ImportTexture(const TSharedPtr<FJsonObject>& Params);
 
+	// --- Wave 8: Generic expression creation ---
+	static FMonolithActionResult AddExpression(const TSharedPtr<FJsonObject>& Params);
+
 private:
 	/** Load a UMaterial from an asset path. Returns nullptr on failure. */
 	static UMaterial* LoadBaseMaterial(const FString& AssetPath);
