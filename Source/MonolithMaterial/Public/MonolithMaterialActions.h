@@ -97,6 +97,9 @@ public:
 	static FMonolithActionResult LayoutFunctionExpressions(const TSharedPtr<FJsonObject>& Params);
 	static FMonolithActionResult RenameFunctionParameterGroup(const TSharedPtr<FJsonObject>& Params);
 
+	// --- Local additions ---
+	static FMonolithActionResult AddExpression(const TSharedPtr<FJsonObject>& Params);
+
 private:
 	/** Load a UMaterial from an asset path. Returns nullptr on failure. */
 	static UMaterial* LoadBaseMaterial(const FString& AssetPath);

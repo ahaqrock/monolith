@@ -19,6 +19,8 @@
 #include "Materials/MaterialFunctionInstance.h"
 #include "Materials/MaterialExpressionFunctionInput.h"
 #include "Materials/MaterialExpressionFunctionOutput.h"
+#include "Materials/MaterialExpressionCollectionParameter.h"
+#include "Materials/MaterialParameterCollection.h"
 #include "Materials/MaterialExpressionStaticBoolParameter.h"
 #include "Materials/MaterialExpressionStaticSwitchParameter.h"
 #include "Materials/MaterialExpressionScalarParameter.h"
@@ -643,6 +645,17 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 			.Required(TEXT("asset_path"), TEXT("string"), TEXT("MaterialFunction asset path"))
 			.Required(TEXT("old_group"), TEXT("string"), TEXT("Current group name"))
 			.Required(TEXT("new_group"), TEXT("string"), TEXT("New group name"))
+			.Build());
+
+	Registry.RegisterAction(TEXT("material"), TEXT("add_expression"),
+		TEXT("Create a new material expression node of any type in an existing material"),
+		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::AddExpression),
+		FParamSchemaBuilder()
+			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Material asset path"))
+			.Required(TEXT("class_name"), TEXT("string"), TEXT("Expression class (e.g. CollectionParameter, Multiply, ComponentMask — auto-prepends MaterialExpression if needed)"))
+			.Optional(TEXT("properties"), TEXT("object"), TEXT("Properties to set via reflection (e.g. {\"ParameterName\": \"SunVector\", \"Collection\": \"/Game/Path/To/MPC\"})"))
+			.Optional(TEXT("pos_x"), TEXT("integer"), TEXT("Node X position in graph"), TEXT("0"))
+			.Optional(TEXT("pos_y"), TEXT("integer"), TEXT("Node Y position in graph"), TEXT("0"))
 			.Build());
 }
 
@@ -8732,6 +8745,122 @@ FMonolithActionResult FMonolithMaterialActions::RenameFunctionParameterGroup(con
 	auto ResultJson = MakeShared<FJsonObject>();
 	ResultJson->SetStringField(TEXT("asset_path"), AssetPath);
 	ResultJson->SetBoolField(TEXT("renamed"), bRenamed);
+
+	return FMonolithActionResult::Success(ResultJson);
+}
+
+// ============================================================================
+// Action: add_expression
+// Create a new material expression of any type in an existing material
+// ============================================================================
+
+FMonolithActionResult FMonolithMaterialActions::AddExpression(const TSharedPtr<FJsonObject>& Params)
+{
+	FString AssetPath = Params->GetStringField(TEXT("asset_path"));
+	FString ClassName = Params->GetStringField(TEXT("class_name"));
+	int32 PosX = Params->HasField(TEXT("pos_x")) ? static_cast<int32>(Params->GetNumberField(TEXT("pos_x"))) : 0;
+	int32 PosY = Params->HasField(TEXT("pos_y")) ? static_cast<int32>(Params->GetNumberField(TEXT("pos_y"))) : 0;
+
+	if (ClassName.IsEmpty())
+	{
+		return FMonolithActionResult::Error(TEXT("'class_name' parameter is required"), -32602);
+	}
+
+	UMaterial* Mat = LoadBaseMaterial(AssetPath);
+	if (!Mat)
+	{
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to load base material at '%s'"), *AssetPath));
+	}
+
+	// Resolve the expression class name
+	FString FullClassName = ClassName;
+	if (!FullClassName.StartsWith(TEXT("MaterialExpression")))
+	{
+		FullClassName = TEXT("MaterialExpression") + FullClassName;
+	}
+
+	UClass* ExprClass = FindFirstObject<UClass>(*FullClassName, EFindFirstObjectOptions::NativeFirst);
+	if (!ExprClass)
+	{
+		// Try with U prefix
+		ExprClass = FindFirstObject<UClass>(*(TEXT("U") + FullClassName), EFindFirstObjectOptions::NativeFirst);
+	}
+	if (!ExprClass || !ExprClass->IsChildOf(UMaterialExpression::StaticClass()))
+	{
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Unknown expression class: '%s'"), *ClassName));
+	}
+
+	GEditor->BeginTransaction(FText::FromString(TEXT("AddExpression")));
+	Mat->Modify();
+
+	UMaterialExpression* NewExpr = UMaterialEditingLibrary::CreateMaterialExpression(Mat, ExprClass, PosX, PosY);
+	if (!NewExpr)
+	{
+		GEditor->EndTransaction();
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to create expression of class '%s'"), *ClassName));
+	}
+
+	// Set properties via reflection from the "properties" JSON object
+	const TSharedPtr<FJsonObject>* PropsObj = nullptr;
+	if (Params->TryGetObjectField(TEXT("properties"), PropsObj) && PropsObj)
+	{
+		for (const auto& Pair : (*PropsObj)->Values)
+		{
+			const FString& PropName = Pair.Key;
+			FProperty* Prop = ExprClass->FindPropertyByName(FName(*PropName));
+
+			if (!Prop)
+			{
+				Prop = NewExpr->GetClass()->FindPropertyByName(FName(*PropName));
+			}
+
+			if (Prop)
+			{
+				if (FObjectProperty* ObjProp = CastField<FObjectProperty>(Prop))
+				{
+					FString ObjPath;
+					if (Pair.Value->TryGetString(ObjPath))
+					{
+						UObject* LoadedObj = StaticLoadObject(ObjProp->PropertyClass, nullptr, *ObjPath);
+						if (LoadedObj)
+						{
+							ObjProp->SetObjectPropertyValue(Prop->ContainerPtrToValuePtr<void>(NewExpr), LoadedObj);
+						}
+					}
+				}
+				else
+				{
+					FString ValueStr;
+					if (Pair.Value->TryGetString(ValueStr))
+					{
+						Prop->ImportText_Direct(*ValueStr, Prop->ContainerPtrToValuePtr<void>(NewExpr), NewExpr, PPF_None);
+					}
+				}
+			}
+		}
+
+		for (const auto& Pair : (*PropsObj)->Values)
+		{
+			FProperty* Prop = NewExpr->GetClass()->FindPropertyByName(FName(*Pair.Key));
+			if (Prop)
+			{
+				FPropertyChangedEvent PropEvent(Prop);
+				NewExpr->PostEditChangeProperty(PropEvent);
+			}
+		}
+	}
+
+	Mat->PreEditChange(nullptr);
+	Mat->PostEditChange();
+
+	GEditor->EndTransaction();
+
+	auto ResultJson = MakeShared<FJsonObject>();
+	ResultJson->SetStringField(TEXT("asset_path"), AssetPath);
+	ResultJson->SetStringField(TEXT("expression_name"), NewExpr->GetName());
+	ResultJson->SetStringField(TEXT("class"), ExprClass->GetName());
+	ResultJson->SetNumberField(TEXT("pos_x"), PosX);
+	ResultJson->SetNumberField(TEXT("pos_y"), PosY);
 
 	return FMonolithActionResult::Success(ResultJson);
 }

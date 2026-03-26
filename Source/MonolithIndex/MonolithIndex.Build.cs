@@ -30,7 +30,9 @@ public class MonolithIndex : ModuleRules
 			"Niagara",
 			"GameplayTags",
 			"EnhancedInput",
-			"Projects"
+			"Projects",
+			"AssetTools",
+			"EditorScriptingUtilities"
 		});
 	}
 }
