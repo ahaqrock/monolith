@@ -6,8 +6,8 @@
 #include "Actions/ProjectFindByTypeAction.h"
 #include "Actions/ProjectGetStatsAction.h"
 #include "Actions/ProjectGetAssetDetailsAction.h"
-#include "Actions/ProjectMoveAssetAction.h"
-#include "Actions/ProjectFixupRedirectorsAction.h"
+#include "Actions/ProjectListGameplayTagsAction.h"
+#include "Actions/ProjectSearchGameplayTagsAction.h"
 
 #define LOCTEXT_NAMESPACE "FMonolithIndexModule"
 
@@ -42,15 +42,15 @@ void FMonolithIndexModule::StartupModule()
 		FMonolithActionHandler::CreateStatic(&FProjectGetAssetDetailsAction::Execute),
 		FProjectGetAssetDetailsAction::GetSchema());
 
-	Registry.RegisterAction(TEXT("project"), FProjectMoveAssetAction::GetName(),
-		FProjectMoveAssetAction::GetDescription(),
-		FMonolithActionHandler::CreateStatic(&FProjectMoveAssetAction::Execute),
-		FProjectMoveAssetAction::GetSchema());
+	Registry.RegisterAction(TEXT("project"), FProjectListGameplayTagsAction::GetName(),
+		FProjectListGameplayTagsAction::GetDescription(),
+		FMonolithActionHandler::CreateStatic(&FProjectListGameplayTagsAction::Execute),
+		FProjectListGameplayTagsAction::GetSchema());
 
-	Registry.RegisterAction(TEXT("project"), FProjectFixupRedirectorsAction::GetName(),
-		FProjectFixupRedirectorsAction::GetDescription(),
-		FMonolithActionHandler::CreateStatic(&FProjectFixupRedirectorsAction::Execute),
-		FProjectFixupRedirectorsAction::GetSchema());
+	Registry.RegisterAction(TEXT("project"), FProjectSearchGameplayTagsAction::GetName(),
+		FProjectSearchGameplayTagsAction::GetDescription(),
+		FMonolithActionHandler::CreateStatic(&FProjectSearchGameplayTagsAction::Execute),
+		FProjectSearchGameplayTagsAction::GetSchema());
 }
 
 void FMonolithIndexModule::ShutdownModule()
