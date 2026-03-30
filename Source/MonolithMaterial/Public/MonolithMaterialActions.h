@@ -97,7 +97,7 @@ public:
 	static FMonolithActionResult LayoutFunctionExpressions(const TSharedPtr<FJsonObject>& Params);
 	static FMonolithActionResult RenameFunctionParameterGroup(const TSharedPtr<FJsonObject>& Params);
 
-	// --- Local additions ---
+	// --- Local: generic expression creation ---
 	static FMonolithActionResult AddExpression(const TSharedPtr<FJsonObject>& Params);
 
 private:

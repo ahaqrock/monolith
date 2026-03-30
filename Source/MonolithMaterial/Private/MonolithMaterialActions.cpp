@@ -19,8 +19,6 @@
 #include "Materials/MaterialFunctionInstance.h"
 #include "Materials/MaterialExpressionFunctionInput.h"
 #include "Materials/MaterialExpressionFunctionOutput.h"
-#include "Materials/MaterialExpressionCollectionParameter.h"
-#include "Materials/MaterialParameterCollection.h"
 #include "Materials/MaterialExpressionStaticBoolParameter.h"
 #include "Materials/MaterialExpressionStaticSwitchParameter.h"
 #include "Materials/MaterialExpressionScalarParameter.h"
@@ -48,12 +46,14 @@
 #include "AssetToolsModule.h"
 #include "AssetImportTask.h"
 #include "Engine/Texture2D.h"
+#include "Engine/EngineTypes.h"
 #include "Engine/TextureCollection.h"
 #include "Engine/Font.h"
 #include "VT/RuntimeVirtualTexture.h"
 #include "SparseVolumeTexture/SparseVolumeTexture.h"
 #include "Materials/MaterialParameterCollection.h"
 #include "MaterialGraph/MaterialGraphNode.h"
+#include "IMonolithGraphFormatter.h"
 
 // ============================================================================
 // Pin name normalization — UE's GetShortenPinName converts raw names to
@@ -71,7 +71,27 @@ static FString NormalizeInputPinName(const FString& PinName)
 	if (PinName == TEXT("ALessThanB"))     return TEXT("A < B");
 	if (PinName == TEXT("MipLevel"))       return TEXT("Level");
 	if (PinName == TEXT("MipBias"))        return TEXT("Bias");
-	return PinName;
+
+	// Strip type hints from material function call inputs, e.g. "BaseColor (V3)" -> "BaseColor"
+	// UE's GetInputNameWithType(index, false) returns names without these suffixes,
+	// so we must strip them to match correctly.
+	FString Result = PinName;
+	static const TArray<FString> TypeSuffixes = {
+		TEXT(" (V3)"), TEXT(" (V2)"), TEXT(" (V4)"),
+		TEXT(" (S)"), TEXT(" (T2d)"), TEXT(" (TCube)"),
+		TEXT(" (T2dArr)"), TEXT(" (TVol)"), TEXT(" (SB)"),
+		TEXT(" (MA)"), TEXT(" (TExt)"), TEXT(" (B)"),
+		TEXT(" (Stra)"), TEXT(" (MCL)")
+	};
+	for (const FString& Suffix : TypeSuffixes)
+	{
+		if (Result.EndsWith(Suffix))
+		{
+			Result.LeftChopInline(Suffix.Len());
+			break;
+		}
+	}
+	return Result;
 }
 
 // ============================================================================
@@ -282,6 +302,7 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::RecompileMaterial),
 		FParamSchemaBuilder()
 			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Material asset path"))
+			.Optional(TEXT("include_stats"), TEXT("bool"), TEXT("If true, wait for compilation and return errors/instruction counts (default: false)"))
 			.Build());
 
 	Registry.RegisterAction(TEXT("material"), TEXT("duplicate_material"),
@@ -330,6 +351,10 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::AutoLayout),
 		FParamSchemaBuilder()
 			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Material or material function asset path"))
+			.Optional(TEXT("formatter"), TEXT("string"),
+				TEXT("Formatter: 'auto' (default, prefers Blueprint Assist if available), "
+					 "'blueprint_assist' (requires asset open in editor), or 'monolith' (UE built-in layout)"),
+				TEXT("auto"))
 			.Build());
 
 	Registry.RegisterAction(TEXT("material"), TEXT("duplicate_expression"),
@@ -1144,6 +1169,8 @@ FMonolithActionResult FMonolithMaterialActions::DisconnectExpression(const TShar
 
 	if (!bDisconnectOutputs)
 	{
+		FString NormalizedInputName = InputName.IsEmpty() ? TEXT("") : NormalizeInputPinName(InputName);
+
 		for (int32 i = 0; ; ++i)
 		{
 			FExpressionInput* Input = TargetExpr->GetInput(i);
@@ -1153,7 +1180,8 @@ FMonolithActionResult FMonolithMaterialActions::DisconnectExpression(const TShar
 			}
 
 			FString PinName = TargetExpr->GetInputName(i).ToString();
-			if (InputName.IsEmpty() || PinName == InputName)
+			FString NormalizedPinName = NormalizeInputPinName(PinName);
+			if (InputName.IsEmpty() || PinName == InputName || NormalizedPinName == NormalizedInputName)
 			{
 				if (Input->Expression != nullptr)
 				{
@@ -1229,6 +1257,22 @@ FMonolithActionResult FMonolithMaterialActions::DisconnectExpression(const TShar
 	Mat->PreEditChange(nullptr);
 	Mat->PostEditChange();
 	GEditor->EndTransaction();
+
+	if (DisconnectedArray.Num() == 0 && !InputName.IsEmpty())
+	{
+		TArray<FString> AvailablePins;
+		for (int32 i = 0; ; ++i)
+		{
+			FExpressionInput* Input = TargetExpr->GetInput(i);
+			if (!Input) break;
+			FString PinName = TargetExpr->GetInputName(i).ToString();
+			AvailablePins.Add(FString::Printf(TEXT("%s%s"), *PinName,
+				Input->Expression ? TEXT(" [connected]") : TEXT(" [disconnected]")));
+		}
+		return FMonolithActionResult::Error(FString::Printf(
+			TEXT("No input '%s' found on '%s'. Available pins: %s"),
+			*InputName, *ExpressionName, *FString::Join(AvailablePins, TEXT(", "))));
+	}
 
 	auto ResultJson = MakeShared<FJsonObject>();
 	ResultJson->SetStringField(TEXT("asset_path"), AssetPath);
@@ -3017,7 +3061,21 @@ FMonolithActionResult FMonolithMaterialActions::SetInstanceParameter(const TShar
 	UMaterialInstanceConstant* MIC = LoadedAsset ? Cast<UMaterialInstanceConstant>(LoadedAsset) : nullptr;
 	if (!MIC)
 	{
-		return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to load material instance at '%s'"), *AssetPath));
+		if (Cast<UMaterial>(LoadedAsset))
+		{
+			return FMonolithActionResult::Error(FString::Printf(
+				TEXT("'%s' is a Material, not a Material Instance. Use 'set_expression_property' to modify expression defaults on base materials, or create a Material Instance with 'create_material_instance'."),
+				*AssetPath));
+		}
+		if (Cast<UMaterialFunction>(LoadedAsset))
+		{
+			return FMonolithActionResult::Error(FString::Printf(
+				TEXT("'%s' is a Material Function, not a Material Instance. Use 'set_expression_property' to modify expression defaults."),
+				*AssetPath));
+		}
+		return FMonolithActionResult::Error(FString::Printf(
+			TEXT("Failed to load material instance at '%s' (loaded as %s)"),
+			*AssetPath, LoadedAsset ? *LoadedAsset->GetClass()->GetName() : TEXT("null")));
 	}
 
 	MIC->Modify();
@@ -3117,6 +3175,48 @@ FMonolithActionResult FMonolithMaterialActions::RecompileMaterial(const TSharedP
 	auto ResultJson = MakeShared<FJsonObject>();
 	ResultJson->SetStringField(TEXT("asset_path"), AssetPath);
 	ResultJson->SetStringField(TEXT("status"), TEXT("recompiled"));
+
+	// Optional inline compilation stats
+	bool bIncludeStats = false;
+	if (Params->HasField(TEXT("include_stats")))
+	{
+		bIncludeStats = Params->GetBoolField(TEXT("include_stats"));
+	}
+
+	if (bIncludeStats && BaseMat)
+	{
+		// GetStatistics internally calls FinishCompilation(), blocking until shaders are done
+		FMaterialStatistics Stats = UMaterialEditingLibrary::GetStatistics(MatInterface);
+		ResultJson->SetNumberField(TEXT("num_pixel_shader_instructions"), Stats.NumPixelShaderInstructions);
+		ResultJson->SetNumberField(TEXT("num_vertex_shader_instructions"), Stats.NumVertexShaderInstructions);
+
+		const EShaderPlatform ShaderPlatform = GShaderPlatformForFeatureLevel[GMaxRHIFeatureLevel];
+		FMaterialResource* MatResource = BaseMat->GetMaterialResource(ShaderPlatform);
+		bool bIsCompiled = false;
+		if (MatResource)
+		{
+			bIsCompiled = MatResource->IsGameThreadShaderMapComplete();
+
+			const TArray<FString>& Errors = MatResource->GetCompileErrors();
+			if (Errors.Num() > 0)
+			{
+				TArray<TSharedPtr<FJsonValue>> ErrorsArray;
+				for (const FString& Err : Errors)
+				{
+					ErrorsArray.Add(MakeShared<FJsonValueString>(Err));
+				}
+				ResultJson->SetArrayField(TEXT("compile_errors"), ErrorsArray);
+			}
+		}
+
+		// Override is_compiled if we got valid instruction counts — shader map may not be loaded in memory
+		// but stats are cached from a previous compilation
+		if (!bIsCompiled && (Stats.NumVertexShaderInstructions > 0 || Stats.NumPixelShaderInstructions > 0))
+		{
+			bIsCompiled = true;
+		}
+		ResultJson->SetBoolField(TEXT("is_compiled"), bIsCompiled);
+	}
 
 	return FMonolithActionResult::Success(ResultJson);
 }
@@ -3390,6 +3490,11 @@ FMonolithActionResult FMonolithMaterialActions::SetExpressionProperty(const TSha
 
 	if (bSuccess)
 	{
+		// Fire PostEditChangeProperty on the expression first (matches editor behavior).
+		// This triggers AutoSetSampleType() for texture expressions.
+		FPropertyChangedEvent ExprChangeEvent(Prop);
+		TargetExpr->PostEditChangeProperty(ExprChangeEvent);
+
 		// Pass the actual property so PostEditChangePropertyInternal calls
 		// MaterialGraph->RebuildGraph() and the editor display updates correctly.
 		FPropertyChangedEvent ChangeEvent(Prop);
@@ -3412,11 +3517,49 @@ FMonolithActionResult FMonolithMaterialActions::SetExpressionProperty(const TSha
 		return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to set property '%s' to '%s' on expression '%s'"), *PropName, *ValueStr, *ExprName));
 	}
 
+	// VT compatibility check — warn on texture/sampler mismatch
+	TArray<FString> Warnings;
+	if (PropName.Equals(TEXT("Texture"), ESearchCase::IgnoreCase))
+	{
+		if (UMaterialExpressionTextureBase* TexExpr = Cast<UMaterialExpressionTextureBase>(TargetExpr))
+		{
+			UTexture* AssignedTex = TexExpr->Texture;
+			if (AssignedTex)
+			{
+				bool bSamplerIsVT = IsVirtualSamplerType(TexExpr->SamplerType);
+				bool bTextureIsVT = AssignedTex->VirtualTextureStreaming;
+
+				if (bTextureIsVT && !bSamplerIsVT)
+				{
+					Warnings.Add(FString::Printf(
+						TEXT("Texture '%s' has VirtualTextureStreaming=true but sampler type is non-VT. This will cause compilation errors. Disable VirtualTextureStreaming on the texture or change sampler type."),
+						*AssignedTex->GetName()));
+				}
+				else if (!bTextureIsVT && bSamplerIsVT)
+				{
+					Warnings.Add(FString::Printf(
+						TEXT("Texture '%s' has VirtualTextureStreaming=false but sampler type is VT. This will cause compilation errors."),
+						*AssignedTex->GetName()));
+				}
+			}
+		}
+	}
+
 	auto ResultJson = MakeShared<FJsonObject>();
 	ResultJson->SetStringField(TEXT("asset_path"), AssetPath);
 	ResultJson->SetStringField(TEXT("expression_name"), ExprName);
 	ResultJson->SetStringField(TEXT("property_name"), PropName);
 	ResultJson->SetStringField(TEXT("value"), ValueStr);
+
+	if (Warnings.Num() > 0)
+	{
+		TArray<TSharedPtr<FJsonValue>> WarningArray;
+		for (const FString& W : Warnings)
+		{
+			WarningArray.Add(MakeShared<FJsonValueString>(W));
+		}
+		ResultJson->SetArrayField(TEXT("warnings"), WarningArray);
+	}
 
 	return FMonolithActionResult::Success(ResultJson);
 }
@@ -3559,6 +3702,73 @@ FMonolithActionResult FMonolithMaterialActions::AutoLayout(const TSharedPtr<FJso
 		return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to load asset at '%s'"), *AssetPath));
 	}
 
+	FString Formatter = TEXT("auto");
+	if (Params->HasField(TEXT("formatter")))
+	{
+		Formatter = Params->GetStringField(TEXT("formatter"));
+	}
+
+	// Validate formatter
+	if (Formatter != TEXT("auto") && Formatter != TEXT("blueprint_assist") && Formatter != TEXT("monolith"))
+	{
+		return FMonolithActionResult::Error(FString::Printf(
+			TEXT("Unknown formatter '%s'. Valid: 'auto', 'blueprint_assist', 'monolith'"), *Formatter));
+	}
+
+	// --- BA formatter path (UMaterial only — MaterialFunctions have no MaterialGraph) ---
+	if (Formatter == TEXT("auto") || Formatter == TEXT("blueprint_assist"))
+	{
+		bool bExplicitBA = (Formatter == TEXT("blueprint_assist"));
+
+		UMaterial* Mat = Cast<UMaterial>(LoadedAsset);
+		UEdGraph* MaterialGraph = (Mat && Mat->MaterialGraph) ? Mat->MaterialGraph : nullptr;
+
+		bool bBAAvailable = MaterialGraph
+			&& IMonolithGraphFormatter::IsAvailable()
+			&& IMonolithGraphFormatter::Get().SupportsGraph(MaterialGraph);
+
+		if (bBAAvailable)
+		{
+			int32 NodesFormatted = 0;
+			FString ErrorMessage;
+			if (IMonolithGraphFormatter::Get().FormatGraph(MaterialGraph, NodesFormatted, ErrorMessage))
+			{
+				auto Result = MakeShared<FJsonObject>();
+				Result->SetStringField(TEXT("asset_path"), AssetPath);
+				Result->SetStringField(TEXT("type"), TEXT("Material"));
+				Result->SetStringField(TEXT("formatter_used"), TEXT("blueprint_assist"));
+				Result->SetNumberField(TEXT("nodes_formatted"), NodesFormatted);
+				Result->SetBoolField(TEXT("positions_changed"), true);
+
+				FMonolithFormatterInfo Info = IMonolithGraphFormatter::Get().GetFormatterInfo(MaterialGraph);
+				Result->SetStringField(TEXT("formatter_type"), Info.FormatterType);
+				Result->SetStringField(TEXT("graph_class"), Info.GraphClassName);
+				return FMonolithActionResult::Success(Result);
+			}
+
+			if (bExplicitBA)
+			{
+				return FMonolithActionResult::Error(FString::Printf(
+					TEXT("Blueprint Assist formatter failed: %s"), *ErrorMessage));
+			}
+			// auto mode: fall through to built-in
+		}
+		else if (bExplicitBA)
+		{
+			if (!MaterialGraph)
+			{
+				return FMonolithActionResult::Error(
+					TEXT("Blueprint Assist formatting is only supported for UMaterial assets (not MaterialFunctions). "
+						 "Use formatter='monolith' for MaterialFunction layout."));
+			}
+			return FMonolithActionResult::Error(
+				TEXT("Blueprint Assist formatter is not available. "
+					 "Install Blueprint Assist and restart the editor, or ensure the material is open in an editor tab."));
+		}
+	}
+
+	// --- Built-in UMaterialEditingLibrary path ---
+
 	auto ResultJson = MakeShared<FJsonObject>();
 	ResultJson->SetStringField(TEXT("asset_path"), AssetPath);
 
@@ -3570,7 +3780,8 @@ FMonolithActionResult FMonolithMaterialActions::AutoLayout(const TSharedPtr<FJso
 		UMaterialEditingLibrary::LayoutMaterialFunctionExpressions(MatFunc);
 		ResultJson->SetStringField(TEXT("type"), TEXT("MaterialFunction"));
 		ResultJson->SetNumberField(TEXT("expression_count"), ExprCount);
-		ResultJson->SetBoolField(TEXT("positions_changed"), true);  // UX #3
+		ResultJson->SetBoolField(TEXT("positions_changed"), true);
+		ResultJson->SetStringField(TEXT("formatter_used"), TEXT("monolith"));
 		return FMonolithActionResult::Success(ResultJson);
 	}
 
@@ -3582,7 +3793,8 @@ FMonolithActionResult FMonolithMaterialActions::AutoLayout(const TSharedPtr<FJso
 		UMaterialEditingLibrary::LayoutMaterialExpressions(Mat);
 		ResultJson->SetStringField(TEXT("type"), TEXT("Material"));
 		ResultJson->SetNumberField(TEXT("expression_count"), ExprCount);
-		ResultJson->SetBoolField(TEXT("positions_changed"), true);  // UX #3
+		ResultJson->SetBoolField(TEXT("positions_changed"), true);
+		ResultJson->SetStringField(TEXT("formatter_used"), TEXT("monolith"));
 		return FMonolithActionResult::Success(ResultJson);
 	}
 
@@ -4301,7 +4513,21 @@ FMonolithActionResult FMonolithMaterialActions::SetInstanceParameters(const TSha
 	UMaterialInstanceConstant* MIC = LoadedAsset ? Cast<UMaterialInstanceConstant>(LoadedAsset) : nullptr;
 	if (!MIC)
 	{
-		return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to load material instance at '%s'"), *AssetPath));
+		if (Cast<UMaterial>(LoadedAsset))
+		{
+			return FMonolithActionResult::Error(FString::Printf(
+				TEXT("'%s' is a Material, not a Material Instance. Use 'set_expression_property' to modify expression defaults on base materials, or create a Material Instance with 'create_material_instance'."),
+				*AssetPath));
+		}
+		if (Cast<UMaterialFunction>(LoadedAsset))
+		{
+			return FMonolithActionResult::Error(FString::Printf(
+				TEXT("'%s' is a Material Function, not a Material Instance. Use 'set_expression_property' to modify expression defaults."),
+				*AssetPath));
+		}
+		return FMonolithActionResult::Error(FString::Printf(
+			TEXT("Failed to load material instance at '%s' (loaded as %s)"),
+			*AssetPath, LoadedAsset ? *LoadedAsset->GetClass()->GetName() : TEXT("null")));
 	}
 
 	const TArray<TSharedPtr<FJsonValue>>* ParamArray = nullptr;
