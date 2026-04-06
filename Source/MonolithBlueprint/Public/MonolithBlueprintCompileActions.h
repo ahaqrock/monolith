@@ -15,4 +15,7 @@ public:
 
 	// Phase 1F — save_asset
 	static FMonolithActionResult HandleSaveAsset(const TSharedPtr<FJsonObject>& Params);
+
+	// create_data_asset — create a proper DataAsset instance (not a Blueprint)
+	static FMonolithActionResult HandleCreateDataAsset(const TSharedPtr<FJsonObject>& Params);
 };

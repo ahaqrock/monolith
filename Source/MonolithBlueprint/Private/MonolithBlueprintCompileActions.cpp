@@ -69,6 +69,17 @@ void FMonolithBlueprintCompileActions::RegisterActions(FMonolithToolRegistry& Re
 		FParamSchemaBuilder()
 			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Asset path to save"))
 			.Build());
+
+	Registry.RegisterAction(TEXT("blueprint"), TEXT("create_data_asset"),
+		TEXT("Create a proper DataAsset instance (not a Blueprint child) at the given save path. "
+			 "The class can be a C++ class name (e.g. 'PrimaryDataAsset'), a Blueprint generated class name "
+			 "(e.g. 'BP_ClocksDataAsset_C'), or a Blueprint asset path (e.g. '/Game/SC/Gameplay/PDA/Clocks/BP_ClocksDataAsset')."),
+		FMonolithActionHandler::CreateStatic(&HandleCreateDataAsset),
+		FParamSchemaBuilder()
+			.Required(TEXT("save_path"),         TEXT("string"),  TEXT("Asset save path, e.g. /Game/SC/Misc/DataAsset/Clocks/DA_Clocks_Analog_01"))
+			.Required(TEXT("data_asset_class"),  TEXT("string"),  TEXT("DataAsset class: C++ name, generated class name (_C suffix), or Blueprint asset path"))
+			.Optional(TEXT("skip_save"),         TEXT("boolean"), TEXT("Skip the synchronous package save (default: false)"), TEXT("false"))
+			.Build());
 }
 
 // ============================================================
@@ -618,5 +629,152 @@ FMonolithActionResult FMonolithBlueprintCompileActions::HandleSaveAsset(const TS
 	{
 		return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to save asset: %s"), *AssetPath));
 	}
+	return FMonolithActionResult::Success(Root);
+}
+
+// ============================================================
+//  create_data_asset
+//  Creates a proper UDataAsset instance (not a Blueprint child).
+//  Accepts C++ class name, generated class name (_C), or Blueprint asset path.
+// ============================================================
+
+FMonolithActionResult FMonolithBlueprintCompileActions::HandleCreateDataAsset(const TSharedPtr<FJsonObject>& Params)
+{
+	FString SavePath = Params->GetStringField(TEXT("save_path"));
+	if (SavePath.IsEmpty())
+	{
+		return FMonolithActionResult::Error(TEXT("Missing required parameter: save_path"));
+	}
+
+	FString ClassSpec = Params->GetStringField(TEXT("data_asset_class"));
+	if (ClassSpec.IsEmpty())
+	{
+		return FMonolithActionResult::Error(TEXT("Missing required parameter: data_asset_class"));
+	}
+
+	// Extract asset name from save path
+	int32 LastSlash;
+	if (!SavePath.FindLastChar(TEXT('/'), LastSlash))
+	{
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Invalid save_path — must contain '/': %s"), *SavePath));
+	}
+	FString AssetName = SavePath.Mid(LastSlash + 1);
+	if (AssetName.IsEmpty())
+	{
+		return FMonolithActionResult::Error(FString::Printf(TEXT("save_path must not end with '/': %s"), *SavePath));
+	}
+
+	// ---- Resolve the DataAsset class ----
+	UClass* DataAssetClass = nullptr;
+
+	// 1. Direct class lookup (works for C++ names and generated _C names)
+	DataAssetClass = FindFirstObject<UClass>(*ClassSpec, EFindFirstObjectOptions::NativeFirst);
+
+	// 2. If ClassSpec looks like an asset path ("/Game/..."), load the Blueprint and get generated class
+	if (!DataAssetClass && ClassSpec.StartsWith(TEXT("/Game/")))
+	{
+		UObject* LoadedObj = FMonolithAssetUtils::LoadAssetByPath(ClassSpec);
+		if (UBlueprint* BP = Cast<UBlueprint>(LoadedObj))
+		{
+			DataAssetClass = BP->GeneratedClass;
+		}
+		else if (LoadedObj && LoadedObj->IsA<UClass>())
+		{
+			DataAssetClass = Cast<UClass>(LoadedObj);
+		}
+	}
+
+	// 3. If ClassSpec ends with _C, try stripping it and loading as Blueprint
+	if (!DataAssetClass && ClassSpec.EndsWith(TEXT("_C")))
+	{
+		FString BaseName = ClassSpec.LeftChop(2);
+		// Search Asset Registry for a Blueprint with this generated class name
+		IAssetRegistry& AR = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry")).Get();
+		TArray<FAssetData> Results;
+		AR.GetAssetsByClass(FTopLevelAssetPath(TEXT("/Script/Engine"), TEXT("Blueprint")), Results);
+		for (const FAssetData& AD : Results)
+		{
+			FString GenClassName = AD.GetTagValueRef<FString>(FBlueprintTags::GeneratedClassPath);
+			if (GenClassName.EndsWith(ClassSpec) || GenClassName.EndsWith(BaseName))
+			{
+				UObject* LoadedObj = FMonolithAssetUtils::LoadAssetByPath(AD.GetSoftObjectPath().ToString().LeftChop(GenClassName.Len() - AD.AssetName.ToString().Len()));
+				if (UBlueprint* BP = Cast<UBlueprint>(AD.GetAsset()))
+				{
+					DataAssetClass = BP->GeneratedClass;
+					break;
+				}
+			}
+		}
+		// Simpler fallback: try FindFirstObject with the _C name as-is
+		if (!DataAssetClass)
+		{
+			DataAssetClass = FindFirstObject<UClass>(*ClassSpec, EFindFirstObjectOptions::NativeFirst);
+		}
+	}
+
+	if (!DataAssetClass)
+	{
+		return FMonolithActionResult::Error(FString::Printf(
+			TEXT("DataAsset class not found: '%s'. Provide a C++ class name, a generated class name (e.g. 'BP_ClocksDataAsset_C'), or a Blueprint asset path (e.g. '/Game/SC/Gameplay/PDA/Clocks/BP_ClocksDataAsset')."),
+			*ClassSpec));
+	}
+
+	// Validate it's a DataAsset subclass
+	if (!DataAssetClass->IsChildOf(UDataAsset::StaticClass()))
+	{
+		return FMonolithActionResult::Error(FString::Printf(
+			TEXT("Class '%s' is not a subclass of DataAsset (resolved: %s)"),
+			*ClassSpec, *DataAssetClass->GetPathName()));
+	}
+
+	// Guard: check Asset Registry for existing asset
+	IAssetRegistry& AR2 = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry")).Get();
+	FAssetData ExistingAsset = AR2.GetAssetByObjectPath(FSoftObjectPath(SavePath + TEXT(".") + AssetName));
+	if (ExistingAsset.IsValid())
+	{
+		return FMonolithActionResult::Error(FString::Printf(
+			TEXT("Asset already exists at '%s'. Delete it first or use a different path."), *SavePath));
+	}
+	if (FindObject<UObject>(nullptr, *(SavePath + TEXT(".") + AssetName)))
+	{
+		return FMonolithActionResult::Error(FString::Printf(
+			TEXT("Asset already exists in memory at '%s'. Delete it first."), *SavePath));
+	}
+
+	// Create the package
+	UPackage* Package = CreatePackage(*SavePath);
+	if (!Package)
+	{
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to create package: %s"), *SavePath));
+	}
+	Package->FullyLoad();
+
+	// Create the DataAsset object
+	UObject* NewDA = NewObject<UObject>(Package, DataAssetClass, FName(*AssetName),
+		RF_Public | RF_Standalone | RF_Transactional);
+
+	if (!NewDA)
+	{
+		return FMonolithActionResult::Error(FString::Printf(
+			TEXT("Failed to create DataAsset of class '%s' at '%s'"),
+			*DataAssetClass->GetName(), *SavePath));
+	}
+
+	Package->MarkPackageDirty();
+	FAssetRegistryModule::AssetCreated(NewDA);
+
+	bool bSkipSave = Params->HasField(TEXT("skip_save")) && Params->GetBoolField(TEXT("skip_save"));
+	bool bSaved = false;
+	if (!bSkipSave)
+	{
+		bSaved = UEditorAssetLibrary::SaveLoadedAsset(NewDA, false);
+	}
+
+	TSharedPtr<FJsonObject> Root = MakeShared<FJsonObject>();
+	Root->SetStringField(TEXT("asset_path"),    SavePath);
+	Root->SetStringField(TEXT("asset_class"),   DataAssetClass->GetName());
+	Root->SetStringField(TEXT("asset_name"),    AssetName);
+	Root->SetBoolField(TEXT("saved"),           bSaved);
+	Root->SetBoolField(TEXT("success"),         true);
 	return FMonolithActionResult::Success(Root);
 }

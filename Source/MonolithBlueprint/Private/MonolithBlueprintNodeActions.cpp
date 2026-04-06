@@ -23,6 +23,8 @@
 #include "K2Node_Event.h"
 #include "K2Node_Self.h"
 #include "K2Node_FunctionResult.h"
+#include "K2Node_CallDelegate.h"
+#include "K2Node_CallArrayFunction.h"
 #include "K2Node_MakeStruct.h"
 #include "K2Node_BreakStruct.h"
 #include "K2Node_SwitchEnum.h"
@@ -139,6 +141,18 @@ static const TMap<FString, FNodeAlias>& GetNodeAliases()
 		Aliases.Add(TEXT("is_valid"),       {TEXT("CallFunction"), {{TEXT("function_name"), TEXT("IsValid")}, {TEXT("target_class"), TEXT("KismetSystemLibrary")}}});
 		Aliases.Add(TEXT("delay"),          {TEXT("CallFunction"), {{TEXT("function_name"), TEXT("Delay")}, {TEXT("target_class"), TEXT("KismetSystemLibrary")}}});
 		Aliases.Add(TEXT("retriggerabledelay"), {TEXT("CallFunction"), {{TEXT("function_name"), TEXT("RetriggerableDelay")}, {TEXT("target_class"), TEXT("KismetSystemLibrary")}}});
+
+		// --- CallDelegate / Event Dispatcher aliases ---
+		Aliases.Add(TEXT("call_delegate"),     {TEXT("CallDelegate"), {}});
+		Aliases.Add(TEXT("calldelegate"),      {TEXT("CallDelegate"), {}});
+		Aliases.Add(TEXT("call_dispatcher"),   {TEXT("CallDelegate"), {}});
+		Aliases.Add(TEXT("dispatch"),          {TEXT("CallDelegate"), {}});
+
+		// --- InterfaceCall aliases ---
+		Aliases.Add(TEXT("interface_call"),    {TEXT("InterfaceCall"), {}});
+		Aliases.Add(TEXT("interfacecall"),     {TEXT("InterfaceCall"), {}});
+		Aliases.Add(TEXT("call_interface"),    {TEXT("InterfaceCall"), {}});
+		Aliases.Add(TEXT("interface_message"), {TEXT("InterfaceCall"), {}});
 	}
 	return Aliases;
 }
@@ -173,7 +187,7 @@ bool MonolithBlueprintInternal::HasCustomEventNamed(UBlueprint* BP, FName EventN
 void FMonolithBlueprintNodeActions::RegisterActions(FMonolithToolRegistry& Registry)
 {
 	Registry.RegisterAction(TEXT("blueprint"), TEXT("add_node"),
-		TEXT("Add a new node to a Blueprint graph. Supports CallFunction, VariableGet, VariableSet, CustomEvent, Branch, Sequence, MacroInstance, SpawnActorFromClass, DynamicCast, Self, Return, MakeStruct, BreakStruct, SwitchOnEnum, SwitchOnInt, SwitchOnString, FormatText, MakeArray, Select node types. Also supports shorthand aliases: ForEachLoop, ForLoop, ForLoopWithBreak, DoOnce, FlipFlop, Gate (macro shortcuts), IsValid, Delay, RetriggerableDelay (function shortcuts), make_struct, break_struct, switch_enum, switch_int, switch_string, format_text, make_array, select."),
+		TEXT("Add a new node to a Blueprint graph. Supports CallFunction, VariableGet, VariableSet, CustomEvent, Branch, Sequence, MacroInstance, SpawnActorFromClass, DynamicCast, Self, Return, MakeStruct, BreakStruct, SwitchOnEnum, SwitchOnInt, SwitchOnString, FormatText, MakeArray, Select, CallDelegate (event dispatcher call — requires delegate_name), InterfaceCall (interface function call — requires function_name, optional interface_path). Also supports shorthand aliases: ForEachLoop, ForLoop, ForLoopWithBreak, DoOnce, FlipFlop, Gate (macro shortcuts), IsValid, Delay, RetriggerableDelay (function shortcuts), call_delegate/dispatch, interface_call/interface_message."),
 		FMonolithActionHandler::CreateStatic(&HandleAddNode),
 		FParamSchemaBuilder()
 			.Required(TEXT("asset_path"),       TEXT("string"),  TEXT("Blueprint asset path"))
@@ -461,7 +475,14 @@ FMonolithActionResult FMonolithBlueprintNodeActions::HandleAddNode(const TShared
 
 		FString TargetClassName = Params->GetStringField(TEXT("target_class"));
 
-		UK2Node_CallFunction* CallNode = NewObject<UK2Node_CallFunction>(Graph);
+		// Detect if this is an array function — array functions need UK2Node_CallArrayFunction
+		// for proper wildcard pin type propagation
+		bool bIsArrayFunc = FuncName.StartsWith(TEXT("Array_")) ||
+			(TargetClassName.Contains(TEXT("KismetArrayLibrary")) || TargetClassName.Contains(TEXT("ArrayLibrary")));
+
+		UK2Node_CallFunction* CallNode = bIsArrayFunc
+			? NewObject<UK2Node_CallArrayFunction>(Graph)
+			: NewObject<UK2Node_CallFunction>(Graph);
 
 		// Build list of function name variants to try:
 		// Blueprint-callable wrappers use K2_ prefix (e.g. GetActorLocation → K2_GetActorLocation)
@@ -938,6 +959,169 @@ FMonolithActionResult FMonolithBlueprintNodeActions::HandleAddNode(const TShared
 		ReturnNode->AllocateDefaultPins();
 		NewNode = ReturnNode;
 	}
+	// ---- CallDelegate (Event Dispatcher call) ----
+	else if (NodeType == TEXT("CallDelegate"))
+	{
+		FString DelegateName = Params->GetStringField(TEXT("delegate_name"));
+		if (DelegateName.IsEmpty())
+		{
+			return FMonolithActionResult::Error(TEXT("CallDelegate node requires 'delegate_name' (name of event dispatcher)"));
+		}
+
+		// The Blueprint must be compiled for the generated class to have the delegate property
+		UClass* GenClass = BP->GeneratedClass ? BP->GeneratedClass : BP->SkeletonGeneratedClass;
+		if (!GenClass)
+		{
+			return FMonolithActionResult::Error(TEXT("Blueprint has no generated class. Compile the Blueprint first."));
+		}
+
+		// Search for the multicast delegate property — try ALL property types
+		// Blueprint event dispatchers may use FMulticastInlineDelegateProperty or FMulticastSparseDelegateProperty
+		FProperty* MCDProp = nullptr;
+		TArray<FString> NameCandidates;
+		NameCandidates.Add(DelegateName);
+		NameCandidates.Add(DelegateName + TEXT("_EventDispatcher"));
+		NameCandidates.Add(DelegateName + TEXT("__pf"));  // Possible BP-compiled suffix
+
+		for (TFieldIterator<FProperty> PropIt(GenClass, EFieldIteratorFlags::IncludeSuper); PropIt; ++PropIt)
+		{
+			// Check if this is any type of multicast delegate
+			if (!CastField<FMulticastDelegateProperty>(*PropIt))
+				continue;
+
+			FString PropName = PropIt->GetName();
+			for (const FString& Candidate : NameCandidates)
+			{
+				if (PropName == Candidate || PropName.Contains(DelegateName))
+				{
+					MCDProp = *PropIt;
+					break;
+				}
+			}
+			if (MCDProp) break;
+		}
+
+		if (!MCDProp)
+		{
+			// Fallback: Search via the skeleton generated class
+			UClass* SkelClass = BP->SkeletonGeneratedClass;
+			if (SkelClass && SkelClass != GenClass)
+			{
+				for (TFieldIterator<FProperty> PropIt(SkelClass, EFieldIteratorFlags::IncludeSuper); PropIt; ++PropIt)
+				{
+					if (!CastField<FMulticastDelegateProperty>(*PropIt))
+						continue;
+					if (PropIt->GetName().Contains(DelegateName))
+					{
+						MCDProp = *PropIt;
+						break;
+					}
+				}
+			}
+		}
+
+		if (!MCDProp)
+		{
+			// List ALL multicast delegate properties for debug
+			TArray<FString> AvailableDispatchers;
+			for (TFieldIterator<FProperty> PropIt(GenClass, EFieldIteratorFlags::IncludeSuper); PropIt; ++PropIt)
+			{
+				if (CastField<FMulticastDelegateProperty>(*PropIt))
+				{
+					AvailableDispatchers.Add(FString::Printf(TEXT("%s (%s)"), *PropIt->GetName(), *PropIt->GetClass()->GetName()));
+				}
+			}
+			// Also check skeleton class
+			if (BP->SkeletonGeneratedClass)
+			{
+				for (TFieldIterator<FProperty> PropIt(BP->SkeletonGeneratedClass); PropIt; ++PropIt)
+				{
+					if (CastField<FMulticastDelegateProperty>(*PropIt))
+					{
+						AvailableDispatchers.AddUnique(FString::Printf(TEXT("%s (%s) [skel]"), *PropIt->GetName(), *PropIt->GetClass()->GetName()));
+					}
+				}
+			}
+			return FMonolithActionResult::Error(FString::Printf(
+				TEXT("Delegate property '%s' not found. Available MC delegates (gen+skel): %s"),
+				*DelegateName,
+				AvailableDispatchers.Num() > 0 ? *FString::Join(AvailableDispatchers, TEXT(", ")) : TEXT("(none — compile the Blueprint first)")));
+		}
+
+		UK2Node_CallDelegate* DelegateNode = NewObject<UK2Node_CallDelegate>(Graph);
+		DelegateNode->SetFromProperty(MCDProp, false, MCDProp->GetOwnerClass());
+		DelegateNode->NodePosX = PosX;
+		DelegateNode->NodePosY = PosY;
+		Graph->AddNode(DelegateNode, true, false);
+		DelegateNode->AllocateDefaultPins();
+
+		// Verify the node got proper pins (self + exec at minimum)
+		bool bHasNonExecPins = false;
+		for (const UEdGraphPin* Pin : DelegateNode->Pins)
+		{
+			if (Pin && Pin->PinType.PinCategory != UEdGraphSchema_K2::PC_Exec && Pin->PinName != TEXT("self"))
+			{
+				bHasNonExecPins = true;
+				break;
+			}
+		}
+
+		NewNode = DelegateNode;
+	}
+	// ---- InterfaceCall (call function on actor via Blueprint Interface) ----
+	else if (NodeType == TEXT("InterfaceCall"))
+	{
+		FString FuncName = Params->GetStringField(TEXT("function_name"));
+		if (FuncName.IsEmpty())
+		{
+			return FMonolithActionResult::Error(TEXT("InterfaceCall node requires 'function_name'"));
+		}
+
+		FString InterfacePath = Params->GetStringField(TEXT("interface_path"));
+
+		// Find the interface function
+		UFunction* InterfaceFunc = nullptr;
+
+		if (!InterfacePath.IsEmpty())
+		{
+			// Load the interface Blueprint
+			UBlueprint* InterfaceBP = Cast<UBlueprint>(StaticLoadObject(UBlueprint::StaticClass(), nullptr, *InterfacePath));
+			if (InterfaceBP && InterfaceBP->GeneratedClass)
+			{
+				InterfaceFunc = InterfaceBP->GeneratedClass->FindFunctionByName(FName(*FuncName));
+			}
+		}
+
+		if (!InterfaceFunc)
+		{
+			// Search all loaded interface classes
+			for (TObjectIterator<UClass> It; It; ++It)
+			{
+				if (It->IsChildOf(UInterface::StaticClass()) || It->HasAnyClassFlags(CLASS_Interface))
+				{
+					InterfaceFunc = It->FindFunctionByName(FName(*FuncName));
+					if (InterfaceFunc)
+						break;
+				}
+			}
+		}
+
+		if (!InterfaceFunc)
+		{
+			return FMonolithActionResult::Error(FString::Printf(
+				TEXT("Interface function '%s' not found. Provide 'interface_path' to narrow the search."), *FuncName));
+		}
+
+		// Create UK2Node_CallFunction with bIsInterfaceCall = true
+		// This is how the editor creates interface calls — it's a regular CallFunction but flagged as interface
+		UK2Node_CallFunction* InterfaceCallNode = NewObject<UK2Node_CallFunction>(Graph);
+		InterfaceCallNode->SetFromFunction(InterfaceFunc);
+		InterfaceCallNode->NodePosX = PosX;
+		InterfaceCallNode->NodePosY = PosY;
+		Graph->AddNode(InterfaceCallNode, true, false);
+		InterfaceCallNode->AllocateDefaultPins();
+		NewNode = InterfaceCallNode;
+	}
 	else
 	{
 		// Generic K2Node fallback — try to find any UK2Node subclass by name
@@ -1106,6 +1290,48 @@ FMonolithActionResult FMonolithBlueprintNodeActions::HandleConnectPins(const TSh
 		return FMonolithActionResult::Error(FString::Printf(
 			TEXT("TryCreateConnection failed for '%s.%s' -> '%s.%s'"),
 			*SourceNodeId, *SourcePinName, *TargetNodeId, *TargetPinName));
+	}
+
+	// Notify both nodes about the connection change
+	SrcNode->PinConnectionListChanged(SrcPin);
+	TgtNode->PinConnectionListChanged(TgtPin);
+
+	// If either pin was/is a wildcard, reconstruct the node to propagate resolved types.
+	// UE's array utility nodes (Array_Add, Array_Get, etc.) override ReconstructNode()
+	// to resolve wildcard pins based on connected types. PinConnectionListChanged alone
+	// is NOT sufficient for these nodes.
+	bool bNeedsReconstruct = false;
+	for (const UEdGraphPin* Pin : SrcNode->Pins)
+	{
+		if (Pin && Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_Wildcard)
+		{
+			bNeedsReconstruct = true;
+			break;
+		}
+	}
+	if (!bNeedsReconstruct)
+	{
+		for (const UEdGraphPin* Pin : TgtNode->Pins)
+		{
+			if (Pin && Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_Wildcard)
+			{
+				bNeedsReconstruct = true;
+				break;
+			}
+		}
+	}
+	if (bNeedsReconstruct)
+	{
+		// ReconstructNode preserves existing connections while re-allocating pins
+		// with resolved types from the connected pins
+		if (SrcNode->Pins.ContainsByPredicate([](const UEdGraphPin* P){ return P && P->PinType.PinCategory == UEdGraphSchema_K2::PC_Wildcard; }))
+		{
+			SrcNode->ReconstructNode();
+		}
+		if (TgtNode->Pins.ContainsByPredicate([](const UEdGraphPin* P){ return P && P->PinType.PinCategory == UEdGraphSchema_K2::PC_Wildcard; }))
+		{
+			TgtNode->ReconstructNode();
+		}
 	}
 
 	FBlueprintEditorUtils::MarkBlueprintAsModified(BP);
@@ -2455,6 +2681,99 @@ FMonolithActionResult FMonolithBlueprintNodeActions::HandleAddEventNode(const TS
 				// Keep walking up — we want the topmost class that declares it
 			}
 		}
+	}
+
+	// If not found in parent chain, search implemented interfaces
+	if (!EventFunc)
+	{
+		for (const FBPInterfaceDescription& InterfaceDesc : BP->ImplementedInterfaces)
+		{
+			if (InterfaceDesc.Interface)
+			{
+				UFunction* TestFunc = InterfaceDesc.Interface->FindFunctionByName(EventFName);
+				if (TestFunc)
+				{
+					DeclaringClass = InterfaceDesc.Interface;
+					EventFunc = TestFunc;
+					break;
+				}
+			}
+		}
+	}
+
+	// Interface functions with output params need a function graph, not an event node
+	bool bIsInterfaceClass = DeclaringClass && DeclaringClass->HasAnyClassFlags(CLASS_Interface);
+	bool bHasOutputParams = false;
+	if (bIsInterfaceClass && EventFunc)
+	{
+		for (TFieldIterator<FProperty> It(EventFunc); It; ++It)
+		{
+			if (It->HasAnyPropertyFlags(CPF_OutParm | CPF_ReturnParm))
+			{
+				bHasOutputParams = true;
+				break;
+			}
+		}
+	}
+
+	if (bIsInterfaceClass && bHasOutputParams && EventFunc)
+	{
+		// Check if function graph already exists
+		for (UEdGraph* G : BP->FunctionGraphs)
+		{
+			if (G && G->GetName() == ResolvedEventName)
+			{
+				return FMonolithActionResult::Error(FString::Printf(
+					TEXT("Function graph '%s' already exists in this Blueprint"), *ResolvedEventName));
+			}
+		}
+
+		UEdGraph* NewGraph = FBlueprintEditorUtils::CreateNewGraph(
+			BP, EventFName, UEdGraph::StaticClass(), UEdGraphSchema_K2::StaticClass());
+		if (!NewGraph)
+		{
+			return FMonolithActionResult::Error(FString::Printf(
+				TEXT("Failed to create function graph for interface function: %s"), *ResolvedEventName));
+		}
+
+		FBlueprintEditorUtils::AddFunctionGraph<UClass>(BP, NewGraph, /*bIsUserCreated=*/false, DeclaringClass);
+
+		// Collect entry/result node info
+		UK2Node_FunctionEntry* EntryNode = nullptr;
+		UK2Node_FunctionResult* ResultNode = nullptr;
+		for (UEdGraphNode* Node : NewGraph->Nodes)
+		{
+			if (!EntryNode) EntryNode = Cast<UK2Node_FunctionEntry>(Node);
+			if (!ResultNode) ResultNode = Cast<UK2Node_FunctionResult>(Node);
+		}
+
+		FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(BP);
+
+		TSharedPtr<FJsonObject> Root = MakeShared<FJsonObject>();
+		Root->SetStringField(TEXT("graph_name"), ResolvedEventName);
+		Root->SetBoolField(TEXT("is_interface_function"), true);
+		Root->SetStringField(TEXT("interface_class"), DeclaringClass->GetName());
+		Root->SetBoolField(TEXT("has_outputs"), true);
+		if (EntryNode) Root->SetStringField(TEXT("entry_node"), EntryNode->GetName());
+		if (ResultNode) Root->SetStringField(TEXT("result_node"), ResultNode->GetName());
+
+		// Serialize entry/result pin info
+		TArray<TSharedPtr<FJsonValue>> PinsArr;
+		if (ResultNode)
+		{
+			for (UEdGraphPin* Pin : ResultNode->Pins)
+			{
+				if (Pin && Pin->Direction == EGPD_Input && Pin->PinType.PinCategory != UEdGraphSchema_K2::PC_Exec)
+				{
+					auto PinObj = MakeShared<FJsonObject>();
+					PinObj->SetStringField(TEXT("name"), Pin->PinName.ToString());
+					PinObj->SetStringField(TEXT("type"), Pin->PinType.PinCategory.ToString());
+					PinsArr.Add(MakeShared<FJsonValueObject>(PinObj));
+				}
+			}
+		}
+		Root->SetArrayField(TEXT("output_pins"), PinsArr);
+		return FMonolithActionResult::Success(Root);
 	}
 
 	// If we found a native event in the inheritance chain, create an override event node

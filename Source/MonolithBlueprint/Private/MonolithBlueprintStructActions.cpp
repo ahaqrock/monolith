@@ -522,18 +522,22 @@ FMonolithActionResult FMonolithBlueprintStructActions::HandleAddDataTableRow(con
 		return FMonolithActionResult::Error(FString::Printf(TEXT("DataTable '%s' has no RowStruct set"), *AssetPath));
 	}
 
-	// Check if row already exists
+	// Check if row already exists — update in place if so
 	FName RowFName(*RowName);
+	bool bIsUpdate = false;
+	uint8* RowData = nullptr;
 	if (DataTable->GetRowMap().Contains(RowFName))
 	{
-		return FMonolithActionResult::Error(FString::Printf(
-			TEXT("Row '%s' already exists in DataTable '%s'. Remove it first or use a different name."), *RowName, *AssetPath));
+		RowData = DataTable->GetRowMap()[RowFName];
+		bIsUpdate = true;
 	}
-
-	// Allocate and initialize row memory
-	const int32 StructSize = RowStruct->GetStructureSize();
-	uint8* RowData = static_cast<uint8*>(FMemory::Malloc(StructSize));
-	RowStruct->InitializeStruct(RowData);
+	else
+	{
+		// Allocate and initialize new row memory
+		const int32 StructSize = RowStruct->GetStructureSize();
+		RowData = static_cast<uint8*>(FMemory::Malloc(StructSize));
+		RowStruct->InitializeStruct(RowData);
+	}
 
 	// Populate fields from the values JSON object
 	TArray<FString> SetFields;
@@ -616,12 +620,16 @@ FMonolithActionResult FMonolithBlueprintStructActions::HandleAddDataTableRow(con
 		}
 	}
 
-	// Add the row to the DataTable — uses the uint8*/UScriptStruct overload which copies internally
-	DataTable->AddRow(RowFName, RowData, RowStruct);
+	if (!bIsUpdate)
+	{
+		// Add the new row to the DataTable — uses the uint8*/UScriptStruct overload which copies internally
+		DataTable->AddRow(RowFName, RowData, RowStruct);
 
-	// Free our temporary copy
-	RowStruct->DestroyStruct(RowData);
-	FMemory::Free(RowData);
+		// Free our temporary copy
+		RowStruct->DestroyStruct(RowData);
+		FMemory::Free(RowData);
+	}
+	// For updates, RowData points directly to the table's storage — already modified in place
 
 	DataTable->Modify();
 	DataTable->MarkPackageDirty();
@@ -630,6 +638,7 @@ FMonolithActionResult FMonolithBlueprintStructActions::HandleAddDataTableRow(con
 	TSharedPtr<FJsonObject> Root = MakeShared<FJsonObject>();
 	Root->SetStringField(TEXT("asset_path"), AssetPath);
 	Root->SetStringField(TEXT("row_name"), RowName);
+	Root->SetBoolField(TEXT("updated"), bIsUpdate);
 	Root->SetNumberField(TEXT("fields_set"), SetFields.Num());
 
 	TArray<TSharedPtr<FJsonValue>> SetArr;

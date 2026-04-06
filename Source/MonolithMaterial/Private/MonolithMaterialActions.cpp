@@ -266,6 +266,8 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 			.Optional(TEXT("used_with_morph_targets"), TEXT("bool"), TEXT("Mark as used with morph targets"))
 			.Optional(TEXT("used_with_instanced_static_meshes"), TEXT("bool"), TEXT("Mark as used with instanced static meshes"))
 			.Optional(TEXT("used_with_static_lighting"), TEXT("bool"), TEXT("Mark as used with static lighting"))
+			.Optional(TEXT("translucency_lighting_mode"), TEXT("string"), TEXT("VolumetricNonDirectional, VolumetricDirectional, VolumetricPerVertexNonDirectional, VolumetricPerVertexDirectional, Surface, SurfacePerPixelLighting"))
+			.Optional(TEXT("is_thin_surface"), TEXT("bool"), TEXT("Render as thin surface (Substrate materials)"))
 			.Build());
 
 	Registry.RegisterAction(TEXT("material"), TEXT("delete_expression"),
@@ -582,6 +584,8 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 			.Optional(TEXT("used_with_static_lighting"), TEXT("bool"), TEXT("Enable StaticLighting usage"))
 			.Optional(TEXT("fully_rough"), TEXT("bool"), TEXT("Enable fully rough"))
 			.Optional(TEXT("cast_shadow_as_masked"), TEXT("bool"), TEXT("Cast shadow as masked"))
+			.Optional(TEXT("translucency_lighting_mode"), TEXT("string"), TEXT("VolumetricNonDirectional, VolumetricDirectional, VolumetricPerVertexNonDirectional, VolumetricPerVertexDirectional, Surface, SurfacePerPixelLighting"))
+			.Optional(TEXT("is_thin_surface"), TEXT("bool"), TEXT("Render as thin surface (Substrate materials)"))
 			.Build());
 
 	Registry.RegisterAction(TEXT("material"), TEXT("batch_recompile"),
@@ -2873,6 +2877,25 @@ FMonolithActionResult FMonolithMaterialActions::SetMaterialProperty(const TShare
 		bool Val = Params->GetBoolField(TEXT("cast_shadow_as_masked"));
 		Mat->bCastDynamicShadowAsMasked = Val;
 		RecordChange(TEXT("cast_shadow_as_masked"), Val ? TEXT("true") : TEXT("false"));
+	}
+	if (Params->HasField(TEXT("translucency_lighting_mode")))
+	{
+		FString Val = Params->GetStringField(TEXT("translucency_lighting_mode"));
+		FString EnumError;
+		ETranslucencyLightingMode ParsedMode;
+		if (!ParseEnum<ETranslucencyLightingMode>(Val, ParsedMode, EnumError))
+		{
+			GEditor->EndTransaction();
+			return FMonolithActionResult::Error(FString::Printf(TEXT("translucency_lighting_mode: %s"), *EnumError));
+		}
+		Mat->TranslucencyLightingMode = ParsedMode;
+		RecordChange(TEXT("translucency_lighting_mode"), Val);
+	}
+	if (Params->HasField(TEXT("is_thin_surface")))
+	{
+		bool Val = Params->GetBoolField(TEXT("is_thin_surface"));
+		Mat->bIsThinSurface = Val;
+		RecordChange(TEXT("is_thin_surface"), Val ? TEXT("true") : TEXT("false"));
 	}
 	// Note: bOutputVelocityOnBasePass removed in UE 5.7 — velocity output is now automatic
 
@@ -7377,6 +7400,24 @@ FMonolithActionResult FMonolithMaterialActions::BatchSetMaterialProperty(const T
 		ApplyBoolProp(TEXT("dithered_lod_transition"), [&](bool V) { Mat->DitheredLODTransition = V; });
 		ApplyBoolProp(TEXT("fully_rough"), [&](bool V) { Mat->bFullyRough = V; });
 		ApplyBoolProp(TEXT("cast_shadow_as_masked"), [&](bool V) { Mat->bCastDynamicShadowAsMasked = V; });
+		ApplyBoolProp(TEXT("is_thin_surface"), [&](bool V) { Mat->bIsThinSurface = V; });
+
+		// Translucency lighting mode
+		if (Params->HasField(TEXT("translucency_lighting_mode")))
+		{
+			FString Val = Params->GetStringField(TEXT("translucency_lighting_mode"));
+			FString EnumError;
+			ETranslucencyLightingMode ParsedMode;
+			if (ParseEnum<ETranslucencyLightingMode>(Val, ParsedMode, EnumError))
+			{
+				Mat->TranslucencyLightingMode = ParsedMode;
+				RecordChange(TEXT("translucency_lighting_mode"), Val);
+			}
+			else
+			{
+				Errors.Add(FString::Printf(TEXT("translucency_lighting_mode: %s"), *EnumError));
+			}
+		}
 
 		if (Params->HasField(TEXT("opacity_mask_clip_value")))
 		{
