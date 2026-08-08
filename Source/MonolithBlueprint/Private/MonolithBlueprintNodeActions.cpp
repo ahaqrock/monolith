@@ -761,6 +761,24 @@ FMonolithActionResult FMonolithBlueprintNodeActions::HandleAddNode(const TShared
 			CastClass = FindFirstObject<UClass>(*FString::Printf(TEXT("A%s"), *CastClassName), EFindFirstObjectOptions::NativeFirst);
 		if (!CastClass && !CastClassName.StartsWith(TEXT("U")))
 			CastClass = FindFirstObject<UClass>(*FString::Printf(TEXT("U%s"), *CastClassName), EFindFirstObjectOptions::NativeFirst);
+		// Blueprint class fallback: try loading Blueprint asset and getting its generated class
+		if (!CastClass && CastClassName.Contains(TEXT("/")))
+		{
+			FString BPPath = CastClassName;
+			if (BPPath.EndsWith(TEXT("_C")))
+			{
+				BPPath = BPPath.Left(BPPath.Len() - 2);
+			}
+			if (UBlueprint* CastBP = LoadObject<UBlueprint>(nullptr, *BPPath))
+			{
+				CastClass = CastBP->GeneratedClass;
+				// Fallback: try SkeletonGeneratedClass if GeneratedClass is NULL (e.g. BP with compile errors)
+				if (!CastClass)
+				{
+					CastClass = CastBP->SkeletonGeneratedClass;
+				}
+			}
+		}
 		if (!CastClass)
 		{
 			return FMonolithActionResult::Error(FString::Printf(

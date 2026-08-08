@@ -929,12 +929,30 @@ FMonolithActionResult FMonolithBlueprintGraphActions::HandleReparentBlueprint(co
 
 	FString OldParent = BP->ParentClass ? BP->ParentClass->GetName() : TEXT("None");
 
-	UBlueprintEditorLibrary::ReparentBlueprint(BP, NewParent);
+	// "force" mode: directly set ParentClass pointer + save, skip ReparentBlueprint
+	// (avoids GC struct alignment crash when parent class is corrupted/NULL)
+	bool bForce = false;
+	if (Params->HasField(TEXT("force")))
+	{
+		bForce = Params->GetBoolField(TEXT("force"));
+	}
+
+	if (bForce)
+	{
+		BP->ParentClass = NewParent;
+		BP->MarkPackageDirty();
+		UEditorAssetLibrary::SaveLoadedAsset(BP, false);
+	}
+	else
+	{
+		UBlueprintEditorLibrary::ReparentBlueprint(BP, NewParent);
+	}
 
 	TSharedPtr<FJsonObject> Root = MakeShared<FJsonObject>();
 	Root->SetStringField(TEXT("asset_path"), AssetPath);
 	Root->SetStringField(TEXT("old_parent_class"), OldParent);
 	Root->SetStringField(TEXT("new_parent_class"), NewParent->GetName());
+	Root->SetBoolField(TEXT("force"), bForce);
 	return FMonolithActionResult::Success(Root);
 }
 
