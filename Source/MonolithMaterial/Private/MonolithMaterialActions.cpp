@@ -9968,12 +9968,11 @@ FMonolithActionResult FMonolithMaterialActions::AddExpression(const TSharedPtr<F
 	{
 		for (const auto& Pair : (*PropsObj)->Values)
 		{
-			const FString& PropName = Pair.Key;
-			FProperty* Prop = ExprClass->FindPropertyByName(FName(*PropName));
+			FProperty* Prop = ExprClass->FindPropertyByName(*Pair.Key);
 
 			if (!Prop)
 			{
-				Prop = NewExpr->GetClass()->FindPropertyByName(FName(*PropName));
+				Prop = NewExpr->GetClass()->FindPropertyByName(*Pair.Key);
 			}
 
 			if (Prop)

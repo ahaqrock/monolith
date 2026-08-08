@@ -9,6 +9,7 @@
 #include "GameFramework/Actor.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/Controller.h"
+#include "Engine/Engine.h"
 #include "Engine/World.h"
 
 #include "Perception/AISense_Hearing.h"
