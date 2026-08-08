@@ -11,6 +11,7 @@
 #include "AI/Navigation/NavigationTypes.h"
 #include "NavFilters/NavigationQueryFilter.h"
 #include "Navigation/CrowdManager.h"
+#include "AI/Navigation/NavAgentInterface.h"
 
 #include "Engine/World.h"
 #include "Engine/Engine.h"
@@ -128,7 +129,7 @@ void FMonolithAINavigationActions::RegisterActions(FMonolithToolRegistry& Regist
 		FParamSchemaBuilder()
 			.Required(TEXT("location"), TEXT("object"), TEXT("World position {x, y, z} or [x, y, z]"))
 			.Required(TEXT("extent"), TEXT("object"), TEXT("Half-extents {x, y, z} or [x, y, z]"))
-			.Optional(TEXT("folder_path"), TEXT("string"), TEXT("Outliner folder path (default: AI/Navigation)"))
+			.OptionalAssetPath(TEXT("folder_path"), TEXT("Outliner folder path (default: AI/Navigation)"))
 			.Build());
 
 	// 148. list_nav_bounds_volumes
@@ -160,7 +161,7 @@ void FMonolithAINavigationActions::RegisterActions(FMonolithToolRegistry& Regist
 		TEXT("Create a new UNavArea Blueprint with custom cost and color"),
 		FMonolithActionHandler::CreateStatic(&HandleCreateNavArea),
 		FParamSchemaBuilder()
-			.Required(TEXT("save_path"), TEXT("string"), TEXT("Package path, e.g. /Game/AI/NavArea_Water"))
+			.RequiredAssetPath(TEXT("save_path"), TEXT("Package path, e.g. /Game/AI/NavArea_Water"))
 			.Required(TEXT("name"), TEXT("string"), TEXT("Asset name"))
 			.Optional(TEXT("default_cost"), TEXT("number"), TEXT("Default traversal cost (default: 1.0)"))
 			.Optional(TEXT("fixed_area_entering_cost"), TEXT("number"), TEXT("Fixed cost applied once when entering the area (default: 0.0)"))
@@ -175,7 +176,7 @@ void FMonolithAINavigationActions::RegisterActions(FMonolithToolRegistry& Regist
 			.Required(TEXT("location"), TEXT("object"), TEXT("World position {x, y, z} or [x, y, z]"))
 			.Required(TEXT("extent"), TEXT("object"), TEXT("Half-extents {x, y, z} or [x, y, z]"))
 			.Required(TEXT("area_class"), TEXT("string"), TEXT("Nav area class name (e.g. NavArea_Null, NavArea_Obstacle, or custom)"))
-			.Optional(TEXT("folder_path"), TEXT("string"), TEXT("Outliner folder path (default: AI/Navigation)"))
+			.OptionalAssetPath(TEXT("folder_path"), TEXT("Outliner folder path (default: AI/Navigation)"))
 			.Build());
 
 	// 154. add_nav_link_proxy
@@ -187,7 +188,7 @@ void FMonolithAINavigationActions::RegisterActions(FMonolithToolRegistry& Regist
 			.Required(TEXT("end_location"), TEXT("object"), TEXT("End point {x, y, z} or [x, y, z]"))
 			.Optional(TEXT("link_type"), TEXT("string"), TEXT("'point' (default) or 'smart'"))
 			.Optional(TEXT("area_class"), TEXT("string"), TEXT("Nav area class for the link"))
-			.Optional(TEXT("folder_path"), TEXT("string"), TEXT("Outliner folder path (default: AI/Navigation)"))
+			.OptionalAssetPath(TEXT("folder_path"), TEXT("Outliner folder path (default: AI/Navigation)"))
 			.Build());
 
 	// 155. configure_nav_link
@@ -195,7 +196,7 @@ void FMonolithAINavigationActions::RegisterActions(FMonolithToolRegistry& Regist
 		TEXT("Configure an existing ANavLinkProxy: enable/disable, set area class, direction"),
 		FMonolithActionHandler::CreateStatic(&HandleConfigureNavLink),
 		FParamSchemaBuilder()
-			.Required(TEXT("actor_path"), TEXT("string"), TEXT("Actor name, label, or path in the level"))
+			.RequiredAssetPath(TEXT("actor_path"), TEXT("Actor name, label, or path in the level"))
 			.Optional(TEXT("enabled"), TEXT("boolean"), TEXT("Enable or disable the link"))
 			.Optional(TEXT("area_class"), TEXT("string"), TEXT("Nav area class for the link"))
 			.Optional(TEXT("direction"), TEXT("string"), TEXT("'both' (bidirectional), 'left_to_right', or 'right_to_left'"))
@@ -270,7 +271,7 @@ void FMonolithAINavigationActions::RegisterActions(FMonolithToolRegistry& Regist
 		TEXT("Add UNavigationInvokerComponent to a Blueprint for dynamic nav generation around the actor"),
 		FMonolithActionHandler::CreateStatic(&HandleAddNavInvokerComponent),
 		FParamSchemaBuilder()
-			.Required(TEXT("blueprint_path"), TEXT("string"), TEXT("Actor Blueprint asset path"))
+			.RequiredAssetPath(TEXT("blueprint_path"), TEXT("Actor Blueprint asset path"))
 			.Optional(TEXT("generation_radius"), TEXT("number"), TEXT("Nav generation radius (cm, default: 3000)"))
 			.Optional(TEXT("removal_radius"), TEXT("number"), TEXT("Nav removal radius (cm, default: 5000)"))
 			.Build());
@@ -283,11 +284,18 @@ void FMonolithAINavigationActions::RegisterActions(FMonolithToolRegistry& Regist
 
 	// 165. set_crowd_manager_config
 	Registry.RegisterAction(TEXT("ai"), TEXT("set_crowd_manager_config"),
-		TEXT("Modify UCrowdManager settings: max agents, max avoidance agents"),
+		TEXT("Modify UCrowdManager settings: max agents, max agent radius, avoidance counts, intervals, separation, collision resolution"),
 		FMonolithActionHandler::CreateStatic(&HandleSetCrowdManagerConfig),
 		FParamSchemaBuilder()
 			.Optional(TEXT("max_agents"), TEXT("number"), TEXT("Maximum number of crowd agents"))
-			.Optional(TEXT("max_avoidance_agents"), TEXT("number"), TEXT("Max agents doing avoidance"))
+			.Optional(TEXT("max_avoidance_agents"), TEXT("number"), TEXT("Max agents doing avoidance"), { TEXT("max_avoided_agents") })
+			.Optional(TEXT("max_agent_radius"), TEXT("number"), TEXT("Max radius (cm) of an agent that can be added to the crowd"), { TEXT("MaxAgentRadius") })
+			.Optional(TEXT("max_avoided_walls"), TEXT("number"), TEXT("Max number of wall segments considered for velocity avoidance"), { TEXT("max_avoidance_walls"), TEXT("MaxAvoidedWalls") })
+			.Optional(TEXT("navmesh_check_interval"), TEXT("number"), TEXT("Seconds between agents re-projecting onto the navmesh"), { TEXT("NavmeshCheckInterval") })
+			.Optional(TEXT("path_optimization_interval"), TEXT("number"), TEXT("Seconds between path-optimization passes"), { TEXT("PathOptimizationInterval") })
+			.Optional(TEXT("separation_dir_clamp"), TEXT("number"), TEXT("Dot threshold (-1..1) for clamping rear-neighbor separation force, -1 = disabled"), { TEXT("SeparationDirClamp") })
+			.Optional(TEXT("path_offset_radius_multiplier"), TEXT("number"), TEXT("Agent-radius multiplier used to offset paths around corners"), { TEXT("PathOffsetRadiusMultiplier") })
+			.Optional(TEXT("resolve_collisions"), TEXT("boolean"), TEXT("Whether the crowd simulation resolves agent-vs-agent collisions"), { TEXT("bResolveCollisions") })
 			.Build());
 
 	// 166. analyze_navigation_coverage
@@ -297,6 +305,26 @@ void FMonolithAINavigationActions::RegisterActions(FMonolithToolRegistry& Regist
 		FParamSchemaBuilder()
 			.Optional(TEXT("sample_spacing"), TEXT("number"), TEXT("Distance between sample points (cm, default: 200)"))
 			.Optional(TEXT("bounds"), TEXT("object"), TEXT("Custom bounds {min: [x,y,z], max: [x,y,z]} — defaults to nav bounds"))
+			.Build());
+
+	// 167. rebuild_navigation
+	Registry.RegisterAction(TEXT("ai"), TEXT("rebuild_navigation"),
+		TEXT("Rebuild the current editor world's navigation. Triggers UNavigationSystemV1::Build(), bound-waits for async tile generation to finish, and optionally saves the affected nav-data + level packages to disk"),
+		FMonolithActionHandler::CreateStatic(&HandleRebuildNavigation),
+		FParamSchemaBuilder()
+			.Optional(TEXT("save_after"), TEXT("boolean"), TEXT("Save nav-data / level packages to disk once generation completes (default: false)"))
+			.Optional(TEXT("timeout_seconds"), TEXT("number"), TEXT("Max seconds to wait for tile generation before returning (default: 30, clamped 1-120)"))
+			.Build());
+
+	// 168. validate_nav_points
+	Registry.RegisterAction(TEXT("ai"), TEXT("validate_nav_points"),
+		TEXT("Validate a set of named points: project each to the navmesh and (optionally) confirm a path exists between named pairs. Returns per-point projection status, per-pair path status + length, and overall ok"),
+		FMonolithActionHandler::CreateStatic(&HandleValidateNavPoints),
+		FParamSchemaBuilder()
+			.Required(TEXT("points"), TEXT("array"), TEXT("Array of point objects: [{\"name\":\"start\",\"location\":[x,y,z]}, ...]. location may be {x,y,z} or [x,y,z]"))
+			.Optional(TEXT("agent_class_or_actor"), TEXT("string"), TEXT("Agent class path or in-level actor name/label used to select the nav agent + nav data for path queries. Default agent used if omitted or unresolved"))
+			.Optional(TEXT("require_path_pairs"), TEXT("array"), TEXT("Array of pair objects requiring a path: [{\"from\":\"start\",\"to\":\"goal\"}, ...]. Names reference entries in 'points'"))
+			.Optional(TEXT("extent"), TEXT("object"), TEXT("Projection search extent {x,y,z} or [x,y,z] (default: 50,50,250)"))
 			.Build());
 }
 
@@ -1074,7 +1102,19 @@ FMonolithActionResult FMonolithAINavigationActions::HandleConfigureNavLink(const
 	if (Params->HasField(TEXT("enabled")))
 	{
 		bool bEnabled = Params->GetBoolField(TEXT("enabled"));
+
+		// Phase F #36: SetSmartLinkEnabled toggles the runtime activity flag on
+		// INavLinkCustomInterface, but the link only registers as a smart link with
+		// the navmesh when bSmartLinkIsRelevant=true. Toggle BOTH so 'enabled' is
+		// a real on/off (not just a runtime no-op when bSmartLinkIsRelevant=false).
 		LinkActor->SetSmartLinkEnabled(bEnabled);
+
+		if (FBoolProperty* RelevantProp = CastField<FBoolProperty>(
+				LinkActor->GetClass()->FindPropertyByName(TEXT("bSmartLinkIsRelevant"))))
+		{
+			RelevantProp->SetPropertyValue_InContainer(LinkActor, bEnabled);
+		}
+
 		ChangedCount++;
 	}
 
@@ -1615,10 +1655,35 @@ FMonolithActionResult FMonolithAINavigationActions::HandleGetCrowdManagerConfig(
 			Result->SetNumberField(PropName, Prop->GetPropertyValue_InContainer(CrowdMgr));
 		}
 	};
+	// Mirrors HandleGetNavSystemConfig pattern (FFloatProperty with FDoubleProperty fallback)
+	auto ReadFloat = [&](const TCHAR* PropName)
+	{
+		if (FFloatProperty* Prop = CastField<FFloatProperty>(CrowdClass->FindPropertyByName(PropName)))
+		{
+			Result->SetNumberField(PropName, Prop->GetPropertyValue_InContainer(CrowdMgr));
+		}
+		else if (FDoubleProperty* DProp = CastField<FDoubleProperty>(CrowdClass->FindPropertyByName(PropName)))
+		{
+			Result->SetNumberField(PropName, DProp->GetPropertyValue_InContainer(CrowdMgr));
+		}
+	};
+	auto ReadBool = [&](const TCHAR* PropName)
+	{
+		if (FBoolProperty* Prop = CastField<FBoolProperty>(CrowdClass->FindPropertyByName(PropName)))
+		{
+			Result->SetBoolField(PropName, Prop->GetPropertyValue_InContainer(CrowdMgr));
+		}
+	};
 
 	ReadInt(TEXT("MaxAgents"));
-	ReadInt(TEXT("MaxAgentRadius"));
+	ReadFloat(TEXT("MaxAgentRadius"));        // bug fix: was ReadInt — silently dropped (UE 5.7 declares as float)
 	ReadInt(TEXT("MaxAvoidedAgents"));
+	ReadInt(TEXT("MaxAvoidedWalls"));
+	ReadFloat(TEXT("NavmeshCheckInterval"));
+	ReadFloat(TEXT("PathOptimizationInterval"));
+	ReadFloat(TEXT("SeparationDirClamp"));
+	ReadFloat(TEXT("PathOffsetRadiusMultiplier"));
+	ReadBool(TEXT("bResolveCollisions"));     // uint32:1 bitfield exposed as FBoolProperty by UHT
 
 	// Avoidance config array
 	FArrayProperty* AvoidProp = CastField<FArrayProperty>(CrowdClass->FindPropertyByName(TEXT("AvoidanceConfig")));
@@ -1626,6 +1691,14 @@ FMonolithActionResult FMonolithAINavigationActions::HandleGetCrowdManagerConfig(
 	{
 		FScriptArrayHelper ArrayHelper(AvoidProp, AvoidProp->ContainerPtrToValuePtr<void>(CrowdMgr));
 		Result->SetNumberField(TEXT("avoidance_config_count"), ArrayHelper.Num());
+	}
+
+	// Sampling patterns array (size only — per-element schema deferred)
+	FArrayProperty* SamplingProp = CastField<FArrayProperty>(CrowdClass->FindPropertyByName(TEXT("SamplingPatterns")));
+	if (SamplingProp)
+	{
+		FScriptArrayHelper ArrayHelper(SamplingProp, SamplingProp->ContainerPtrToValuePtr<void>(CrowdMgr));
+		Result->SetNumberField(TEXT("sampling_patterns_count"), ArrayHelper.Num());
 	}
 
 	return FMonolithActionResult::Success(Result);
@@ -1655,26 +1728,117 @@ FMonolithActionResult FMonolithAINavigationActions::HandleSetCrowdManagerConfig(
 	UClass* CrowdClass = CrowdMgr->GetClass();
 	int32 ChangedCount = 0;
 
-	auto SetIntProp = [&](const TCHAR* JsonField, const TCHAR* PropName)
+	TSharedPtr<FJsonObject> Verified = MakeShared<FJsonObject>();
+
+	auto SetIntPropVerified = [&](const TCHAR* JsonField, const TCHAR* PropName)
 	{
-		if (Params->HasField(JsonField))
+		if (!Params->HasField(JsonField))
 		{
-			if (FIntProperty* Prop = CastField<FIntProperty>(CrowdClass->FindPropertyByName(PropName)))
-			{
-				Prop->SetPropertyValue_InContainer(CrowdMgr, (int32)Params->GetNumberField(JsonField));
-				ChangedCount++;
-			}
+			return;
 		}
+		const int32 Requested = (int32)Params->GetNumberField(JsonField);
+		FIntProperty* Prop = CastField<FIntProperty>(CrowdClass->FindPropertyByName(PropName));
+		if (!Prop)
+		{
+			TSharedPtr<FJsonObject> Entry = MakeShared<FJsonObject>();
+			Entry->SetNumberField(TEXT("requested"), Requested);
+			Entry->SetNumberField(TEXT("actual"), 0);
+			Entry->SetBoolField(TEXT("match"), false);
+			Verified->SetObjectField(JsonField, Entry);
+			return;
+		}
+		Prop->SetPropertyValue_InContainer(CrowdMgr, Requested);
+		const int32 Actual = Prop->GetPropertyValue_InContainer(CrowdMgr);
+		ChangedCount++;
+
+		TSharedPtr<FJsonObject> Entry = MakeShared<FJsonObject>();
+		Entry->SetNumberField(TEXT("requested"), Requested);
+		Entry->SetNumberField(TEXT("actual"), Actual);
+		Entry->SetBoolField(TEXT("match"), Requested == Actual);
+		Verified->SetObjectField(JsonField, Entry);
 	};
 
-	SetIntProp(TEXT("max_agents"), TEXT("MaxAgents"));
-	SetIntProp(TEXT("max_avoidance_agents"), TEXT("MaxAvoidedAgents"));
+	// Float companion (mirrors get-side ReadFloat: tries FFloatProperty then FDoubleProperty)
+	auto SetFloatPropVerified = [&](const TCHAR* JsonField, const TCHAR* PropName)
+	{
+		if (!Params->HasField(JsonField))
+		{
+			return;
+		}
+		const double Requested = Params->GetNumberField(JsonField);
+		double Actual = 0.0;
+		bool bWrote = false;
+		if (FFloatProperty* FProp = CastField<FFloatProperty>(CrowdClass->FindPropertyByName(PropName)))
+		{
+			FProp->SetPropertyValue_InContainer(CrowdMgr, (float)Requested);
+			Actual = FProp->GetPropertyValue_InContainer(CrowdMgr);
+			bWrote = true;
+		}
+		else if (FDoubleProperty* DProp = CastField<FDoubleProperty>(CrowdClass->FindPropertyByName(PropName)))
+		{
+			DProp->SetPropertyValue_InContainer(CrowdMgr, Requested);
+			Actual = DProp->GetPropertyValue_InContainer(CrowdMgr);
+			bWrote = true;
+		}
+
+		TSharedPtr<FJsonObject> Entry = MakeShared<FJsonObject>();
+		Entry->SetNumberField(TEXT("requested"), Requested);
+		Entry->SetNumberField(TEXT("actual"), Actual);
+		// Cast to float for compare to absorb double-rounded float storage; tolerance handles UE float quantization
+		Entry->SetBoolField(TEXT("match"), bWrote && FMath::IsNearlyEqual((float)Requested, (float)Actual, 1e-3f));
+		Verified->SetObjectField(JsonField, Entry);
+		if (bWrote) { ChangedCount++; }
+	};
+
+	auto SetBoolPropVerified = [&](const TCHAR* JsonField, const TCHAR* PropName)
+	{
+		if (!Params->HasField(JsonField))
+		{
+			return;
+		}
+		const bool Requested = Params->GetBoolField(JsonField);
+		FBoolProperty* Prop = CastField<FBoolProperty>(CrowdClass->FindPropertyByName(PropName));
+		if (!Prop)
+		{
+			TSharedPtr<FJsonObject> Entry = MakeShared<FJsonObject>();
+			Entry->SetBoolField(TEXT("requested"), Requested);
+			Entry->SetBoolField(TEXT("actual"), false);
+			Entry->SetBoolField(TEXT("match"), false);
+			Verified->SetObjectField(JsonField, Entry);
+			return;
+		}
+		Prop->SetPropertyValue_InContainer(CrowdMgr, Requested);
+		const bool Actual = Prop->GetPropertyValue_InContainer(CrowdMgr);
+		ChangedCount++;
+
+		TSharedPtr<FJsonObject> Entry = MakeShared<FJsonObject>();
+		Entry->SetBoolField(TEXT("requested"), Requested);
+		Entry->SetBoolField(TEXT("actual"), Actual);
+		Entry->SetBoolField(TEXT("match"), Requested == Actual);
+		Verified->SetObjectField(JsonField, Entry);
+	};
+
+	SetIntPropVerified(TEXT("max_agents"), TEXT("MaxAgents"));
+	SetIntPropVerified(TEXT("max_avoidance_agents"), TEXT("MaxAvoidedAgents"));
+	SetIntPropVerified(TEXT("max_avoided_walls"), TEXT("MaxAvoidedWalls"));
+
+	SetFloatPropVerified(TEXT("max_agent_radius"), TEXT("MaxAgentRadius"));
+	SetFloatPropVerified(TEXT("navmesh_check_interval"), TEXT("NavmeshCheckInterval"));
+	SetFloatPropVerified(TEXT("path_optimization_interval"), TEXT("PathOptimizationInterval"));
+	SetFloatPropVerified(TEXT("separation_dir_clamp"), TEXT("SeparationDirClamp"));
+	SetFloatPropVerified(TEXT("path_offset_radius_multiplier"), TEXT("PathOffsetRadiusMultiplier"));
+
+	SetBoolPropVerified(TEXT("resolve_collisions"), TEXT("bResolveCollisions"));
 
 	CrowdMgr->MarkPackageDirty();
 
 	auto Result = MakeShared<FJsonObject>();
 	Result->SetNumberField(TEXT("properties_changed"), ChangedCount);
 	Result->SetStringField(TEXT("message"), TEXT("CrowdManager config updated"));
+	if (Verified->Values.Num() > 0)
+	{
+		Result->SetObjectField(TEXT("verified_value"), Verified);
+	}
 	return FMonolithActionResult::Success(Result);
 }
 
@@ -1799,5 +1963,370 @@ FMonolithActionResult FMonolithAINavigationActions::HandleAnalyzeNavigationCover
 	else Quality = TEXT("poor");
 	Result->SetStringField(TEXT("quality"), Quality);
 
+	return FMonolithActionResult::Success(Result);
+}
+
+// ============================================================
+//  Bounded nav-generation wait helper
+// ============================================================
+
+bool FMonolithAINavigationActions::WaitForNavGenerationComplete(UWorld* World, UNavigationSystemV1* NavSys, double TimeoutSeconds, int32& OutTicks)
+{
+	OutTicks = 0;
+	if (!World || !NavSys)
+	{
+		return false;
+	}
+
+	// UNavigationSystemV1::Build() kicks off ASYNC tile generation. Tiles are
+	// processed by the nav system's tick (driven here by World->Tick), which
+	// advances the Recast generator's async build queue. Pump the editor world
+	// tick in a bounded loop until there are no remaining build tasks and the
+	// build is no longer in progress, or the deadline elapses. This is a bounded
+	// wait — never an infinite or CPU-spinning busy-loop (the tick itself yields
+	// to background nav tasks). Game-thread only.
+	const double Deadline = FPlatformTime::Seconds() + TimeoutSeconds;
+	const float TickDelta = 1.0f / 60.0f;
+
+	// Prime: give the build request at least one tick to register tasks before
+	// we sample the "in progress" flags, so we don't early-out on a not-yet-started build.
+	World->Tick(ELevelTick::LEVELTICK_PauseTick, TickDelta);
+	OutTicks++;
+
+	while (FPlatformTime::Seconds() < Deadline)
+	{
+		const bool bInProgress = NavSys->IsNavigationBuildInProgress();
+		const int32 Remaining = NavSys->GetNumRemainingBuildTasks();
+		if (!bInProgress && Remaining == 0)
+		{
+			return true;
+		}
+
+		World->Tick(ELevelTick::LEVELTICK_PauseTick, TickDelta);
+		OutTicks++;
+
+		// Small yield so background nav generation threads make progress between ticks.
+		FPlatformProcess::Sleep(0.005f);
+	}
+
+	// Final sample after the deadline so the caller reports the true end state.
+	return !NavSys->IsNavigationBuildInProgress() && NavSys->GetNumRemainingBuildTasks() == 0;
+}
+
+// ============================================================
+//  167. rebuild_navigation
+// ============================================================
+
+FMonolithActionResult FMonolithAINavigationActions::HandleRebuildNavigation(const TSharedPtr<FJsonObject>& Params)
+{
+	UWorld* World = GetNavWorld();
+	if (!World)
+	{
+		return FMonolithActionResult::Error(TEXT("No world available"));
+	}
+
+	UNavigationSystemV1* NavSys = FNavigationSystem::GetCurrent<UNavigationSystemV1>(World);
+	if (!NavSys)
+	{
+		return FMonolithActionResult::Error(TEXT("NavigationSystemV1 not found"));
+	}
+
+	const bool bSaveAfter = Params->HasField(TEXT("save_after")) && Params->GetBoolField(TEXT("save_after"));
+	double TimeoutSeconds = Params->HasField(TEXT("timeout_seconds")) ? Params->GetNumberField(TEXT("timeout_seconds")) : 30.0;
+	TimeoutSeconds = FMath::Clamp(TimeoutSeconds, 1.0, 120.0);
+
+	// Trigger the (async) navmesh rebuild.
+	NavSys->Build();
+
+	// Bound-wait for tile generation to finish BEFORE reading state / saving —
+	// saving mid-generation would persist stale or empty tiles.
+	int32 Ticks = 0;
+	const bool bGenerationComplete = WaitForNavGenerationComplete(World, NavSys, TimeoutSeconds, Ticks);
+
+	auto Result = MakeShared<FJsonObject>();
+	Result->SetBoolField(TEXT("build_started"), true);
+	Result->SetBoolField(TEXT("generation_complete"), bGenerationComplete);
+	Result->SetBoolField(TEXT("is_building"), NavSys->IsNavigationBuildInProgress());
+	Result->SetNumberField(TEXT("remaining_build_tasks"), NavSys->GetNumRemainingBuildTasks());
+	Result->SetBoolField(TEXT("is_built"), NavSys->IsNavigationBuilt(World->GetWorldSettings()));
+	Result->SetNumberField(TEXT("wait_ticks"), Ticks);
+	Result->SetNumberField(TEXT("timeout_seconds"), TimeoutSeconds);
+
+	if (!bGenerationComplete)
+	{
+		Result->SetStringField(TEXT("message"),
+			TEXT("Navigation generation did not complete within the timeout. Increase timeout_seconds or check nav bounds. Save skipped if requested."));
+	}
+
+	// Save phase — only when explicitly requested AND generation finished.
+	if (bSaveAfter)
+	{
+		auto SaveStatus = MakeShared<FJsonObject>();
+		TArray<TSharedPtr<FJsonValue>> SavedPackages;
+		int32 SavedCount = 0;
+		int32 FailedCount = 0;
+
+		if (!bGenerationComplete)
+		{
+			SaveStatus->SetBoolField(TEXT("attempted"), false);
+			SaveStatus->SetStringField(TEXT("reason"), TEXT("Generation incomplete — refusing to save stale/partial tiles"));
+		}
+		else
+		{
+			SaveStatus->SetBoolField(TEXT("attempted"), true);
+
+			// Collect the packages backing the nav data. Recast nav data may live
+			// in its own external package or be embedded in the level package; save
+			// whichever outermost packages are dirty.
+			TSet<UPackage*> PackagesToSave;
+			for (ANavigationData* NavData : NavSys->NavDataSet)
+			{
+				if (!NavData) continue;
+				if (UPackage* Pkg = NavData->GetOutermost())
+				{
+					PackagesToSave.Add(Pkg);
+				}
+			}
+			// Also include the editor world's package — nav data embedded in the
+			// level is persisted with the level package.
+			if (UPackage* WorldPkg = World->GetOutermost())
+			{
+				PackagesToSave.Add(WorldPkg);
+			}
+
+			for (UPackage* Pkg : PackagesToSave)
+			{
+				if (!Pkg) continue;
+
+				const FString PackageName = Pkg->GetName();
+				// Skip transient / in-memory-only packages (e.g. /Temp/, transient world).
+				if (!FPackageName::IsValidLongPackageName(PackageName) ||
+					PackageName.StartsWith(TEXT("/Temp/")))
+				{
+					continue;
+				}
+
+				const FString PackageFilename = FPackageName::LongPackageNameToFilename(
+					PackageName, FPackageName::GetAssetPackageExtension());
+
+				FSavePackageArgs SaveArgs;
+				SaveArgs.TopLevelFlags = RF_NoFlags;
+				SaveArgs.SaveFlags = SAVE_NoError;
+				const bool bSaved = UPackage::SavePackage(Pkg, nullptr, *PackageFilename, SaveArgs);
+
+				auto PkgObj = MakeShared<FJsonObject>();
+				PkgObj->SetStringField(TEXT("package"), PackageName);
+				PkgObj->SetBoolField(TEXT("saved"), bSaved);
+				SavedPackages.Add(MakeShared<FJsonValueObject>(PkgObj));
+
+				if (bSaved) { SavedCount++; } else { FailedCount++; }
+			}
+
+			SaveStatus->SetNumberField(TEXT("saved_count"), SavedCount);
+			SaveStatus->SetNumberField(TEXT("failed_count"), FailedCount);
+			SaveStatus->SetArrayField(TEXT("packages"), SavedPackages);
+		}
+
+		Result->SetObjectField(TEXT("save_status"), SaveStatus);
+	}
+
+	return FMonolithActionResult::Success(Result);
+}
+
+// ============================================================
+//  168. validate_nav_points
+// ============================================================
+
+FMonolithActionResult FMonolithAINavigationActions::HandleValidateNavPoints(const TSharedPtr<FJsonObject>& Params)
+{
+	UWorld* World = GetNavWorld();
+	if (!World)
+	{
+		return FMonolithActionResult::Error(TEXT("No world available"));
+	}
+
+	UNavigationSystemV1* NavSys = FNavigationSystem::GetCurrent<UNavigationSystemV1>(World);
+	if (!NavSys)
+	{
+		return FMonolithActionResult::Error(TEXT("NavigationSystemV1 not found"));
+	}
+
+	// Parse points[] into a name->location map (and keep original order for output).
+	const TArray<TSharedPtr<FJsonValue>>* PointsArr = nullptr;
+	if (!Params->TryGetArrayField(TEXT("points"), PointsArr) || !PointsArr || PointsArr->Num() == 0)
+	{
+		return FMonolithActionResult::Error(TEXT("Missing or empty required parameter: points"));
+	}
+
+	TMap<FString, FVector> PointLocations;
+	TArray<FString> PointOrder;
+	for (const TSharedPtr<FJsonValue>& Val : *PointsArr)
+	{
+		const TSharedPtr<FJsonObject>* PtObj = nullptr;
+		if (!Val->TryGetObject(PtObj) || !PtObj)
+		{
+			continue;
+		}
+
+		FString Name;
+		if (!(*PtObj)->TryGetStringField(TEXT("name"), Name) || Name.IsEmpty())
+		{
+			return FMonolithActionResult::Error(TEXT("Each point requires a non-empty 'name' field"));
+		}
+
+		bool bLocFound = false;
+		FVector Loc = ParseVector(*PtObj, TEXT("location"), bLocFound);
+		if (!bLocFound)
+		{
+			return FMonolithActionResult::Error(FString::Printf(TEXT("Point '%s' is missing a valid 'location'"), *Name));
+		}
+
+		PointLocations.Add(Name, Loc);
+		PointOrder.Add(Name);
+	}
+
+	// Resolve nav data — honour agent_class_or_actor when it maps to an in-level
+	// INavAgentInterface actor; otherwise fall back to the default nav data.
+	ANavigationData* NavData = nullptr;
+	FString AgentResolution = TEXT("default");
+	FString AgentSpec;
+	if (Params->TryGetStringField(TEXT("agent_class_or_actor"), AgentSpec) && !AgentSpec.IsEmpty())
+	{
+		for (TActorIterator<AActor> It(World); It; ++It)
+		{
+			AActor* Actor = *It;
+			if (Actor->GetActorLabel() == AgentSpec || Actor->GetName() == AgentSpec || Actor->GetPathName() == AgentSpec)
+			{
+				if (const INavAgentInterface* NavAgent = Cast<INavAgentInterface>(Actor))
+				{
+					NavData = NavSys->GetNavDataForProps(NavAgent->GetNavAgentPropertiesRef());
+					if (NavData)
+					{
+						AgentResolution = FString::Printf(TEXT("actor:%s"), *Actor->GetActorNameOrLabel());
+					}
+				}
+				break;
+			}
+		}
+	}
+
+	if (!NavData)
+	{
+		NavData = NavSys->GetDefaultNavDataInstance();
+	}
+	if (!NavData)
+	{
+		return FMonolithActionResult::Error(TEXT("No navigation data available. Build navigation first."));
+	}
+
+	bool bExtentFound = false;
+	FVector Extent = ParseVector(Params, TEXT("extent"), bExtentFound);
+	if (!bExtentFound)
+	{
+		Extent = FVector(50.0, 50.0, 250.0);
+	}
+
+	bool bOverallOk = true;
+
+	// Per-point projection.
+	TMap<FString, FVector> ProjectedLocations;
+	TArray<TSharedPtr<FJsonValue>> PointResults;
+	for (const FString& Name : PointOrder)
+	{
+		const FVector Original = PointLocations[Name];
+
+		FNavLocation NavLoc;
+		const bool bProjected = NavSys->ProjectPointToNavigation(Original, NavLoc, Extent);
+
+		auto PtResult = MakeShared<FJsonObject>();
+		PtResult->SetStringField(TEXT("name"), Name);
+		PtResult->SetArrayField(TEXT("input"), VectorToJsonArray(Original));
+		PtResult->SetBoolField(TEXT("projected"), bProjected);
+		if (bProjected)
+		{
+			PtResult->SetArrayField(TEXT("projected_point"), VectorToJsonArray(NavLoc.Location));
+			PtResult->SetNumberField(TEXT("distance_from_original"), FVector::Dist(Original, NavLoc.Location));
+			ProjectedLocations.Add(Name, NavLoc.Location);
+		}
+		else
+		{
+			bOverallOk = false;
+		}
+		PointResults.Add(MakeShared<FJsonValueObject>(PtResult));
+	}
+
+	// Per-pair path requirements.
+	TArray<TSharedPtr<FJsonValue>> PairResults;
+	const TArray<TSharedPtr<FJsonValue>>* PairsArr = nullptr;
+	if (Params->TryGetArrayField(TEXT("require_path_pairs"), PairsArr) && PairsArr)
+	{
+		for (const TSharedPtr<FJsonValue>& Val : *PairsArr)
+		{
+			const TSharedPtr<FJsonObject>* PairObj = nullptr;
+			if (!Val->TryGetObject(PairObj) || !PairObj)
+			{
+				continue;
+			}
+
+			FString FromName, ToName;
+			(*PairObj)->TryGetStringField(TEXT("from"), FromName);
+			(*PairObj)->TryGetStringField(TEXT("to"), ToName);
+
+			auto PairResult = MakeShared<FJsonObject>();
+			PairResult->SetStringField(TEXT("from"), FromName);
+			PairResult->SetStringField(TEXT("to"), ToName);
+
+			// Resolve endpoints — prefer the projected nav location, fall back to
+			// the raw input if projection failed (path query will then likely fail).
+			const FVector* FromLocPtr = ProjectedLocations.Find(FromName);
+			const FVector* ToLocPtr = ProjectedLocations.Find(ToName);
+
+			if (!PointLocations.Contains(FromName) || !PointLocations.Contains(ToName))
+			{
+				PairResult->SetBoolField(TEXT("has_path"), false);
+				PairResult->SetStringField(TEXT("error"), TEXT("Pair references an unknown point name"));
+				bOverallOk = false;
+				PairResults.Add(MakeShared<FJsonValueObject>(PairResult));
+				continue;
+			}
+
+			const FVector FromLoc = FromLocPtr ? *FromLocPtr : PointLocations[FromName];
+			const FVector ToLoc = ToLocPtr ? *ToLocPtr : PointLocations[ToName];
+
+			FPathFindingQuery Query(nullptr, *NavData, FromLoc, ToLoc);
+			FPathFindingResult PathResult = NavSys->FindPathSync(Query);
+
+			const bool bHasPath = PathResult.IsSuccessful() && PathResult.Path.IsValid() && !PathResult.IsPartial();
+			PairResult->SetBoolField(TEXT("has_path"), bHasPath);
+			PairResult->SetBoolField(TEXT("is_partial"), PathResult.IsPartial());
+
+			if (PathResult.IsSuccessful() && PathResult.Path.IsValid())
+			{
+				const TArray<FNavPathPoint>& PathPoints = PathResult.Path->GetPathPoints();
+				double PathLength = 0.0;
+				for (int32 i = 1; i < PathPoints.Num(); ++i)
+				{
+					PathLength += FVector::Dist(PathPoints[i - 1].Location, PathPoints[i].Location);
+				}
+				PairResult->SetNumberField(TEXT("path_length"), PathLength);
+				PairResult->SetNumberField(TEXT("path_cost"), PathResult.Path->GetCost());
+				PairResult->SetNumberField(TEXT("point_count"), PathPoints.Num());
+			}
+
+			if (!bHasPath)
+			{
+				bOverallOk = false;
+			}
+
+			PairResults.Add(MakeShared<FJsonValueObject>(PairResult));
+		}
+	}
+
+	auto Result = MakeShared<FJsonObject>();
+	Result->SetBoolField(TEXT("ok"), bOverallOk);
+	Result->SetStringField(TEXT("agent_resolution"), AgentResolution);
+	Result->SetStringField(TEXT("nav_data"), NavData->GetName());
+	Result->SetArrayField(TEXT("points"), PointResults);
+	Result->SetArrayField(TEXT("path_pairs"), PairResults);
 	return FMonolithActionResult::Success(Result);
 }

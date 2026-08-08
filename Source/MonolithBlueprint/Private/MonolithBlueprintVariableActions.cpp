@@ -1,6 +1,7 @@
 #include "MonolithBlueprintVariableActions.h"
 #include "MonolithBlueprintInternal.h"
 #include "MonolithJsonUtils.h"
+#include "MonolithPinTypeGrammar.h"
 #include "MonolithParamSchema.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "EdGraphSchema_K2.h"
@@ -16,7 +17,7 @@ void FMonolithBlueprintVariableActions::RegisterActions(FMonolithToolRegistry& R
 		TEXT("Add a new member variable to a Blueprint. Supports all primitive types, structs, enums, objects, and container types (array:, set:, map:)."),
 		FMonolithActionHandler::CreateStatic(&HandleAddVariable),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"),        TEXT("string"),  TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"),        TEXT("Blueprint asset path"))
 			.Required(TEXT("name"),               TEXT("string"),  TEXT("Variable name"))
 			.Required(TEXT("type"),               TEXT("string"),  TEXT("Pin type string (e.g. bool, int, float, string, struct:Vector, object:Actor, array:float)"))
 			.Optional(TEXT("default_value"),      TEXT("string"),  TEXT("Default value as string"))
@@ -32,7 +33,7 @@ void FMonolithBlueprintVariableActions::RegisterActions(FMonolithToolRegistry& R
 		TEXT("Remove a member variable from a Blueprint by name."),
 		FMonolithActionHandler::CreateStatic(&HandleRemoveVariable),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path"))
 			.Required(TEXT("name"),       TEXT("string"), TEXT("Variable name to remove"))
 			.Build());
 
@@ -40,7 +41,7 @@ void FMonolithBlueprintVariableActions::RegisterActions(FMonolithToolRegistry& R
 		TEXT("Rename a member variable in a Blueprint, updating all references in graphs."),
 		FMonolithActionHandler::CreateStatic(&HandleRenameVariable),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path"))
 			.Required(TEXT("old_name"),   TEXT("string"), TEXT("Current variable name"))
 			.Required(TEXT("new_name"),   TEXT("string"), TEXT("New variable name"))
 			.Build());
@@ -49,7 +50,7 @@ void FMonolithBlueprintVariableActions::RegisterActions(FMonolithToolRegistry& R
 		TEXT("Change the type of an existing member variable. All graph nodes referencing the variable will be refreshed."),
 		FMonolithActionHandler::CreateStatic(&HandleSetVariableType),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path"))
 			.Required(TEXT("name"),       TEXT("string"), TEXT("Variable name"))
 			.Required(TEXT("type"),       TEXT("string"), TEXT("New pin type string (e.g. bool, float, struct:Vector, array:int)"))
 			.Build());
@@ -58,7 +59,7 @@ void FMonolithBlueprintVariableActions::RegisterActions(FMonolithToolRegistry& R
 		TEXT("Update metadata and flags on an existing Blueprint variable. Only provided fields are changed."),
 		FMonolithActionHandler::CreateStatic(&HandleSetVariableDefaults),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"),        TEXT("string"),  TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"),        TEXT("Blueprint asset path"))
 			.Required(TEXT("name"),               TEXT("string"),  TEXT("Variable name"))
 			.Optional(TEXT("default_value"),      TEXT("string"),  TEXT("New default value as string"))
 			.Optional(TEXT("category"),           TEXT("string"),  TEXT("New category"))
@@ -74,7 +75,7 @@ void FMonolithBlueprintVariableActions::RegisterActions(FMonolithToolRegistry& R
 		TEXT("Add a local variable to a Blueprint function graph."),
 		FMonolithActionHandler::CreateStatic(&HandleAddLocalVariable),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"),    TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"),    TEXT("Blueprint asset path"))
 			.Required(TEXT("function_name"), TEXT("string"), TEXT("Function graph name"))
 			.Required(TEXT("name"),          TEXT("string"), TEXT("Local variable name"))
 			.Required(TEXT("type"),          TEXT("string"), TEXT("Pin type string"))
@@ -85,7 +86,7 @@ void FMonolithBlueprintVariableActions::RegisterActions(FMonolithToolRegistry& R
 		TEXT("Remove a local variable from a Blueprint function graph."),
 		FMonolithActionHandler::CreateStatic(&HandleRemoveLocalVariable),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"),    TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"),    TEXT("Blueprint asset path"))
 			.Required(TEXT("function_name"), TEXT("string"), TEXT("Function graph name"))
 			.Required(TEXT("name"),          TEXT("string"), TEXT("Local variable name to remove"))
 			.Build());
@@ -97,7 +98,7 @@ void FMonolithBlueprintVariableActions::RegisterActions(FMonolithToolRegistry& R
 		     "Optionally creates an OnRep_ notification function. Requires the Blueprint's parent class to support replication."),
 		FMonolithActionHandler::CreateStatic(&HandleAddReplicatedVariable),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"),            TEXT("string"),  TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"),            TEXT("Blueprint asset path"))
 			.Required(TEXT("variable_name"),         TEXT("string"),  TEXT("Variable name"))
 			.Required(TEXT("type"),                  TEXT("string"),  TEXT("Pin type string (e.g. bool, int, float, object:Actor)"))
 			.Optional(TEXT("replication_condition"), TEXT("string"),  TEXT("ELifetimeCondition: None, InitialOnly, OwnerOnly, SkipOwner, SimulatedOnly, AutonomousOnly, SimulatedOrPhysics, InitialOrOwner, Custom (default: None)"), TEXT("None"))
@@ -277,41 +278,18 @@ FMonolithActionResult FMonolithBlueprintVariableActions::HandleAddVariable(const
 	}
 
 	FName VarName(*Name);
-	FEdGraphPinType PinType = MonolithBlueprintInternal::ParsePinTypeFromString(TypeStr);
 
-	// If the resolved type is the bool fallback but the caller didn't ask for bool,
-	// the type string was unrecognized — return a clear error instead of silently creating a bool.
+	// TryParsePinType fails BY TOKEN, which closes the gap the old guard left open:
+	// it only caught an unrecognised base token (bool fallback) and deliberately
+	// waved through every "known prefixed type", so an unresolvable enum:Bogus /
+	// struct:Bogus / object:Bogus silently created a variable with a null
+	// sub-category object — a plain byte / bool / broken variable (issue #115).
+	FEdGraphPinType PinType;
+	FString TypeError;
+	if (!MonolithPinTypeGrammar::TryParsePinType(TypeStr, PinType, TypeError))
 	{
-		// Extract base type (strip container prefix for the check)
-		FString BaseForCheck = TypeStr;
-		for (const TCHAR* Prefix : { TEXT("array:"), TEXT("set:"), TEXT("map:") })
-		{
-			if (TypeStr.StartsWith(Prefix))
-			{
-				BaseForCheck = TypeStr.Mid(FCString::Strlen(Prefix));
-				break;
-			}
-		}
-		// Known prefixed types that ParsePinTypeFromString handles correctly
-		const bool bKnownPrefixedType =
-			BaseForCheck.StartsWith(TEXT("object:")) ||
-			BaseForCheck.StartsWith(TEXT("class:"))  ||
-			BaseForCheck.StartsWith(TEXT("struct:"))  ||
-			BaseForCheck.StartsWith(TEXT("enum:"))   ||
-			BaseForCheck.StartsWith(TEXT("softobject:")) ||
-			BaseForCheck.StartsWith(TEXT("softclass:"));
-		const bool bCallerWantsBool =
-			BaseForCheck.Equals(TEXT("bool"), ESearchCase::IgnoreCase);
-
-		if (!bCallerWantsBool && !bKnownPrefixedType &&
-			PinType.PinCategory == UEdGraphSchema_K2::PC_Boolean)
-		{
-			return FMonolithActionResult::Error(FString::Printf(
-				TEXT("Unknown variable type '%s'. Valid types: bool, byte, int, int64, float, double, string, text, name, Vector, Rotator, Transform, LinearColor. "
-				     "For structs use struct:<Name>, objects use object:<Class>, enums use enum:<Name>. "
-				     "Container types: array:<type>, set:<type>, map:<key>:<value>."),
-				*TypeStr));
-		}
+		return FMonolithActionResult::Error(FString::Printf(
+			TEXT("Invalid variable type '%s': %s"), *TypeStr, *TypeError));
 	}
 
 	FString DefaultValue = Params->GetStringField(TEXT("default_value"));
@@ -501,7 +479,7 @@ FMonolithActionResult FMonolithBlueprintVariableActions::HandleSetVariableType(c
 		return FMonolithActionResult::Error(FString::Printf(TEXT("Variable not found: %s"), *Name));
 	}
 
-	FEdGraphPinType NewType = MonolithBlueprintInternal::ParsePinTypeFromString(TypeStr);
+	FEdGraphPinType NewType = MonolithPinTypeGrammar::ParsePinTypeFromString(TypeStr);
 	FBlueprintEditorUtils::ChangeMemberVariableType(BP, VarName, NewType);
 	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(BP);
 
@@ -628,7 +606,7 @@ FMonolithActionResult FMonolithBlueprintVariableActions::HandleAddLocalVariable(
 			TEXT("Graph '%s' is not a function graph — local variables are only supported in functions"), *FunctionName));
 	}
 
-	FEdGraphPinType PinType = MonolithBlueprintInternal::ParsePinTypeFromString(TypeStr);
+	FEdGraphPinType PinType = MonolithPinTypeGrammar::ParsePinTypeFromString(TypeStr);
 	FString DefaultValue = Params->GetStringField(TEXT("default_value"));
 
 	FBlueprintEditorUtils::AddLocalVariable(BP, FuncGraph, FName(*Name), PinType, DefaultValue);
@@ -754,7 +732,7 @@ FMonolithActionResult FMonolithBlueprintVariableActions::HandleAddReplicatedVari
 	}
 
 	FName VarName(*VarNameStr);
-	FEdGraphPinType PinType = MonolithBlueprintInternal::ParsePinTypeFromString(TypeStr);
+	FEdGraphPinType PinType = MonolithPinTypeGrammar::ParsePinTypeFromString(TypeStr);
 
 	// Check for name collision
 	for (const FBPVariableDescription& Existing : BP->NewVariables)

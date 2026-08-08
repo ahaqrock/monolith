@@ -1,5 +1,6 @@
 // MonolithUIStylingActions.cpp
 #include "MonolithUIStylingActions.h"
+#include "MonolithJsonUtils.h"
 #include "MonolithUIInternal.h"
 #include "MonolithParamSchema.h"
 #include "Styling/SlateTypes.h"
@@ -15,18 +16,18 @@ void FMonolithUIStylingActions::RegisterActions(FMonolithToolRegistry& Registry)
         TEXT("Configure a slate brush on any widget property (background, fill image, etc.)"),
         FMonolithActionHandler::CreateStatic(&HandleSetBrush),
         FParamSchemaBuilder()
-            .Required(TEXT("asset_path"), TEXT("string"), TEXT("Widget Blueprint asset path"))
+            .RequiredAssetPath(TEXT("asset_path"), TEXT("Widget Blueprint asset path"))
             .Required(TEXT("widget_name"), TEXT("string"), TEXT("Target widget name"))
-            .Required(TEXT("property_name"), TEXT("string"), TEXT("Brush property: Background, BarFillStyle.FillImage, etc."))
+            .Optional(TEXT("property_name"), TEXT("string"), TEXT("Brush property: Background, BarFillStyle.FillImage, etc. Omit to auto-resolve by widget class (Image->Brush, Border/RoundedBorder->Background)."))
             .Optional(TEXT("draw_type"), TEXT("string"), TEXT("Draw type: Image, Box, Border, RoundedBox, NoDrawType"), TEXT("Image"))
-            .Optional(TEXT("tint_color"), TEXT("string"), TEXT("Tint color as hex (#RRGGBB) or r,g,b,a floats"))
+            .Optional(TEXT("tint_color"), TEXT("string"), TEXT("Tint color as hex (#RRGGBB) or r,g,b,a floats. Alias: color"), { TEXT("color") })
             .Optional(TEXT("image_size"), TEXT("object"), TEXT("Image size: {\"x\": 64, \"y\": 64}"))
             .Optional(TEXT("margin"), TEXT("object"), TEXT("9-slice margin: {\"left\":0, \"top\":0, \"right\":0, \"bottom\":0}"))
             .Optional(TEXT("corner_radius"), TEXT("object"), TEXT("Corner radius: {\"top_left\":0, \"top_right\":0, \"bottom_right\":0, \"bottom_left\":0}"))
             .Optional(TEXT("outline_color"), TEXT("string"), TEXT("Outline color as hex or r,g,b,a"))
             .Optional(TEXT("outline_width"), TEXT("number"), TEXT("Outline width in pixels"))
-            .Optional(TEXT("texture_path"), TEXT("string"), TEXT("Texture asset path to set on the brush"))
-            .Optional(TEXT("material_path"), TEXT("string"), TEXT("Material asset path to set on the brush"))
+            .OptionalAssetPath(TEXT("texture_path"), TEXT("Texture asset path to set on the brush"))
+            .OptionalAssetPath(TEXT("material_path"), TEXT("Material asset path to set on the brush"))
             .Optional(TEXT("compile"), TEXT("boolean"), TEXT("Compile after setting"), TEXT("false"))
             .Build()
     );
@@ -36,7 +37,7 @@ void FMonolithUIStylingActions::RegisterActions(FMonolithToolRegistry& Registry)
         TEXT("Set font properties on a text widget (TextBlock, RichTextBlock, EditableText, etc.)"),
         FMonolithActionHandler::CreateStatic(&HandleSetFont),
         FParamSchemaBuilder()
-            .Required(TEXT("asset_path"), TEXT("string"), TEXT("Widget Blueprint asset path"))
+            .RequiredAssetPath(TEXT("asset_path"), TEXT("Widget Blueprint asset path"))
             .Required(TEXT("widget_name"), TEXT("string"), TEXT("Target widget name (must be a text widget)"))
             .Optional(TEXT("font_size"), TEXT("integer"), TEXT("Font size in points"))
             .Optional(TEXT("font_family"), TEXT("string"), TEXT("Font asset path"))
@@ -62,7 +63,7 @@ void FMonolithUIStylingActions::RegisterActions(FMonolithToolRegistry& Registry)
         TEXT("Apply a property value to all widgets of a given class in a Widget Blueprint"),
         FMonolithActionHandler::CreateStatic(&HandleBatchStyle),
         FParamSchemaBuilder()
-            .Required(TEXT("asset_path"), TEXT("string"), TEXT("Widget Blueprint asset path"))
+            .RequiredAssetPath(TEXT("asset_path"), TEXT("Widget Blueprint asset path"))
             .Required(TEXT("widget_class"), TEXT("string"), TEXT("Widget class to target: TextBlock, Button, Image, etc."))
             .Required(TEXT("property_name"), TEXT("string"), TEXT("Property name to set"))
             .Required(TEXT("value"), TEXT("string"), TEXT("Property value as string"))
@@ -75,7 +76,7 @@ void FMonolithUIStylingActions::RegisterActions(FMonolithToolRegistry& Registry)
         TEXT("Convenience: set text, color, size, justification on a TextBlock or RichTextBlock"),
         FMonolithActionHandler::CreateStatic(&HandleSetText),
         FParamSchemaBuilder()
-            .Required(TEXT("asset_path"), TEXT("string"), TEXT("Widget Blueprint asset path"))
+            .RequiredAssetPath(TEXT("asset_path"), TEXT("Widget Blueprint asset path"))
             .Required(TEXT("widget_name"), TEXT("string"), TEXT("Target TextBlock or RichTextBlock name"))
             .Optional(TEXT("text"), TEXT("string"), TEXT("Text content to set"))
             .Optional(TEXT("text_color"), TEXT("string"), TEXT("Text color as hex (#RRGGBB) or r,g,b,a"))
@@ -90,10 +91,10 @@ void FMonolithUIStylingActions::RegisterActions(FMonolithToolRegistry& Registry)
         TEXT("Convenience: set texture or material on an Image widget"),
         FMonolithActionHandler::CreateStatic(&HandleSetImage),
         FParamSchemaBuilder()
-            .Required(TEXT("asset_path"), TEXT("string"), TEXT("Widget Blueprint asset path"))
+            .RequiredAssetPath(TEXT("asset_path"), TEXT("Widget Blueprint asset path"))
             .Required(TEXT("widget_name"), TEXT("string"), TEXT("Target Image widget name"))
-            .Optional(TEXT("texture_path"), TEXT("string"), TEXT("Texture asset path"))
-            .Optional(TEXT("material_path"), TEXT("string"), TEXT("Material asset path"))
+            .OptionalAssetPath(TEXT("texture_path"), TEXT("Texture asset path"))
+            .OptionalAssetPath(TEXT("material_path"), TEXT("Material asset path"))
             .Optional(TEXT("tint_color"), TEXT("string"), TEXT("Tint color as hex or r,g,b,a"))
             .Optional(TEXT("size"), TEXT("object"), TEXT("Desired size: {\"x\": 64, \"y\": 64}"))
             .Optional(TEXT("compile"), TEXT("boolean"), TEXT("Compile after setting"), TEXT("false"))
@@ -106,7 +107,8 @@ FMonolithActionResult FMonolithUIStylingActions::HandleSetBrush(const TSharedPtr
 {
     FString AssetPath = Params->GetStringField(TEXT("asset_path"));
     FString WidgetName = Params->GetStringField(TEXT("widget_name"));
-    FString PropertyName = Params->GetStringField(TEXT("property_name"));
+    FString PropertyName;
+    Params->TryGetStringField(TEXT("property_name"), PropertyName);
 
     FMonolithActionResult Err;
     UWidgetBlueprint* WBP = MonolithUIInternal::LoadWidgetBlueprint(AssetPath, Err);
@@ -115,8 +117,43 @@ FMonolithActionResult FMonolithUIStylingActions::HandleSetBrush(const TSharedPtr
     UWidget* Widget = WBP->WidgetTree->FindWidget(FName(*WidgetName));
     if (!Widget)
     {
-        return FMonolithActionResult::Error(
-            FString::Printf(TEXT("Widget '%s' not found"), *WidgetName));
+        // Phase K
+        FUISpecError E = MonolithUIInternal::MakeSpecError(
+            TEXT("Lookup"),
+            TEXT("/widget_name"),
+            FString::Printf(TEXT("Widget '%s' not found in WBP '%s'."), *WidgetName, *AssetPath),
+            TEXT("Call ui::get_widget_tree to enumerate live widget names."));
+        E.WidgetId = FName(*WidgetName);
+        return MonolithUIInternal::MakeErrorFromSpecError(E);
+    }
+
+    // Auto-resolve the canonical brush property when property_name is omitted.
+    // UImage exposes its brush as "Brush"; UBorder exposes it as "Background".
+    // URoundedBorder is a UBorder subclass and is intentionally resolved
+    // structurally via Cast<UBorder> to avoid a compile-time dep on the optional
+    // RoundedBorder class. Explicit callers are unaffected — this only fires when
+    // the caller supplied no property_name.
+    if (PropertyName.IsEmpty())
+    {
+        if (Cast<UImage>(Widget))
+        {
+            PropertyName = TEXT("Brush");
+        }
+        else if (Cast<UBorder>(Widget))
+        {
+            PropertyName = TEXT("Background");
+        }
+        else
+        {
+            FUISpecError E = MonolithUIInternal::MakeSpecError(
+                TEXT("MissingInput"),
+                TEXT("/property_name"),
+                FString::Printf(TEXT("Cannot auto-resolve a brush property for widget '%s' (class %s)."),
+                    *WidgetName, *Widget->GetClass()->GetName()),
+                TEXT("property_name auto-resolves only for Image (Brush) and Border/RoundedBorder (Background). For other widgets, name the FSlateBrush property explicitly (e.g. BarFillStyle.FillImage)."));
+            E.WidgetId = FName(*WidgetName);
+            return MonolithUIInternal::MakeErrorFromSpecError(E);
+        }
     }
 
     // Find the FSlateBrush property by name (supports nested like "BarFillStyle.FillImage")
@@ -174,11 +211,28 @@ FMonolithActionResult FMonolithUIStylingActions::HandleSetBrush(const TSharedPtr
     FString DrawType = Params->GetStringField(TEXT("draw_type"));
     if (!DrawType.IsEmpty())
     {
+        // Phase K — pre-K behaviour silently ignored unknown draw_type tokens
+        // (no PropsSet++ + no error). Now: explicit FUISpecError with the full
+        // 5-token list so the LLM can self-correct.
+        bool bMatched = true;
         if (DrawType == TEXT("Image"))           Brush->DrawAs = ESlateBrushDrawType::Image;
         else if (DrawType == TEXT("Box"))        Brush->DrawAs = ESlateBrushDrawType::Box;
         else if (DrawType == TEXT("Border"))     Brush->DrawAs = ESlateBrushDrawType::Border;
         else if (DrawType == TEXT("RoundedBox")) Brush->DrawAs = ESlateBrushDrawType::RoundedBox;
         else if (DrawType == TEXT("NoDrawType")) Brush->DrawAs = ESlateBrushDrawType::NoDrawType;
+        else                                     bMatched = false;
+
+        if (!bMatched)
+        {
+            FUISpecError E = MonolithUIInternal::MakeSpecError(
+                TEXT("Enum"),
+                TEXT("/draw_type"),
+                FString::Printf(TEXT("Unknown draw_type token '%s'."), *DrawType),
+                TEXT("Pick one of the ESlateBrushDrawType tokens. RoundedBox requires a corner_radius alongside."),
+                { TEXT("Image"), TEXT("Box"), TEXT("Border"), TEXT("RoundedBox"), TEXT("NoDrawType") });
+            E.WidgetId = FName(*WidgetName);
+            return MonolithUIInternal::MakeErrorFromSpecError(E);
+        }
         PropsSet++;
     }
 
@@ -272,7 +326,15 @@ FMonolithActionResult FMonolithUIStylingActions::HandleSetBrush(const TSharedPtr
 
     if (PropsSet == 0)
     {
-        return FMonolithActionResult::Error(TEXT("No brush properties specified. Provide at least one: draw_type, tint_color, texture_path, etc."));
+        // Phase K — list the legal property keys in valid_options.
+        return MonolithUIInternal::MakeErrorFromSpecError(MonolithUIInternal::MakeSpecError(
+            TEXT("MissingInput"),
+            TEXT("/"),
+            TEXT("No brush properties specified."),
+            TEXT("Pass one or more of the listed parameter keys to mutate the SlateBrush."),
+            { TEXT("draw_type"), TEXT("tint_color"), TEXT("image_size"), TEXT("margin"),
+              TEXT("corner_radius"), TEXT("outline_color"), TEXT("outline_width"),
+              TEXT("texture_path"), TEXT("material_path") }));
     }
 
     Widget->SynchronizeProperties();
@@ -303,8 +365,14 @@ FMonolithActionResult FMonolithUIStylingActions::HandleSetFont(const TSharedPtr<
     UWidget* Widget = WBP->WidgetTree->FindWidget(FName(*WidgetName));
     if (!Widget)
     {
-        return FMonolithActionResult::Error(
-            FString::Printf(TEXT("Widget '%s' not found"), *WidgetName));
+        // Phase K
+        FUISpecError E = MonolithUIInternal::MakeSpecError(
+            TEXT("Lookup"),
+            TEXT("/widget_name"),
+            FString::Printf(TEXT("Widget '%s' not found in WBP '%s'."), *WidgetName, *AssetPath),
+            TEXT("Call ui::get_widget_tree to enumerate live widget names."));
+        E.WidgetId = FName(*WidgetName);
+        return MonolithUIInternal::MakeErrorFromSpecError(E);
     }
 
     // Get font via getter/setter pattern (safer than raw reflection — respects property accessors)
@@ -312,9 +380,17 @@ FMonolithActionResult FMonolithUIStylingActions::HandleSetFont(const TSharedPtr<
     URichTextBlock* RichText = Cast<URichTextBlock>(Widget);
     if (!TextBlock && !RichText)
     {
-        return FMonolithActionResult::Error(
-            FString::Printf(TEXT("Widget '%s' (class %s) is not a text widget (TextBlock or RichTextBlock)"),
-                *WidgetName, *Widget->GetClass()->GetName()));
+        // Phase K — class-mismatch with valid_options enumerating the
+        // accepted text-widget tokens.
+        FUISpecError E = MonolithUIInternal::MakeSpecError(
+            TEXT("WidgetClass"),
+            TEXT("/widget_name"),
+            FString::Printf(TEXT("Widget '%s' (class %s) is not a text widget."),
+                *WidgetName, *Widget->GetClass()->GetName()),
+            TEXT("set_font targets text widgets only. For non-text widgets, set the relevant FSlateFontInfo struct field via set_widget_property."),
+            { TEXT("TextBlock"), TEXT("RichTextBlock") });
+        E.WidgetId = FName(*WidgetName);
+        return MonolithUIInternal::MakeErrorFromSpecError(E);
     }
 
     FSlateFontInfo FontInfoCopy = TextBlock ? TextBlock->GetFont() :
@@ -378,7 +454,14 @@ FMonolithActionResult FMonolithUIStylingActions::HandleSetFont(const TSharedPtr<
 
     if (PropsSet == 0)
     {
-        return FMonolithActionResult::Error(TEXT("No font properties specified. Provide at least one: font_size, font_family, typeface, etc."));
+        // Phase K
+        return MonolithUIInternal::MakeErrorFromSpecError(MonolithUIInternal::MakeSpecError(
+            TEXT("MissingInput"),
+            TEXT("/"),
+            TEXT("No font properties specified."),
+            TEXT("Pass one or more of the listed parameter keys to mutate FSlateFontInfo."),
+            { TEXT("font_size"), TEXT("font_family"), TEXT("typeface"),
+              TEXT("letter_spacing"), TEXT("outline_size"), TEXT("outline_color") }));
     }
 
     // Write back via setter (not raw reflection) to ensure Slate update
@@ -433,18 +516,19 @@ FMonolithActionResult FMonolithUIStylingActions::HandleSetColorScheme(const TSha
 
     for (const auto& Pair : (*ColorsObj)->Values)
     {
-        const EStyleColor* SlotColor = SlotMap.Find(Pair.Key);
+        const FString PairKeyStr = MonolithKeyToString(Pair.Key);
+        const EStyleColor* SlotColor = SlotMap.Find(PairKeyStr);
         if (!SlotColor)
         {
             return FMonolithActionResult::Error(
-                FString::Printf(TEXT("Unknown color slot: '%s'. Valid: User1-User16"), *Pair.Key));
+                FString::Printf(TEXT("Unknown color slot: '%s'. Valid: User1-User16"), *PairKeyStr));
         }
 
         FString ColorStr = Pair.Value->AsString();
         FLinearColor Color = MonolithUIInternal::ParseColor(ColorStr);
         USlateThemeManager::Get().SetDefaultColor(*SlotColor, Color);
         SlotsSet++;
-        SetNames.Add(Pair.Key);
+        SetNames.Add(PairKeyStr);
     }
 
     if (SlotsSet == 0)
@@ -546,8 +630,14 @@ FMonolithActionResult FMonolithUIStylingActions::HandleSetText(const TSharedPtr<
     UWidget* Widget = WBP->WidgetTree->FindWidget(FName(*WidgetName));
     if (!Widget)
     {
-        return FMonolithActionResult::Error(
-            FString::Printf(TEXT("Widget '%s' not found"), *WidgetName));
+        // Phase K
+        FUISpecError E = MonolithUIInternal::MakeSpecError(
+            TEXT("Lookup"),
+            TEXT("/widget_name"),
+            FString::Printf(TEXT("Widget '%s' not found in WBP '%s'."), *WidgetName, *AssetPath),
+            TEXT("Call ui::get_widget_tree to enumerate live widget names."));
+        E.WidgetId = FName(*WidgetName);
+        return MonolithUIInternal::MakeErrorFromSpecError(E);
     }
 
     int32 PropsSet = 0;
@@ -580,9 +670,25 @@ FMonolithActionResult FMonolithUIStylingActions::HandleSetText(const TSharedPtr<
         FString Justification = Params->GetStringField(TEXT("justification"));
         if (!Justification.IsEmpty())
         {
+            // Phase K — pre-K silently ignored unknown tokens. Now: explicit
+            // FUISpecError with the 3-token list.
+            bool bMatched = true;
             if (Justification == TEXT("Left"))        TB->SetJustification(ETextJustify::Left);
             else if (Justification == TEXT("Center")) TB->SetJustification(ETextJustify::Center);
             else if (Justification == TEXT("Right"))  TB->SetJustification(ETextJustify::Right);
+            else                                      bMatched = false;
+
+            if (!bMatched)
+            {
+                FUISpecError E = MonolithUIInternal::MakeSpecError(
+                    TEXT("Enum"),
+                    TEXT("/justification"),
+                    FString::Printf(TEXT("Unknown justification token '%s'."), *Justification),
+                    TEXT("Pick one of the ETextJustify tokens."),
+                    { TEXT("Left"), TEXT("Center"), TEXT("Right") });
+                E.WidgetId = FName(*WidgetName);
+                return MonolithUIInternal::MakeErrorFromSpecError(E);
+            }
             PropsSet++;
         }
     }
@@ -598,14 +704,27 @@ FMonolithActionResult FMonolithUIStylingActions::HandleSetText(const TSharedPtr<
     }
     else
     {
-        return FMonolithActionResult::Error(
-            FString::Printf(TEXT("Widget '%s' (class %s) is not a TextBlock or RichTextBlock"),
-                *WidgetName, *Widget->GetClass()->GetName()));
+        // Phase K
+        FUISpecError E = MonolithUIInternal::MakeSpecError(
+            TEXT("WidgetClass"),
+            TEXT("/widget_name"),
+            FString::Printf(TEXT("Widget '%s' (class %s) is not a TextBlock or RichTextBlock."),
+                *WidgetName, *Widget->GetClass()->GetName()),
+            TEXT("set_text targets text widgets only. Use set_widget_property for direct property writes on other classes."),
+            { TEXT("TextBlock"), TEXT("RichTextBlock") });
+        E.WidgetId = FName(*WidgetName);
+        return MonolithUIInternal::MakeErrorFromSpecError(E);
     }
 
     if (PropsSet == 0)
     {
-        return FMonolithActionResult::Error(TEXT("No text properties specified. Provide at least one: text, text_color, font_size, justification"));
+        // Phase K
+        return MonolithUIInternal::MakeErrorFromSpecError(MonolithUIInternal::MakeSpecError(
+            TEXT("MissingInput"),
+            TEXT("/"),
+            TEXT("No text properties specified."),
+            TEXT("Pass one or more of the listed parameter keys to mutate the text widget."),
+            { TEXT("text"), TEXT("text_color"), TEXT("font_size"), TEXT("justification") }));
     }
 
     Widget->SynchronizeProperties();
@@ -635,16 +754,29 @@ FMonolithActionResult FMonolithUIStylingActions::HandleSetImage(const TSharedPtr
     UWidget* Widget = WBP->WidgetTree->FindWidget(FName(*WidgetName));
     if (!Widget)
     {
-        return FMonolithActionResult::Error(
-            FString::Printf(TEXT("Widget '%s' not found"), *WidgetName));
+        // Phase K
+        FUISpecError E = MonolithUIInternal::MakeSpecError(
+            TEXT("Lookup"),
+            TEXT("/widget_name"),
+            FString::Printf(TEXT("Widget '%s' not found in WBP '%s'."), *WidgetName, *AssetPath),
+            TEXT("Call ui::get_widget_tree to enumerate live widget names."));
+        E.WidgetId = FName(*WidgetName);
+        return MonolithUIInternal::MakeErrorFromSpecError(E);
     }
 
     UImage* ImageWidget = Cast<UImage>(Widget);
     if (!ImageWidget)
     {
-        return FMonolithActionResult::Error(
-            FString::Printf(TEXT("Widget '%s' (class %s) is not an Image widget"),
-                *WidgetName, *Widget->GetClass()->GetName()));
+        // Phase K
+        FUISpecError E = MonolithUIInternal::MakeSpecError(
+            TEXT("WidgetClass"),
+            TEXT("/widget_name"),
+            FString::Printf(TEXT("Widget '%s' (class %s) is not an Image widget."),
+                *WidgetName, *Widget->GetClass()->GetName()),
+            TEXT("set_image targets the UImage class only. For Border/Button backgrounds, use set_brush."),
+            { TEXT("Image") });
+        E.WidgetId = FName(*WidgetName);
+        return MonolithUIInternal::MakeErrorFromSpecError(E);
     }
 
     int32 PropsSet = 0;
@@ -700,7 +832,13 @@ FMonolithActionResult FMonolithUIStylingActions::HandleSetImage(const TSharedPtr
 
     if (PropsSet == 0)
     {
-        return FMonolithActionResult::Error(TEXT("No image properties specified. Provide at least one: texture_path, material_path, tint_color, size"));
+        // Phase K
+        return MonolithUIInternal::MakeErrorFromSpecError(MonolithUIInternal::MakeSpecError(
+            TEXT("MissingInput"),
+            TEXT("/"),
+            TEXT("No image properties specified."),
+            TEXT("Pass one or more of the listed parameter keys to mutate the UImage."),
+            { TEXT("texture_path"), TEXT("material_path"), TEXT("tint_color"), TEXT("size") }));
     }
 
     ImageWidget->SynchronizeProperties();

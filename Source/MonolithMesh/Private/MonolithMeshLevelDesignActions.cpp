@@ -213,7 +213,7 @@ void FMonolithMeshLevelDesignActions::RegisterActions(FMonolithToolRegistry& Reg
 			.Optional(TEXT("inner_cone_angle"), TEXT("number"), TEXT("Inner cone angle in degrees (spot only)"), TEXT("25"))
 			.Optional(TEXT("outer_cone_angle"), TEXT("number"), TEXT("Outer cone angle in degrees (spot only)"), TEXT("44"))
 			.Optional(TEXT("name"), TEXT("string"), TEXT("Actor label"))
-			.Optional(TEXT("folder"), TEXT("string"), TEXT("Outliner folder path"))
+			.OptionalAssetPath(TEXT("folder"), TEXT("Outliner folder path"))
 			.Optional(TEXT("mobility"), TEXT("string"), TEXT("Mobility: Static, Stationary, Movable"), TEXT("Stationary"))
 			.Build());
 
@@ -272,7 +272,7 @@ void FMonolithMeshLevelDesignActions::RegisterActions(FMonolithToolRegistry& Reg
 		TEXT("Set per-LOD screen size thresholds on a static mesh asset. Sizes must be monotonically decreasing."),
 		FMonolithActionHandler::CreateStatic(&FMonolithMeshLevelDesignActions::SetLodScreenSizes),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Static mesh asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Static mesh asset path"))
 			.Required(TEXT("screen_sizes"), TEXT("array"), TEXT("Array of screen size floats per LOD (e.g. [1.0, 0.4, 0.15])"))
 			.Build());
 
@@ -293,7 +293,7 @@ void FMonolithMeshLevelDesignActions::RegisterActions(FMonolithToolRegistry& Reg
 			.Required(TEXT("mesh"), TEXT("string"), TEXT("Static mesh asset path for the HISM"))
 			.Required(TEXT("actors"), TEXT("array"), TEXT("Array of actor names to convert"))
 			.Optional(TEXT("name"), TEXT("string"), TEXT("Label for the new HISM actor"))
-			.Optional(TEXT("folder"), TEXT("string"), TEXT("Outliner folder path"))
+			.OptionalAssetPath(TEXT("folder"), TEXT("Outliner folder path"))
 			.Optional(TEXT("preserve_materials"), TEXT("boolean"), TEXT("Copy material overrides from first actor"), TEXT("true"))
 			.Build());
 
@@ -1298,15 +1298,19 @@ FMonolithActionResult FMonolithMeshLevelDesignActions::ConvertToHism(const TShar
 		return FMonolithActionResult::Error(TEXT("Failed to spawn HISM host actor"));
 	}
 
+	HISMActor->Modify();
+
 	// Add root scene component
-	USceneComponent* RootComp = NewObject<USceneComponent>(HISMActor, TEXT("RootComponent"));
+	USceneComponent* RootComp = NewObject<USceneComponent>(HISMActor, USceneComponent::StaticClass(), TEXT("RootComponent"), RF_Transactional);
 	HISMActor->SetRootComponent(RootComp);
+	HISMActor->AddInstanceComponent(RootComp);
 	RootComp->RegisterComponent();
 	RootComp->SetWorldLocation(AvgLocation);
 
 	// Create HISM component
-	UHierarchicalInstancedStaticMeshComponent* HISM = NewObject<UHierarchicalInstancedStaticMeshComponent>(HISMActor, TEXT("HISMComponent"));
+	UHierarchicalInstancedStaticMeshComponent* HISM = NewObject<UHierarchicalInstancedStaticMeshComponent>(HISMActor, UHierarchicalInstancedStaticMeshComponent::StaticClass(), TEXT("HISMComponent"), RF_Transactional);
 	HISM->SetupAttachment(RootComp);
+	HISMActor->AddInstanceComponent(HISM);
 	HISM->RegisterComponent();
 	HISM->SetStaticMesh(Mesh);
 	HISM->SetMobility(EComponentMobility::Static);
@@ -1357,13 +1361,26 @@ FMonolithActionResult FMonolithMeshLevelDesignActions::ConvertToHism(const TShar
 		HISMActor->SetFolderPath(FName(*Folder));
 	}
 
+	// Persistence sanity-check before destroying sources.
+	if (HISM->GetInstanceCount() != Transforms.Num())
+	{
+		Transaction.Cancel();
+		World->DestroyActor(HISMActor);
+		return FMonolithActionResult::Error(FString::Printf(
+			TEXT("HISM persistence guard failed: expected %d instances, got %d. Source actors preserved."),
+			Transforms.Num(), HISM->GetInstanceCount()));
+	}
+
 	// Delete original actors
 	TArray<TSharedPtr<FJsonValue>> RemovedArr;
 	for (AActor* Actor : SourceActors)
 	{
 		RemovedArr.Add(MakeShared<FJsonValueString>(Actor->GetActorNameOrLabel()));
+		Actor->Modify();
 		World->DestroyActor(Actor);
 	}
+
+	HISMActor->MarkPackageDirty();
 
 	auto Result = MakeShared<FJsonObject>();
 	Result->SetStringField(TEXT("hism_actor"), HISMActor->GetActorNameOrLabel());

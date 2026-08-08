@@ -1,5 +1,6 @@
 #include "Indexers/AnimationIndexer.h"
 #include "MonolithSettings.h"
+#include "MonolithMemoryHelper.h"
 #include "Animation/AnimSequence.h"
 #include "Animation/AnimMontage.h"
 #include "Animation/BlendSpace.h"
@@ -38,6 +39,7 @@ struct FAnimIndexCallContext
 	FMonolithIndexDatabase* DB;
 	int64 AssetId;
 	FSoftObjectPath ObjectPath;  // Load happens inside SEH guard
+	bool bWasLoaded;             // Residency BEFORE this pass touched it (issue #81)
 	bool bSuccess;               // Set to true if load+index succeeded
 	enum EType { Sequence, Montage, BlendSp, Pose } Type;
 };
@@ -70,16 +72,27 @@ static void LoadAndIndexAnimAsset(void* Ctx)
 		{ C->Self->IndexPoseAssetPublic(A, *C->DB, C->AssetId); C->bSuccess = true; }
 		break;
 	}
+
+	// This pass loads thousands of assets and, until now, never released one —
+	// the batch GC below had nothing to collect. Assets that were already
+	// resident before the pass are left alone (issue #81).
+	FMonolithMemoryHelper::TryUnloadPackage(Loaded, C->bWasLoaded);
 }
 
 bool FAnimationIndexer::IndexAsset(const FAssetData& AssetData, UObject* LoadedAsset, FMonolithIndexDatabase& DB, int64 AssetId)
 {
 	IAssetRegistry& Registry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>("AssetRegistry").Get();
 
+	// Get settings for batching
+	const UMonolithSettings* Settings = GetDefault<UMonolithSettings>();
+	const int32 BatchSize = FMath::Max(1, FMonolithMemoryHelper::GetResolvedPostPassBatchSize());
+	const SIZE_T MemoryBudgetMB = static_cast<SIZE_T>(FMonolithMemoryHelper::GetResolvedMemoryBudgetMB());
+	const bool bLogMemory = Settings->bLogMemoryStats;
+
 	int32 TotalIndexed = 0;
 
-	// Helper lambda: scan registry for type T, safely load and index each asset
-	auto IndexAllOfType = [&](UClass* Class, FAnimIndexCallContext::EType Type) -> int32
+	// Helper lambda: scan registry for type T, safely load and index each asset with batching and GC
+	auto IndexAllOfType = [&](UClass* Class, FAnimIndexCallContext::EType Type, const TCHAR* TypeName) -> int32
 	{
 		TArray<FAssetData> Assets;
 		FARFilter Filter;
@@ -91,43 +104,111 @@ bool FAnimationIndexer::IndexAsset(const FAssetData& AssetData, UObject* LoadedA
 		Filter.ClassPaths.Add(Class->GetClassPathName());
 		Registry.GetAssets(Filter, Assets);
 
-		int32 Count = 0;
-		for (const FAssetData& AD : Assets)
-		{
-			int64 AId = DB.GetAssetId(AD.PackageName.ToString());
-			if (AId < 0) continue;
+		if (Assets.Num() == 0) return 0;
 
-			FAnimIndexCallContext Ctx;
-			Ctx.Self = this;
-			Ctx.DB = &DB;
-			Ctx.AssetId = AId;
-			Ctx.ObjectPath = AD.GetSoftObjectPath();
-			Ctx.bSuccess = false;
-			Ctx.Type = Type;
+		UE_LOG(LogMonolithIndex, Log, TEXT("AnimationIndexer: Processing %d %s assets"), Assets.Num(), TypeName);
+
+		int32 Count = 0;
+		int32 BatchNumber = 0;
+
+		for (int32 i = 0; i < Assets.Num(); i += BatchSize)
+		{
+			// Memory budget check before each batch
+			if (FMonolithMemoryHelper::ShouldThrottle(MemoryBudgetMB))
+			{
+				UE_LOG(LogMonolithIndex, Log, TEXT("AnimationIndexer: Memory budget exceeded, forcing GC..."));
+				FMonolithMemoryHelper::ForceGarbageCollection(true);
+				FMonolithMemoryHelper::YieldToEditor();
+			}
+
+			int32 BatchEnd = FMath::Min(i + BatchSize, Assets.Num());
+
+			// One transaction PER BATCH, owned here rather than by the caller. A
+			// single transaction spanning the whole pass meant an interruption
+			// discarded every animation asset indexed since it started; per-batch
+			// commits bound that loss to one batch. The dispatch model is
+			// unchanged — this still runs inside the caller's single game-thread
+			// hop, so there is no per-asset frame cost.
+			DB.BeginTransaction();
+
+			// Process batch
+			for (int32 j = i; j < BatchEnd; ++j)
+			{
+				const FAssetData& AD = Assets[j];
+
+				int64 AId = DB.GetAssetId(AD.PackageName.ToString());
+				if (AId < 0) continue;
+
+				FAnimIndexCallContext Ctx;
+				Ctx.Self = this;
+				Ctx.DB = &DB;
+				Ctx.AssetId = AId;
+				Ctx.ObjectPath = AD.GetSoftObjectPath();
+				// Capture residency BEFORE the load inside the guard (issue #81).
+				Ctx.bWasLoaded = AD.IsAssetLoaded();
+				Ctx.bSuccess = false;
+				Ctx.Type = Type;
 
 #if PLATFORM_WINDOWS
-			if (SafeCallWithSEH(&LoadAndIndexAnimAsset, &Ctx))
-			{
-				if (Ctx.bSuccess) Count++;
-			}
-			else
-			{
-				UE_LOG(LogMonolithIndex, Warning, TEXT("AnimationIndexer: crashed loading/indexing '%s' - skipping"), *AD.GetSoftObjectPath().ToString());
-			}
+				if (SafeCallWithSEH(&LoadAndIndexAnimAsset, &Ctx))
+				{
+					if (Ctx.bSuccess) Count++;
+				}
+				else
+				{
+					// Individual assets are ALLOWED to fail here — that is what
+					// this guard exists for. The pass keeps going and still
+					// reports success.
+					UE_LOG(LogMonolithIndex, Warning, TEXT("AnimationIndexer: crashed loading/indexing '%s' - skipping"), *AD.GetSoftObjectPath().ToString());
+				}
 #else
-			LoadAndIndexAnimAsset(&Ctx);
-			if (Ctx.bSuccess) Count++;
+				LoadAndIndexAnimAsset(&Ctx);
+				if (Ctx.bSuccess) Count++;
 #endif
+			}
+
+			if (!DB.CommitTransaction())
+			{
+				UE_LOG(LogMonolithIndex, Error, TEXT("AnimationIndexer: failed to commit batch %d — that batch's rows are lost"), BatchNumber);
+			}
+
+			BatchNumber++;
+
+			// GC after each batch — now that the pass releases what it loads, this
+			// has something to collect.
+			FMonolithMemoryHelper::ForceGarbageCollection(false);
+			FMonolithMemoryHelper::YieldToEditor();
+
+			// Log progress periodically
+			if (BatchNumber % 10 == 0 || BatchEnd == Assets.Num())
+			{
+				UE_LOG(LogMonolithIndex, Log, TEXT("AnimationIndexer: %s progress %d / %d"), TypeName, BatchEnd, Assets.Num());
+			}
 		}
+
 		return Count;
 	};
 
-	TotalIndexed += IndexAllOfType(UAnimSequence::StaticClass(), FAnimIndexCallContext::Sequence);
-	TotalIndexed += IndexAllOfType(UAnimMontage::StaticClass(), FAnimIndexCallContext::Montage);
-	TotalIndexed += IndexAllOfType(UBlendSpace::StaticClass(), FAnimIndexCallContext::BlendSp);
-	TotalIndexed += IndexAllOfType(UPoseAsset::StaticClass(), FAnimIndexCallContext::Pose);
+	if (bLogMemory)
+	{
+		FMonolithMemoryHelper::LogMemoryStats(TEXT("AnimationIndexer start"));
+	}
+
+	TotalIndexed += IndexAllOfType(UAnimSequence::StaticClass(), FAnimIndexCallContext::Sequence, TEXT("AnimSequence"));
+	TotalIndexed += IndexAllOfType(UAnimMontage::StaticClass(), FAnimIndexCallContext::Montage, TEXT("AnimMontage"));
+	TotalIndexed += IndexAllOfType(UBlendSpace::StaticClass(), FAnimIndexCallContext::BlendSp, TEXT("BlendSpace"));
+	TotalIndexed += IndexAllOfType(UPoseAsset::StaticClass(), FAnimIndexCallContext::Pose, TEXT("PoseAsset"));
+
+	// Final GC
+	FMonolithMemoryHelper::ForceGarbageCollection(true);
 
 	UE_LOG(LogMonolithIndex, Log, TEXT("AnimationIndexer: indexed %d animation assets"), TotalIndexed);
+
+	if (bLogMemory)
+	{
+		FMonolithMemoryHelper::LogMemoryStats(TEXT("AnimationIndexer complete"));
+	}
+
 	return true;
 }
 

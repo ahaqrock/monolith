@@ -27,6 +27,13 @@
 #include "Factories/FbxImportUI.h"
 #include "Factories/FbxFactory.h"
 
+// Asset export
+#include "AssetExportTask.h"
+#include "Exporters/Exporter.h"
+#include "Engine/SkeletalMesh.h"
+#include "HAL/FileManager.h"
+#include "Misc/Paths.h"
+
 // Package save
 #include "UObject/Package.h"
 #include "UObject/SavePackage.h"
@@ -79,7 +86,7 @@ void FMonolithMeshTechArtActions::RegisterActions(FMonolithToolRegistry& Registr
 {
 	// 16.1 import_mesh
 	Registry.RegisterAction(TEXT("mesh"), TEXT("import_mesh"),
-		TEXT("Import FBX/glTF mesh files via automated import. Configure static vs skeletal, collision, material import, scale."),
+		TEXT("Import FBX/glTF mesh files via automated import. Use import_as_skeletal=true for rigged characters; optional import_animations for FBX animation clips."),
 		FMonolithActionHandler::CreateStatic(&FMonolithMeshTechArtActions::ImportMesh),
 		FParamSchemaBuilder()
 			.Required(TEXT("files"), TEXT("array"), TEXT("Array of absolute file paths to import"))
@@ -90,6 +97,18 @@ void FMonolithMeshTechArtActions::RegisterActions(FMonolithToolRegistry& Registr
 			.Optional(TEXT("auto_generate_collision"), TEXT("boolean"), TEXT("Generate collision on import"), TEXT("true"))
 			.Optional(TEXT("normal_import_method"), TEXT("string"), TEXT("Normal import: ImportNormals, ImportNormalsAndTangents, ComputeNormals"), TEXT("ImportNormalsAndTangents"))
 			.Optional(TEXT("material_import"), TEXT("string"), TEXT("Material import: create_new, find_existing, skip"), TEXT("create_new"))
+			.Optional(TEXT("import_as_skeletal"), TEXT("boolean"), TEXT("Import as SkeletalMesh with skeleton (character FBX)"), TEXT("false"))
+			.Optional(TEXT("import_animations"), TEXT("boolean"), TEXT("Import animation sequences alongside the skeletal mesh. Forces import_as_skeletal=true if not already set."), TEXT("false"))
+			.Build());
+
+	// 16.1b export_mesh
+	Registry.RegisterAction(TEXT("mesh"), TEXT("export_mesh"),
+		TEXT("Export a UStaticMesh or USkeletalMesh asset to FBX on disk via UAssetExportTask + the engine's built-in FBX exporter."),
+		FMonolithActionHandler::CreateStatic(&FMonolithMeshTechArtActions::ExportMesh),
+		FParamSchemaBuilder()
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Asset path of the mesh to export (StaticMesh or SkeletalMesh)"))
+			.RequiredDiskPath(TEXT("file_path"), TEXT("Absolute output file path (must end in .fbx)"))
+			.Optional(TEXT("replace_existing"), TEXT("boolean"), TEXT("Overwrite an existing file"), TEXT("true"))
 			.Build());
 
 	// 16.2 fix_mesh_quality
@@ -97,7 +116,7 @@ void FMonolithMeshTechArtActions::RegisterActions(FMonolithToolRegistry& Registr
 		TEXT("Auto-fix mesh quality issues: weld edges, remove degenerates, remove small components, fix normals. GeometryScript required."),
 		FMonolithActionHandler::CreateStatic(&FMonolithMeshTechArtActions::FixMeshQuality),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Asset path of the StaticMesh"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Asset path of the StaticMesh"))
 			.Optional(TEXT("operations"), TEXT("array"), TEXT("Operations to apply: remove_degenerates, weld_edges, remove_small_components, fix_normals (default: all)"))
 			.Optional(TEXT("weld_tolerance"), TEXT("number"), TEXT("Weld tolerance in cm"), TEXT("0.01"))
 			.Build());
@@ -107,7 +126,7 @@ void FMonolithMeshTechArtActions::RegisterActions(FMonolithToolRegistry& Registr
 		TEXT("One-shot LOD generation: simplify via GeometryScript and write back to UStaticMesh source models with screen sizes."),
 		FMonolithActionHandler::CreateStatic(&FMonolithMeshTechArtActions::AutoGenerateLods),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Asset path of the StaticMesh"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Asset path of the StaticMesh"))
 			.Optional(TEXT("lod_count"), TEXT("integer"), TEXT("Number of LODs to generate (excluding LOD0)"), TEXT("3"))
 			.Optional(TEXT("reduction_per_lod"), TEXT("number"), TEXT("Triangle reduction ratio per LOD step (0.0-1.0)"), TEXT("0.5"))
 			.Optional(TEXT("screen_sizes"), TEXT("array"), TEXT("Screen size array [LOD0, LOD1, ...]. Auto-generated if omitted."))
@@ -143,7 +162,7 @@ void FMonolithMeshTechArtActions::RegisterActions(FMonolithToolRegistry& Registr
 		TEXT("Set collision on a static mesh asset. Supports simple shapes, complex-as-simple, and auto-convex decomposition."),
 		FMonolithActionHandler::CreateStatic(&FMonolithMeshTechArtActions::SetMeshCollision),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Asset path of the StaticMesh"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Asset path of the StaticMesh"))
 			.Required(TEXT("collision_type"), TEXT("string"), TEXT("Collision type: simple_box, simple_sphere, simple_capsule, complex_as_simple, use_complex, use_default"))
 			.Optional(TEXT("auto_convex"), TEXT("object"), TEXT("Auto-convex params: { hull_count: 4, max_verts: 32 }"))
 			.Build());
@@ -213,10 +232,29 @@ FMonolithActionResult FMonolithMeshTechArtActions::ImportMesh(const TSharedPtr<F
 	{
 		FbxUI = NewObject<UFbxImportUI>();
 
+		bool bImportAsSkeletal = false;
+		Params->TryGetBoolField(TEXT("import_as_skeletal"), bImportAsSkeletal);
+		bool bImportAnimations = false;
+		Params->TryGetBoolField(TEXT("import_animations"), bImportAnimations);
+		if (bImportAnimations)
+		{
+			bImportAsSkeletal = true;
+		}
+
 		// Core mesh settings (5.7-compatible subset)
 		FbxUI->bImportMesh = true;
-		FbxUI->bImportAsSkeletal = false;
-		FbxUI->MeshTypeToImport = FBXIT_StaticMesh;
+		if (bImportAsSkeletal)
+		{
+			FbxUI->bImportAsSkeletal = true;
+			FbxUI->MeshTypeToImport = FBXIT_SkeletalMesh;
+			FbxUI->bImportAnimations = bImportAnimations;
+		}
+		else
+		{
+			FbxUI->bImportAsSkeletal = false;
+			FbxUI->MeshTypeToImport = FBXIT_StaticMesh;
+			FbxUI->bImportAnimations = false;
+		}
 
 		// Material import
 		FString MatImport = Params->HasField(TEXT("material_import"))
@@ -231,9 +269,6 @@ FMonolithActionResult FMonolithMeshTechArtActions::ImportMesh(const TSharedPtr<F
 			FbxUI->bImportMaterials = true;
 			FbxUI->bImportTextures = true;
 		}
-
-		// Animation off for mesh import
-		FbxUI->bImportAnimations = false;
 
 		// Set the FBX factory instance for proper import settings
 		UFbxFactory* FbxFactory = NewObject<UFbxFactory>();
@@ -291,6 +326,88 @@ FMonolithActionResult FMonolithMeshTechArtActions::ImportMesh(const TSharedPtr<F
 		Result->SetArrayField(TEXT("warnings"), WarningArr);
 	}
 
+	return FMonolithActionResult::Success(Result);
+}
+
+// ============================================================================
+// 16.1b export_mesh
+// ============================================================================
+
+FMonolithActionResult FMonolithMeshTechArtActions::ExportMesh(const TSharedPtr<FJsonObject>& Params)
+{
+	const FString AssetPath = Params->GetStringField(TEXT("asset_path"));
+	const FString FilePath = Params->GetStringField(TEXT("file_path"));
+	if (AssetPath.IsEmpty() || FilePath.IsEmpty())
+	{
+		return FMonolithActionResult::Error(TEXT("'asset_path' and 'file_path' are required"));
+	}
+	if (!FilePath.EndsWith(TEXT(".fbx"), ESearchCase::IgnoreCase))
+	{
+		return FMonolithActionResult::Error(TEXT("'file_path' must end with .fbx"));
+	}
+
+	bool bReplaceExisting = true;
+	Params->TryGetBoolField(TEXT("replace_existing"), bReplaceExisting);
+
+	if (FPaths::FileExists(FilePath) && !bReplaceExisting)
+	{
+		return FMonolithActionResult::Error(FString::Printf(TEXT("File already exists and replace_existing=false: %s"), *FilePath));
+	}
+
+	// Ensure output directory exists
+	const FString OutDir = FPaths::GetPath(FilePath);
+	if (!OutDir.IsEmpty() && !IFileManager::Get().DirectoryExists(*OutDir))
+	{
+		IFileManager::Get().MakeDirectory(*OutDir, /*Tree=*/true);
+	}
+
+	// Load the asset (StaticMesh or SkeletalMesh)
+	UObject* Asset = LoadObject<UObject>(nullptr, *AssetPath);
+	if (!Asset)
+	{
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to load asset: %s"), *AssetPath));
+	}
+	if (!Asset->IsA(UStaticMesh::StaticClass()) && !Asset->IsA(USkeletalMesh::StaticClass()))
+	{
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Asset is not a StaticMesh or SkeletalMesh: %s (%s)"),
+			*AssetPath, *Asset->GetClass()->GetName()));
+	}
+
+	// Find an FBX exporter compatible with this asset
+	UExporter* Exporter = UExporter::FindExporter(Asset, TEXT("FBX"));
+	if (!Exporter)
+	{
+		return FMonolithActionResult::Error(TEXT("No FBX exporter found for this asset class — ensure the FBX import/export plugin is enabled"));
+	}
+
+	// Build and run the export task
+	UAssetExportTask* Task = NewObject<UAssetExportTask>();
+	Task->AddToRoot();
+	Task->Object = Asset;
+	Task->Filename = FilePath;
+	Task->bSelected = false;
+	Task->bReplaceIdentical = bReplaceExisting;
+	Task->bPrompt = false;
+	Task->bUseFileArchive = false;
+	Task->bWriteEmptyFiles = false;
+	Task->bAutomated = true;
+	Task->Exporter = Exporter;
+
+	const bool bSucceeded = UExporter::RunAssetExportTask(Task);
+	Task->RemoveFromRoot();
+
+	if (!bSucceeded)
+	{
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Export failed for asset %s -> %s"), *AssetPath, *FilePath));
+	}
+
+	const int64 FileSize = IFileManager::Get().FileSize(*FilePath);
+
+	TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
+	Result->SetStringField(TEXT("asset_path"), AssetPath);
+	Result->SetStringField(TEXT("file_path"), FilePath);
+	Result->SetStringField(TEXT("asset_class"), Asset->GetClass()->GetName());
+	Result->SetNumberField(TEXT("file_size_bytes"), static_cast<double>(FileSize));
 	return FMonolithActionResult::Success(Result);
 }
 

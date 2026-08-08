@@ -36,7 +36,26 @@ public class MonolithEditor : ModuleRules
 			"EditorScriptingUtilities",
 			"AdvancedPreviewScene",
 			"ImageCore",
-			"Projects"
+			"Projects",
+			"ProceduralMeshComponent",
+			// editor.run_python + editor.load_level (HOFF 7)
+			"PythonScriptPlugin",
+			"LevelEditor",
+			// Phase 8 (OG-E2/E5): actor_setup move_to -> AAIController::MoveToLocation
+			// (AIMODULE_API). Stock-engine module, always present + auto-enabled, so this
+			// is release-build safe — no conditional gating / WITH_* probe required.
+			"AIModule",
+			// Gap 4: pie_inject_input_action -> UEnhancedInputLocalPlayerSubsystem::InjectInputForAction.
+			// EnhancedInput is a stock, always-enabled engine plugin module (same rationale as
+			// AIModule above), so this is release-build safe — no conditional gating / WITH_* probe.
+			"EnhancedInput",
+			// Preview & inspection surface expansion (2026-05-26 plan, Phase 1):
+			// UMG = FWidgetRenderer + UWidget + UUserWidget for asset_type=widget.
+			// UMGEditor = UWidgetBlueprint typed loading.
+			// MaterialEditor = UMaterialEditingLibrary (Phase 2 inspect_material_pbr — declared up front so the dep delta lands in one cohesive Build.cs edit).
+			"UMG",
+			"UMGEditor",
+			"MaterialEditor"
 		});
 
 		if (Target.Platform == UnrealTargetPlatform.Win64)

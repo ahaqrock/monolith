@@ -10,7 +10,12 @@
 #include "MonolithJsonUtils.h"
 #include "MonolithParamSchema.h"
 #include "Kismet2/BlueprintEditorUtils.h"
+#include "Kismet2/KismetEditorUtilities.h"
 #include "K2Node_CallFunction.h"
+#include "K2Node_CallArrayFunction.h"
+#include "K2Node_CallDataTableFunction.h"
+#include "K2Node_CallMaterialParameterCollectionFunction.h"
+#include "K2Node_CommutativeAssociativeBinaryOperator.h"
 #include "K2Node_CustomEvent.h"
 #include "K2Node_VariableGet.h"
 #include "K2Node_VariableSet.h"
@@ -21,6 +26,11 @@
 #include "K2Node_DynamicCast.h"
 #include "K2Node_Timeline.h"
 #include "K2Node_Event.h"
+#include "K2Node_ComponentBoundEvent.h"
+#include "K2Node_AddDelegate.h"
+#include "K2Node_RemoveDelegate.h"
+#include "K2Node_ClearDelegate.h"
+#include "K2Node_CallDelegate.h"
 #include "K2Node_Self.h"
 #include "K2Node_FunctionResult.h"
 #include "K2Node_CallDelegate.h"
@@ -35,6 +45,9 @@
 #include "K2Node_Select.h"
 #include "EdGraphNode_Comment.h"
 #include "EdGraphSchema_K2.h"
+#include "K2Node.h"
+#include "UObject/UnrealType.h"
+#include "UObject/UObjectGlobals.h"
 #include "Engine/TimelineTemplate.h"
 #include "Curves/CurveFloat.h"
 #include "Curves/CurveVector.h"
@@ -91,6 +104,11 @@ static const TMap<FString, FNodeAlias>& GetNodeAliases()
 		// SpawnActorFromClass aliases
 		Aliases.Add(TEXT("spawn_actor"),    {TEXT("SpawnActorFromClass"), {}});
 		Aliases.Add(TEXT("spawn"),          {TEXT("SpawnActorFromClass"), {}});
+		// Bare "SpawnActor" must NOT reach the generic fallback: it resolves to the LEGACY
+		// UK2Node_SpawnActor, whose GetNodeTitle() null-derefs on an unconfigured node
+		// (BlueprintPin->DefaultObject->GetName() with no null check, K2Node_SpawnActor.cpp:284)
+		// — an editor-killing EXCEPTION_ACCESS_VIOLATION at 0x18.
+		Aliases.Add(TEXT("spawnactor"),     {TEXT("SpawnActorFromClass"), {}});
 
 		// DynamicCast aliases
 		Aliases.Add(TEXT("cast"),           {TEXT("DynamicCast"), {}});
@@ -111,6 +129,10 @@ static const TMap<FString, FNodeAlias>& GetNodeAliases()
 		Aliases.Add(TEXT("switch_enum"),       {TEXT("SwitchOnEnum"), {}});
 		Aliases.Add(TEXT("switchonenum"),      {TEXT("SwitchOnEnum"), {}});
 		Aliases.Add(TEXT("switch_on_enum"),    {TEXT("SwitchOnEnum"), {}});
+		// Raw K2 class name: without this alias it falls to the generic UK2Node_
+		// fallback, which creates the node but never calls SetEnum → null Enum →
+		// "bad enum". Route it to the SwitchOnEnum branch so the enum is set.
+		Aliases.Add(TEXT("k2node_switchenum"), {TEXT("SwitchOnEnum"), {}});
 		Aliases.Add(TEXT("switch_int"),        {TEXT("SwitchOnInt"), {}});
 		Aliases.Add(TEXT("switchonint"),       {TEXT("SwitchOnInt"), {}});
 		Aliases.Add(TEXT("switch_on_int"),     {TEXT("SwitchOnInt"), {}});
@@ -158,6 +180,400 @@ static const TMap<FString, FNodeAlias>& GetNodeAliases()
 }
 
 // ============================================================
+//  CallFunction default target-class resolution (engine-generic)
+// ============================================================
+//
+// When a CallFunction node is requested without an explicit target_class, the
+// resolver scans loaded UClasses for the first one exposing a matching function.
+// A bare first-match by TObjectIterator order is non-deterministic and, for a
+// Widget Blueprint, frequently lands on an unrelated engine class that happens
+// to share a function name (e.g. SetVisibility) instead of the UMG widget the
+// author meant. When the owning asset is a UWidget-derived Blueprint, prefer a
+// candidate whose owning class is itself UWidget-derived before falling back to
+// the unbiased first match.
+//
+// The bias is purely reflection-based: UWidget is resolved by string so this
+// module needs no UMG link-time dependency, and no sibling/marketplace widget
+// class names are referenced. If UMG is not loaded the helper degrades to the
+// original first-match behaviour.
+
+// Resolve the UMG base widget class by path without a compile-time UMG dependency.
+// Returns nullptr when UMG is not loaded (cooked/standalone configs that strip it).
+static UClass* ResolveWidgetBaseClass()
+{
+	static TWeakObjectPtr<UClass> Cached;
+	if (UClass* Hit = Cached.Get())
+	{
+		return Hit;
+	}
+	// /Script/UMG.Widget is the canonical path; prefer it to avoid colliding with
+	// any unrelated class that merely happens to be named "Widget".
+	UClass* WidgetClass = FindObject<UClass>(nullptr, TEXT("/Script/UMG.Widget"));
+	if (!WidgetClass)
+	{
+		WidgetClass = FindFirstObject<UClass>(TEXT("Widget"), EFindFirstObjectOptions::NativeFirst);
+	}
+	Cached = WidgetClass;
+	return WidgetClass;
+}
+
+// True when the Blueprint generates a UWidget-derived class (Widget Blueprint).
+static bool IsWidgetBlueprintContext(const UBlueprint* BP)
+{
+	if (!BP)
+	{
+		return false;
+	}
+	UClass* WidgetBase = ResolveWidgetBaseClass();
+	if (!WidgetBase)
+	{
+		return false;
+	}
+	if (BP->GeneratedClass && BP->GeneratedClass->IsChildOf(WidgetBase))
+	{
+		return true;
+	}
+	return BP->ParentClass && BP->ParentClass->IsChildOf(WidgetBase);
+}
+
+// Scan loaded classes for the first one exposing any of the candidate function
+// names. When bPreferWidget is set, a UWidget-derived owner wins over a
+// non-widget owner found earlier in iteration order (the Widget-BP bias). The
+// first non-widget match is retained as the fallback so non-widget functions
+// (e.g. KismetMathLibrary helpers used inside a Widget BP) still resolve.
+static UFunction* FindFunctionAcrossLoadedClasses(const TArray<FName>& Candidates, bool bPreferWidget)
+{
+	UClass* WidgetBase = bPreferWidget ? ResolveWidgetBaseClass() : nullptr;
+	UFunction* FirstMatch = nullptr;
+	for (TObjectIterator<UClass> It; It; ++It)
+	{
+		UClass* Class = *It;
+		if (!Class)
+		{
+			continue;
+		}
+		for (const FName& Candidate : Candidates)
+		{
+			if (UFunction* Found = Class->FindFunctionByName(Candidate))
+			{
+				if (!FirstMatch)
+				{
+					FirstMatch = Found;
+				}
+				// With the Widget-BP bias, a widget-owned match short-circuits.
+				if (WidgetBase && Class->IsChildOf(WidgetBase))
+				{
+					return Found;
+				}
+				if (!WidgetBase)
+				{
+					return Found;
+				}
+				break; // candidate matched on this class; move to next class
+			}
+		}
+	}
+	return FirstMatch;
+}
+
+// ============================================================
+//  Shared SwitchEnum / CallFunction resolution (add_node + resolve_node)
+// ============================================================
+//
+// One implementation of the FR7 enum lookup and the FR8 function-reference
+// resolution so the real write (HandleAddNode) and the dry-run preview
+// (HandleResolveNode) can never diverge.
+
+// Resolve the UEnum for a SwitchEnum node. Handles a bare/E-prefixed short name,
+// a /Script path (already-loaded types via TryFindTypeSlow), and an UNLOADED
+// UserDefinedEnum asset path (LoadObject — TryFindTypeSlow/FindFirstObject only
+// see already-loaded types). Returns nullptr when nothing resolves.
+static UEnum* ResolveSwitchEnumType(const FString& EnumType)
+{
+	if (EnumType.IsEmpty())
+	{
+		return nullptr;
+	}
+
+	const bool bIsPath = EnumType.Contains(TEXT("/"));
+
+	UEnum* FoundEnum = UClass::TryFindTypeSlow<UEnum>(EnumType);
+	if (!FoundEnum && !bIsPath && !EnumType.StartsWith(TEXT("E")))
+	{
+		FoundEnum = UClass::TryFindTypeSlow<UEnum>(FString::Printf(TEXT("E%s"), *EnumType));
+	}
+	// Legacy short-name fallback (keeps prior behaviour for anything TryFindTypeSlow misses).
+	if (!FoundEnum && !bIsPath)
+	{
+		FoundEnum = FindFirstObject<UEnum>(*EnumType, EFindFirstObjectOptions::NativeFirst);
+		if (!FoundEnum && !EnumType.StartsWith(TEXT("E")))
+		{
+			FoundEnum = FindFirstObject<UEnum>(*FString::Printf(TEXT("E%s"), *EnumType), EFindFirstObjectOptions::NativeFirst);
+		}
+	}
+	// Asset-path fallback: load an unloaded UserDefinedEnum from its object path.
+	if (!FoundEnum && bIsPath)
+	{
+		FoundEnum = LoadObject<UEnum>(nullptr, *EnumType);
+	}
+	return FoundEnum;
+}
+
+// Stamp a CallFunction reference onto CallNode from FuncName + optional
+// TargetClassName, using SelfBP as the self-context Blueprint (may be null in a
+// dry-run without asset_path). A function authored ON a Blueprint is referenced by
+// MEMBER — SetSelfMember for the self BP (stores no class, survives skeleton
+// regeneration) or SetExternalMember with the AUTHORITATIVE GeneratedClass for
+// another BP (never SkeletonGeneratedClass, which is transient). Native C++
+// functions keep SetFromFunction. Does NOT AllocateDefaultPins — the caller does,
+// so add_node and the dry-run each control node placement. Returns true on
+// success; on failure fills OutError and returns false. On success,
+// OutResolvedFunction (if non-null) receives the resolved UFunction so callers
+// can pick the palette-correct node class from its metadata.
+static bool ResolveCallFunctionReference(UK2Node_CallFunction* CallNode, UBlueprint* SelfBP,
+	const FString& FuncName, const FString& TargetClassName, FString& OutError,
+	UFunction** OutResolvedFunction = nullptr)
+{
+	if (!CallNode)
+	{
+		OutError = TEXT("Internal error: null CallFunction node");
+		return false;
+	}
+
+	// Blueprint-callable wrappers use the K2_ prefix (GetActorLocation → K2_GetActorLocation).
+	TArray<FName> FuncNameCandidates;
+	FuncNameCandidates.Add(FName(*FuncName));
+	if (!FuncName.StartsWith(TEXT("K2_")))
+	{
+		FuncNameCandidates.Add(FName(*FString::Printf(TEXT("K2_%s"), *FuncName)));
+	}
+
+	// Find the first candidate name present on a class (walks the super chain).
+	auto FindCandidateOn = [&FuncNameCandidates](UClass* Cls) -> UFunction*
+	{
+		if (!Cls) return nullptr;
+		for (const FName& Candidate : FuncNameCandidates)
+		{
+			if (UFunction* F = Cls->FindFunctionByName(Candidate)) return F;
+		}
+		return nullptr;
+	};
+
+	if (!TargetClassName.IsEmpty())
+	{
+		// Resolve target_class. A Blueprint may arrive as an asset path, a '_C'
+		// generated-class path/name, or a bare BP name; a native class as a
+		// bare/prefixed C++ name. Try the Blueprint interpretation first.
+		UBlueprint* TargetBP = nullptr;
+		{
+			FString BpPath = TargetClassName;
+			// Normalize a generated-class ref to the BP asset path:
+			//   "/Game/Foo/BP_Bar.BP_Bar_C" → "/Game/Foo/BP_Bar"; "BP_Bar_C" → "BP_Bar".
+			if (BpPath.EndsWith(TEXT("_C")))
+			{
+				int32 DotIdx = INDEX_NONE;
+				if (BpPath.FindLastChar(TEXT('.'), DotIdx))
+				{
+					BpPath = BpPath.Left(DotIdx);
+				}
+				else
+				{
+					BpPath = BpPath.LeftChop(2);
+				}
+			}
+			if (BpPath.Contains(TEXT("/")))
+			{
+				TSharedPtr<FJsonObject> Synthetic = MakeShared<FJsonObject>();
+				Synthetic->SetStringField(TEXT("asset_path"), BpPath);
+				FString ResolvedPath;
+				TargetBP = MonolithBlueprintInternal::LoadBlueprintFromParams(Synthetic, ResolvedPath);
+			}
+		}
+
+		// Native / loaded-class resolution (also picks up a bare-name BP via its
+		// "_C" generated class, from which we recover the owning UBlueprint).
+		UClass* TargetClass = nullptr;
+		if (!TargetBP)
+		{
+			TargetClass = FindFirstObject<UClass>(*TargetClassName, EFindFirstObjectOptions::NativeFirst);
+			if (!TargetClass && !TargetClassName.StartsWith(TEXT("U")))
+				TargetClass = FindFirstObject<UClass>(*FString::Printf(TEXT("U%s"), *TargetClassName), EFindFirstObjectOptions::NativeFirst);
+			if (!TargetClass && TargetClassName.StartsWith(TEXT("U")))
+				TargetClass = FindFirstObject<UClass>(*TargetClassName.Mid(1), EFindFirstObjectOptions::NativeFirst);
+			if (!TargetClass && !TargetClassName.EndsWith(TEXT("_C")))
+				TargetClass = FindFirstObject<UClass>(*FString::Printf(TEXT("%s_C"), *TargetClassName), EFindFirstObjectOptions::NativeFirst);
+
+			if (TargetClass)
+			{
+				TargetBP = Cast<UBlueprint>(TargetClass->ClassGeneratedBy);
+			}
+		}
+
+		if (TargetBP)
+		{
+			// Blueprint function. Consult the skeleton class first (it carries
+			// just-added functions before the next full compile), then the
+			// generated class.
+			UClass* SkelClass = TargetBP->SkeletonGeneratedClass;
+			UClass* GenClass  = TargetBP->GeneratedClass;
+			UFunction* BpFunc = FindCandidateOn(SkelClass);
+			if (!BpFunc) BpFunc = FindCandidateOn(GenClass);
+			if (!BpFunc)
+			{
+				OutError = FString::Printf(
+					TEXT("Function '%s' not found on Blueprint '%s' (also tried K2_ prefix). Ensure the function exists and is BlueprintCallable."),
+					*FuncName, *TargetClassName);
+				return false;
+			}
+			const FName ResolvedName = BpFunc->GetFName();
+			if (OutResolvedFunction) *OutResolvedFunction = BpFunc;
+
+			if (SelfBP && TargetBP == SelfBP)
+			{
+				// Self-context call: store no class so it survives recompiles.
+				CallNode->FunctionReference.SetSelfMember(ResolvedName);
+			}
+			else
+			{
+				if (!GenClass)
+				{
+					OutError = FString::Printf(
+						TEXT("Target Blueprint '%s' has no GeneratedClass (needs compile). Compile it, then retry."),
+						*TargetClassName);
+					return false;
+				}
+				// External member: authoritative GeneratedClass, NOT the skeleton.
+				CallNode->FunctionReference.SetExternalMember(ResolvedName, GenClass);
+			}
+			return true;
+		}
+		else if (TargetClass)
+		{
+			// Native C++ class: SetFromFunction (computes self-context + parent).
+			UFunction* Func = FindCandidateOn(TargetClass);
+			if (!Func)
+			{
+				OutError = FString::Printf(
+					TEXT("Function '%s' not found on class '%s' (also tried K2_ prefix). Ensure the function is BlueprintCallable."),
+					*FuncName, *TargetClassName);
+				return false;
+			}
+			if (OutResolvedFunction) *OutResolvedFunction = Func;
+			CallNode->SetFromFunction(Func);
+			return true;
+		}
+
+		OutError = FString::Printf(
+			TEXT("Class '%s' not found for CallFunction (tried native, U-prefix, '_C' generated-class name, and Blueprint asset path)."),
+			*TargetClassName);
+		return false;
+	}
+
+	// No target_class. Check SelfBP's own class chain first so a BP-authored
+	// function binds as a self member instead of an arbitrary external match.
+	UClass* SkelClass = SelfBP ? SelfBP->SkeletonGeneratedClass : nullptr;
+	UClass* GenClass  = SelfBP ? SelfBP->GeneratedClass : nullptr;
+	UFunction* SelfFunc = FindCandidateOn(SkelClass);
+	if (!SelfFunc) SelfFunc = FindCandidateOn(GenClass);
+
+	// "Own" == declared on SelfBP's class (not inherited from a native super).
+	// Inherited native members (e.g. K2_GetActorLocation) keep the SetFromFunction
+	// path, which stamps the correct native parent class.
+	const bool bIsOwnBpFunction = SelfFunc &&
+		(SelfFunc->GetOwnerClass() == SkelClass || SelfFunc->GetOwnerClass() == GenClass);
+
+	if (SelfFunc && OutResolvedFunction)
+	{
+		*OutResolvedFunction = SelfFunc;
+	}
+	if (bIsOwnBpFunction)
+	{
+		CallNode->FunctionReference.SetSelfMember(SelfFunc->GetFName());
+		return true;
+	}
+	if (SelfFunc)
+	{
+		// Inherited member resolved on the self chain — deterministic owner.
+		CallNode->SetFromFunction(SelfFunc);
+		return true;
+	}
+
+	// Widget Blueprints bias toward UWidget-derived owners so name collisions
+	// (e.g. SetVisibility) resolve to the UMG widget the author meant rather than
+	// an arbitrary first-match engine class.
+	UFunction* Func = FindFunctionAcrossLoadedClasses(FuncNameCandidates, IsWidgetBlueprintContext(SelfBP));
+	if (!Func)
+	{
+		OutError = FString::Printf(
+			TEXT("Function '%s' not found in any loaded class (also tried K2_ prefix)"), *FuncName);
+		return false;
+	}
+	if (OutResolvedFunction) *OutResolvedFunction = Func;
+	CallNode->SetFromFunction(Func);
+	return true;
+}
+
+// Mirror UBlueprintFunctionNodeSpawner::Create's node-class choice so tool-created
+// call nodes get the same specialized UK2Node_CallFunction subclass the editor's
+// palette spawns. This is what makes wildcard array pins resolve on connect:
+// KismetArrayLibrary functions carry the ArrayParm metadata and the propagation
+// logic lives in UK2Node_CallArrayFunction::NotifyPinConnectionListChanged — a
+// base UK2Node_CallFunction node has no propagation machinery at all, so its
+// wildcard TargetArray/NewItem pins can never resolve, no matter how they are
+// wired. (The type-promotion branch — UK2Node_PromotableOperator — is
+// intentionally not mirrored: FTypePromotion is module-private, and a plain
+// CallFunction node remains correct for explicitly-typed operator functions.)
+static UClass* ChooseCallFunctionNodeClass(const UFunction* Function)
+{
+	if (!Function)
+	{
+		return UK2Node_CallFunction::StaticClass();
+	}
+
+	const bool bIsPure = Function->HasAllFunctionFlags(FUNC_BlueprintPure);
+	if (bIsPure && Function->HasMetaData(FBlueprintMetadata::MD_CommutativeAssociativeBinaryOperator))
+	{
+		return UK2Node_CommutativeAssociativeBinaryOperator::StaticClass();
+	}
+	if (Function->HasMetaData(FBlueprintMetadata::MD_MaterialParameterCollectionFunction))
+	{
+		return UK2Node_CallMaterialParameterCollectionFunction::StaticClass();
+	}
+	if (Function->HasMetaData(FBlueprintMetadata::MD_DataTablePin))
+	{
+		return UK2Node_CallDataTableFunction::StaticClass();
+	}
+	if (Function->HasMetaData(FBlueprintMetadata::MD_ArrayParam))
+	{
+		return UK2Node_CallArrayFunction::StaticClass();
+	}
+	return UK2Node_CallFunction::StaticClass();
+}
+
+// Bind a variable node's member reference. Local variables live on the function
+// entry node, not the class — a SetSelfMember bind for a local name resolves to
+// nothing and the node materializes with NO data pin. Mirror the editor's
+// binding (EdGraphSchema_K2.cpp: SetLocalMember(name, top-level graph name,
+// guid)) when the containing graph declares a matching local; locals shadow
+// same-named member variables, matching function-scope resolution.
+static void BindVariableNodeReference(UK2Node_Variable* VarNode, UBlueprint* BP,
+	UEdGraph* Graph, const FString& VarName)
+{
+	const FName VarFName(*VarName);
+	if (UEdGraph* TopGraph = FBlueprintEditorUtils::GetTopLevelGraph(Graph))
+	{
+		const FGuid LocalVarGuid =
+			FBlueprintEditorUtils::FindLocalVariableGuidByName(BP, TopGraph, VarFName);
+		if (LocalVarGuid.IsValid())
+		{
+			VarNode->VariableReference.SetLocalMember(VarFName, TopGraph->GetName(), LocalVarGuid);
+			return;
+		}
+	}
+	VarNode->VariableReference.SetSelfMember(VarFName);
+}
+
+// ============================================================
 //  MonolithBlueprintInternal helpers
 // ============================================================
 
@@ -187,34 +603,36 @@ bool MonolithBlueprintInternal::HasCustomEventNamed(UBlueprint* BP, FName EventN
 void FMonolithBlueprintNodeActions::RegisterActions(FMonolithToolRegistry& Registry)
 {
 	Registry.RegisterAction(TEXT("blueprint"), TEXT("add_node"),
-		TEXT("Add a new node to a Blueprint graph. Supports CallFunction, VariableGet, VariableSet, CustomEvent, Branch, Sequence, MacroInstance, SpawnActorFromClass, DynamicCast, Self, Return, MakeStruct, BreakStruct, SwitchOnEnum, SwitchOnInt, SwitchOnString, FormatText, MakeArray, Select, CallDelegate (event dispatcher call — requires delegate_name), InterfaceCall (interface function call — requires function_name, optional interface_path). Also supports shorthand aliases: ForEachLoop, ForLoop, ForLoopWithBreak, DoOnce, FlipFlop, Gate (macro shortcuts), IsValid, Delay, RetriggerableDelay (function shortcuts), call_delegate/dispatch, interface_call/interface_message."),
+		TEXT("Add a new node to a Blueprint graph. Supports CallFunction, VariableGet, VariableSet, CustomEvent, Branch, Sequence, MacroInstance, SpawnActorFromClass, DynamicCast, Self, Return, MakeStruct, BreakStruct, SwitchOnEnum, SwitchOnInt, SwitchOnString, FormatText, MakeArray, Select node types. Also supports shorthand aliases: ForEachLoop, ForLoop, ForLoopWithBreak, DoOnce, FlipFlop, Gate (macro shortcuts), IsValid, Delay, RetriggerableDelay (function shortcuts), make_struct, break_struct, switch_enum, switch_int, switch_string, format_text, make_array, select. ComponentBoundEvent (binds an event entry node to a component's BlueprintAssignable multicast delegate; requires component_name + delegate_property_name), AddDelegate (binds an event to a BlueprintAssignable multicast delegate; \"Bind Event to ...\" node), RemoveDelegate (\"Unbind Event from ...\" — removes one previously bound event), ClearDelegate (\"Unbind all Events from ...\" — clears every bound listener), CallDelegate (\"Call ...\" — broadcasts a BP-resident multicast delegate to all listeners), InterfaceCall (interface function call - requires function_name, optional interface_path; aliases: interface_call, interface_message)"),
 		FMonolithActionHandler::CreateStatic(&HandleAddNode),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"),       TEXT("string"),  TEXT("Blueprint asset path"))
-			.Required(TEXT("node_type"),         TEXT("string"),  TEXT("Node type: CallFunction (or 'function'/'call'), VariableGet (or 'get'), VariableSet (or 'set'), CustomEvent (or 'event'), Branch (or 'if'), Sequence, MacroInstance (or 'macro'), SpawnActorFromClass (or 'spawn'), DynamicCast (or 'cast'), Self, Return, MakeStruct (or 'make_struct'), BreakStruct (or 'break_struct'), SwitchOnEnum (or 'switch_enum'), SwitchOnInt (or 'switch_int'), SwitchOnString (or 'switch_string'), FormatText (or 'format_text'), MakeArray (or 'make_array'), Select. Shortcuts: ForEachLoop, ForLoop, DoOnce, FlipFlop, Gate, IsValid, Delay, RetriggerableDelay"))
+			.RequiredAssetPath(TEXT("asset_path"),       TEXT("Blueprint asset path"))
+			.Required(TEXT("node_type"),         TEXT("string"),  TEXT("Node type: CallFunction (or 'function'/'call'), VariableGet (or 'get'), VariableSet (or 'set'), CustomEvent (or 'event'), Branch (or 'if'), Sequence, MacroInstance (or 'macro'), SpawnActorFromClass (or 'spawn'), DynamicCast (or 'cast'), Self, Return, MakeStruct (or 'make_struct'), BreakStruct (or 'break_struct'), SwitchOnEnum (or 'switch_enum'), SwitchOnInt (or 'switch_int'), SwitchOnString (or 'switch_string'), FormatText (or 'format_text'), MakeArray (or 'make_array'), Select. Shortcuts: ForEachLoop, ForLoop, DoOnce, FlipFlop, Gate, IsValid, Delay, RetriggerableDelay, ComponentBoundEvent, AddDelegate, RemoveDelegate, ClearDelegate, CallDelegate"))
 			.Optional(TEXT("graph_name"),        TEXT("string"),  TEXT("Graph name (defaults to EventGraph)"))
-			.Optional(TEXT("position"),          TEXT("array"),   TEXT("Node position as [x, y] (default: [0, 0])"))
+			.Optional(TEXT("position"),          TEXT("array"),   TEXT("Node position as [x, y] (default: [0, 0])"), {TEXT("pos")})
 			.Optional(TEXT("function_name"),     TEXT("string"),  TEXT("Function name for CallFunction nodes (e.g. PrintString)"))
-			.Optional(TEXT("target_class"),      TEXT("string"),  TEXT("Class to search for the function (e.g. KismetSystemLibrary). If omitted, searches all loaded classes."))
+			.Optional(TEXT("target_class"),      TEXT("string"),  TEXT("Name of the class to search for the function being called (CallFunction) or the multicast delegate being bound (AddDelegate / RemoveDelegate / ClearDelegate / CallDelegate). Accepts a bare class name (e.g. 'KismetSystemLibrary', 'MyPawn'). For CallFunction it may also reference a Blueprint-defined function: pass a Blueprint asset path, a generated-class '_C' path/name, or a bare BP name (external member on the target BP's generated class), or this Blueprint itself for a self call. For delegate nodes, defaults to the BP's generated class (self-context) if omitted. For CallFunction, if omitted a function defined on this Blueprint binds as a self member; otherwise all loaded classes are searched."), {TEXT("function_class"), TEXT("member_class")})
 			.Optional(TEXT("variable_name"),     TEXT("string"),  TEXT("Variable name for VariableGet/VariableSet nodes"))
 			.Optional(TEXT("event_name"),        TEXT("string"),  TEXT("Custom event name for CustomEvent nodes"))
 			.Optional(TEXT("macro_name"),        TEXT("string"),  TEXT("Macro graph name for MacroInstance nodes"))
-			.Optional(TEXT("macro_blueprint"),   TEXT("string"),  TEXT("Blueprint asset path containing the macro (optional for MacroInstance)"))
+			.OptionalAssetPath(TEXT("macro_blueprint"),   TEXT("Blueprint asset path containing the macro (optional for MacroInstance)"))
 			.Optional(TEXT("cast_class"),        TEXT("string"),  TEXT("Class name for DynamicCast nodes (e.g. 'MyPawn'). Accepts A/U prefix or bare name."))
 			.Optional(TEXT("actor_class"),       TEXT("string"),  TEXT("Actor class name for SpawnActorFromClass nodes"))
 			.Optional(TEXT("struct_type"),       TEXT("string"),  TEXT("Struct type for MakeStruct/BreakStruct nodes (e.g. 'Vector', 'Transform', 'FHitResult'). Accepts F prefix or bare name."))
-			.Optional(TEXT("enum_type"),         TEXT("string"),  TEXT("Enum type for SwitchOnEnum nodes (e.g. 'ECollisionChannel'). Accepts E prefix or bare name."))
+			.Optional(TEXT("enum_type"),         TEXT("string"),  TEXT("Enum type for SwitchOnEnum nodes. Accepts a bare/E-prefixed short name (e.g. 'ECollisionChannel'), a /Script path (e.g. '/Script/Engine.ECollisionChannel'), or a UserDefinedEnum asset path (e.g. '/Game/Enums/EMyEnum.EMyEnum' — loaded on demand). Aliases: enum, enum_path."), {TEXT("enum"), TEXT("enum_path")})
 			.Optional(TEXT("format"),            TEXT("string"),  TEXT("Format string for FormatText nodes (e.g. 'Hello {Name}, you have {Count} items'). Argument pins are auto-created from {ArgName} patterns."))
 			.Optional(TEXT("num_entries"),        TEXT("integer"), TEXT("Number of input entries for MakeArray nodes (default: 1)"))
 			.Optional(TEXT("replication"),        TEXT("string"),  TEXT("Replication mode for CustomEvent nodes: none, multicast, server, client (default: none)"))
 			.Optional(TEXT("reliable"),           TEXT("bool"),    TEXT("Use reliable replication for CustomEvent nodes (default: false)"))
+			.Optional(TEXT("component_name"),         TEXT("string"),  TEXT("Component variable name (SCS/native subobject) for ComponentBoundEvent nodes"))
+			.Optional(TEXT("delegate_property_name"), TEXT("string"),  TEXT("Multicast delegate property name. Required for ComponentBoundEvent (resolved on component class) and AddDelegate / RemoveDelegate / ClearDelegate / CallDelegate (resolved on target_class or BP's generated class)."))
 			.Build());
 
 	Registry.RegisterAction(TEXT("blueprint"), TEXT("remove_node"),
 		TEXT("Remove a node from a Blueprint graph by node ID."),
 		FMonolithActionHandler::CreateStatic(&HandleRemoveNode),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"),  TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"),  TEXT("Blueprint asset path"))
 			.Required(TEXT("node_id"),     TEXT("string"), TEXT("Node ID (from get_nodes or add_node response)"))
 			.Optional(TEXT("graph_name"),  TEXT("string"), TEXT("Graph name (searches all graphs if omitted)"))
 			.Build());
@@ -223,7 +641,7 @@ void FMonolithBlueprintNodeActions::RegisterActions(FMonolithToolRegistry& Regis
 		TEXT("Connect two pins in a Blueprint graph. Source pin must be an output, target pin must be an input (or vice versa — the schema will sort it out)."),
 		FMonolithActionHandler::CreateStatic(&HandleConnectPins),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"),   TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"),   TEXT("Blueprint asset path"))
 			.Required(TEXT("source_node"),  TEXT("string"), TEXT("Source node ID"))
 			.Required(TEXT("source_pin"),   TEXT("string"), TEXT("Source pin name"))
 			.Required(TEXT("target_node"),  TEXT("string"), TEXT("Target node ID"))
@@ -235,7 +653,7 @@ void FMonolithBlueprintNodeActions::RegisterActions(FMonolithToolRegistry& Regis
 		TEXT("Disconnect a pin on a Blueprint node. If target_node and target_pin are omitted, all connections on the pin are broken."),
 		FMonolithActionHandler::CreateStatic(&HandleDisconnectPins),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"),   TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"),   TEXT("Blueprint asset path"))
 			.Required(TEXT("node_id"),      TEXT("string"), TEXT("Node ID containing the pin to disconnect"))
 			.Required(TEXT("pin_name"),     TEXT("string"), TEXT("Pin name to disconnect"))
 			.Optional(TEXT("target_node"),  TEXT("string"), TEXT("Target node ID — if provided, only breaks the connection to this specific node"))
@@ -247,10 +665,14 @@ void FMonolithBlueprintNodeActions::RegisterActions(FMonolithToolRegistry& Regis
 		TEXT("Set the default value of a pin on a Blueprint node."),
 		FMonolithActionHandler::CreateStatic(&HandleSetPinDefault),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"),  TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"),  TEXT("Blueprint asset path"))
 			.Required(TEXT("node_id"),     TEXT("string"), TEXT("Node ID"))
 			.Required(TEXT("pin_name"),    TEXT("string"), TEXT("Pin name"))
-			.Required(TEXT("value"),       TEXT("string"), TEXT("Default value as string"))
+			.Required(TEXT("value"),       TEXT("string"),
+				TEXT("Default value as string. For class-typed (PC_Class) and object-typed (PC_Object) pins, "
+				     "accepts native class names ('APawn'), object/class paths ('/Script/Engine.Pawn'), "
+				     "or Blueprint class paths ('/Game/Foo/BP_Bar.BP_Bar_C', or '/Game/Foo/BP_Bar' — "
+				     "auto-retries with '_C' suffix). Type-constraint-checked against the pin's declared base type."))
 			.Optional(TEXT("graph_name"),  TEXT("string"), TEXT("Graph name (searches all graphs if omitted)"))
 			.Build());
 
@@ -258,7 +680,7 @@ void FMonolithBlueprintNodeActions::RegisterActions(FMonolithToolRegistry& Regis
 		TEXT("Move a Blueprint graph node to a new position."),
 		FMonolithActionHandler::CreateStatic(&HandleSetNodePosition),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"),  TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"),  TEXT("Blueprint asset path"))
 			.Required(TEXT("node_id"),     TEXT("string"), TEXT("Node ID"))
 			.Required(TEXT("position"),    TEXT("array"),  TEXT("New position as [x, y]"))
 			.Optional(TEXT("graph_name"),  TEXT("string"), TEXT("Graph name (searches all graphs if omitted)"))
@@ -268,22 +690,27 @@ void FMonolithBlueprintNodeActions::RegisterActions(FMonolithToolRegistry& Regis
 		TEXT("Dry-run node creation — returns resolved type, class, function, and all pins with types/defaults/direction without modifying any asset. Useful for discovering what pins a node will have before adding it."),
 		FMonolithActionHandler::CreateStatic(&HandleResolveNode),
 		FParamSchemaBuilder()
-			.Required(TEXT("node_type"),     TEXT("string"), TEXT("Node type: CallFunction, VariableGet, VariableSet, Branch, CustomEvent (same aliases as add_node)"))
-			.Optional(TEXT("function_name"), TEXT("string"), TEXT("Function name for CallFunction nodes"))
-			.Optional(TEXT("target_class"),  TEXT("string"), TEXT("Class to search for the function (optional for CallFunction)"))
-			.Optional(TEXT("variable_name"), TEXT("string"), TEXT("Variable name hint for VariableGet/VariableSet (uses wildcard if omitted)"))
-			.Optional(TEXT("replication"),   TEXT("string"), TEXT("Replication mode for CustomEvent: none, multicast, server, client"))
-			.Optional(TEXT("reliable"),      TEXT("bool"),   TEXT("Use reliable replication for CustomEvent"))
+			.Required(TEXT("node_type"),              TEXT("string"), TEXT("Node type: CallFunction, VariableGet, VariableSet, Branch, CustomEvent, SwitchOnEnum, ComponentBoundEvent, AddDelegate, RemoveDelegate, ClearDelegate, CallDelegate (same aliases as add_node)"))
+			.Optional(TEXT("function_name"),          TEXT("string"), TEXT("Function name for CallFunction nodes"))
+			.Optional(TEXT("target_class"),           TEXT("string"), TEXT("Class to search for the function (CallFunction) or delegate (AddDelegate / RemoveDelegate / ClearDelegate / CallDelegate). For CallFunction may also be a Blueprint (asset path / '_C' / name) or this Blueprint (via asset_path) for a self / BP-defined function."))
+			.Optional(TEXT("enum_type"),              TEXT("string"), TEXT("Enum type for SwitchOnEnum dry-run. Accepts a bare/E-prefixed short name, a /Script path, or a UserDefinedEnum asset path (loaded on demand). Aliases: enum, enum_path."), {TEXT("enum"), TEXT("enum_path")})
+			.Optional(TEXT("variable_name"),          TEXT("string"), TEXT("Variable name hint for VariableGet/VariableSet (uses wildcard if omitted)"))
+			.Optional(TEXT("replication"),            TEXT("string"), TEXT("Replication mode for CustomEvent: none, multicast, server, client"))
+			.Optional(TEXT("reliable"),               TEXT("bool"),   TEXT("Use reliable replication for CustomEvent"))
+			.OptionalAssetPath(TEXT("asset_path"),             TEXT("Blueprint asset path (required for ComponentBoundEvent and AddDelegate / RemoveDelegate / ClearDelegate / CallDelegate self-context dry-runs)"))
+			.Optional(TEXT("component_name"),         TEXT("string"), TEXT("Component variable name for ComponentBoundEvent dry-run"))
+			.Optional(TEXT("delegate_property_name"), TEXT("string"), TEXT("Multicast delegate name for ComponentBoundEvent / AddDelegate / RemoveDelegate / ClearDelegate / CallDelegate dry-run"))
 			.Build());
 
 	Registry.RegisterAction(TEXT("blueprint"), TEXT("batch_execute"),
 		TEXT("Execute multiple Blueprint write operations on a single asset in one transaction. Each operation is { \"op\": \"action_name\", ...action_params_minus_asset_path }. Supported ops: add_node, remove_node, connect_pins, disconnect_pins, set_pin_default, set_node_position, add_variable, remove_variable, rename_variable, set_variable_type, set_variable_defaults, add_local_variable, remove_local_variable, add_component, remove_component, rename_component, reparent_component, set_component_property, duplicate_component, add_function, remove_function, rename_function, add_macro, remove_macro, rename_macro, add_event_dispatcher, set_function_params, implement_interface, remove_interface, scaffold_interface_implementation, add_timeline, add_event_node, add_comment_node, promote_pin_to_variable, add_replicated_variable, save_asset."),
 		FMonolithActionHandler::CreateStatic(&HandleBatchExecute),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"),         TEXT("string"),  TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"),         TEXT("Blueprint asset path"))
 			.Required(TEXT("operations"),          TEXT("array"),   TEXT("Array of operation objects: { op, ...params }"))
 			.Optional(TEXT("compile_on_complete"), TEXT("boolean"), TEXT("Compile the Blueprint after all operations complete (default: false)"))
 			.Optional(TEXT("stop_on_error"),       TEXT("boolean"), TEXT("Stop processing on first failed operation (default: false)"))
+			.Optional(TEXT("graph_name"),          TEXT("string"),  TEXT("Default graph for all operations; an op's own graph_name overrides it (default: the EventGraph)"))
 			.Build());
 
 	// ---- Wave 4 ----
@@ -292,7 +719,7 @@ void FMonolithBlueprintNodeActions::RegisterActions(FMonolithToolRegistry& Regis
 		TEXT("Place multiple nodes in one transaction. Returns a temp_id -> node_id mapping so callers can immediately reference created nodes in connect_pins_bulk. Each entry: { temp_id, node_type, function_name?, target_class?, variable_name?, position? }."),
 		FMonolithActionHandler::CreateStatic(&HandleAddNodesBulk),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"),  TEXT("string"),  TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"),  TEXT("Blueprint asset path"))
 			.Required(TEXT("nodes"),       TEXT("array"),   TEXT("Array of node descriptors: { temp_id, node_type, function_name?, target_class?, variable_name?, position? }"))
 			.Optional(TEXT("graph_name"),  TEXT("string"),  TEXT("Graph name (defaults to EventGraph)"))
 			.Optional(TEXT("auto_layout"), TEXT("boolean"), TEXT("Auto-position nodes in a 5-column grid (200px horizontal, 100px vertical spacing). Ignored if position is set per node. Default: false."))
@@ -302,7 +729,7 @@ void FMonolithBlueprintNodeActions::RegisterActions(FMonolithToolRegistry& Regis
 		TEXT("Wire multiple pin connections in one transaction. Each entry: { source_node, source_pin, target_node, target_pin }. Returns per-connection success/error."),
 		FMonolithActionHandler::CreateStatic(&HandleConnectPinsBulk),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"),   TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"),   TEXT("Blueprint asset path"))
 			.Required(TEXT("connections"),  TEXT("array"),  TEXT("Array of connection descriptors: { source_node, source_pin, target_node, target_pin }"))
 			.Optional(TEXT("graph_name"),   TEXT("string"), TEXT("Graph name (searches all graphs if omitted)"))
 			.Build());
@@ -311,7 +738,7 @@ void FMonolithBlueprintNodeActions::RegisterActions(FMonolithToolRegistry& Regis
 		TEXT("Set multiple pin default values in one transaction. Each entry: { node_id, pin_name, value }. Returns per-entry success/error."),
 		FMonolithActionHandler::CreateStatic(&HandleSetPinDefaultsBulk),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path"))
 			.Required(TEXT("defaults"),   TEXT("array"),  TEXT("Array of pin default descriptors: { node_id, pin_name, value }"))
 			.Optional(TEXT("graph_name"), TEXT("string"), TEXT("Graph name (searches all graphs if omitted)"))
 			.Build());
@@ -322,7 +749,7 @@ void FMonolithBlueprintNodeActions::RegisterActions(FMonolithToolRegistry& Regis
 		TEXT("Create a Timeline node in a Blueprint event graph. Handles both the UTimelineTemplate (data) and UK2Node_Timeline (graph node) creation with GUID linkage validation. Only works in event graphs (ubergraph pages), not function graphs."),
 		FMonolithActionHandler::CreateStatic(&HandleAddTimeline),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"),    TEXT("string"),  TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"),    TEXT("Blueprint asset path"))
 			.Optional(TEXT("timeline_name"), TEXT("string"),  TEXT("Timeline variable name (auto-generated if omitted)"))
 			.Optional(TEXT("graph_name"),    TEXT("string"),  TEXT("Event graph name (defaults to EventGraph)"))
 			.Optional(TEXT("auto_play"),     TEXT("boolean"), TEXT("Start playing automatically (default: false)"))
@@ -334,7 +761,7 @@ void FMonolithBlueprintNodeActions::RegisterActions(FMonolithToolRegistry& Regis
 		TEXT("Add a native override event node (BeginPlay, Tick, EndPlay, etc.) or custom event to a Blueprint event graph. Alias table: BeginPlay->ReceiveBeginPlay, Tick->ReceiveTick, EndPlay->ReceiveEndPlay, BeginOverlap->ReceiveActorBeginOverlap, EndOverlap->ReceiveActorEndOverlap, Hit->ReceiveHit, Destroyed->ReceiveDestroyed, AnyDamage->ReceiveAnyDamage, PointDamage->ReceivePointDamage, RadialDamage->ReceiveRadialDamage."),
 		FMonolithActionHandler::CreateStatic(&HandleAddEventNode),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"),  TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"),  TEXT("Blueprint asset path"))
 			.Required(TEXT("event_name"),  TEXT("string"), TEXT("Event name: BeginPlay, Tick, EndPlay, BeginOverlap, EndOverlap, Hit, Destroyed, AnyDamage, PointDamage, RadialDamage, or a custom event name"))
 			.Optional(TEXT("graph_name"),  TEXT("string"), TEXT("Event graph name (defaults to EventGraph)"))
 			.Optional(TEXT("position"),    TEXT("array"),  TEXT("Node position as [x, y] (default: [0, 0])"))
@@ -346,7 +773,7 @@ void FMonolithBlueprintNodeActions::RegisterActions(FMonolithToolRegistry& Regis
 		TEXT("Add a comment box to a Blueprint graph, optionally enclosing a set of nodes. If node_ids is provided, the comment box auto-sizes to contain those nodes with 50px padding."),
 		FMonolithActionHandler::CreateStatic(&HandleAddCommentNode),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"),  TEXT("string"),  TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"),  TEXT("Blueprint asset path"))
 			.Required(TEXT("text"),        TEXT("string"),  TEXT("Comment box text"))
 			.Optional(TEXT("graph_name"),  TEXT("string"),  TEXT("Graph name (defaults to EventGraph)"))
 			.Optional(TEXT("node_ids"),    TEXT("array"),   TEXT("Array of node IDs to enclose in the comment box (auto-sizes with 50px padding)"))
@@ -364,7 +791,7 @@ void FMonolithBlueprintNodeActions::RegisterActions(FMonolithToolRegistry& Regis
 		     "Float/vector/color tracks include full keyframe data (time, value, interp_mode). Event tracks include key times."),
 		FMonolithActionHandler::CreateStatic(&HandleGetTimelineData),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"),     TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"),     TEXT("Blueprint asset path"))
 			.Optional(TEXT("timeline_name"),  TEXT("string"), TEXT("Timeline name to query (returns all timelines if omitted)"))
 			.Build());
 
@@ -373,7 +800,7 @@ void FMonolithBlueprintNodeActions::RegisterActions(FMonolithToolRegistry& Regis
 		     "Creates the backing curve object (UCurveFloat/UCurveVector/UCurveLinearColor) automatically."),
 		FMonolithActionHandler::CreateStatic(&HandleAddTimelineTrack),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"),     TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"),     TEXT("Blueprint asset path"))
 			.Required(TEXT("timeline_name"),  TEXT("string"), TEXT("Name of the existing timeline"))
 			.Required(TEXT("track_name"),     TEXT("string"), TEXT("Name for the new track"))
 			.Optional(TEXT("track_type"),     TEXT("string"), TEXT("Track type: float (default), vector, event, or color"))
@@ -384,7 +811,7 @@ void FMonolithBlueprintNodeActions::RegisterActions(FMonolithToolRegistry& Regis
 		     "Each key: {time, value, interp_mode?}. interp_mode: linear (default), constant, or cubic."),
 		FMonolithActionHandler::CreateStatic(&HandleSetTimelineKeys),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"),     TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"),     TEXT("Blueprint asset path"))
 			.Required(TEXT("timeline_name"),  TEXT("string"), TEXT("Name of the timeline"))
 			.Required(TEXT("track_name"),     TEXT("string"), TEXT("Name of the float track"))
 			.Required(TEXT("keys"),           TEXT("array"),  TEXT("Array of keyframes: [{time, value, interp_mode?}]. interp_mode: linear|constant|cubic"))
@@ -398,11 +825,53 @@ void FMonolithBlueprintNodeActions::RegisterActions(FMonolithToolRegistry& Regis
 		     "Container types (Array, Map, Set) are not supported in v1 — use add_variable + manual wiring instead."),
 		FMonolithActionHandler::CreateStatic(&HandlePromotePinToVariable),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"),     TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"),     TEXT("Blueprint asset path"))
 			.Required(TEXT("node_id"),        TEXT("string"), TEXT("Node ID containing the pin to promote"))
 			.Required(TEXT("pin_name"),       TEXT("string"), TEXT("Name of the pin to promote to a variable"))
 			.Optional(TEXT("variable_name"),  TEXT("string"), TEXT("Name for the new variable (defaults to pin_name)"))
 			.Optional(TEXT("graph_name"),     TEXT("string"), TEXT("Graph name (searches all graphs if omitted)"))
+			.Build());
+
+	// ---- Phase 1 (gap #11): cross-class property access ----
+
+	Registry.RegisterAction(TEXT("blueprint"), TEXT("add_property_access"),
+		TEXT("Author a VariableGet (or VariableSet if is_setter) node that reads/writes a UPROPERTY on an ARBITRARY foreign class — "
+		     "not just the Blueprint's own variables. member_class is resolved by string (FindFirstObject, native-first; accepts U/A prefix or bare name), "
+		     "then VariableReference.SetExternalMember() binds the member so the node's value pin resolves to the property's real type. "
+		     "Unlike node_type='VariableGet' (which is self-context only and produces a wildcard 0-pin node for foreign properties), this binds the external class correctly. "
+		     "Returns node_id plus value_pin_id and target_pin_id (the object/self input the caller must wire via connect_pins to supply the instance to read/write)."),
+		FMonolithActionHandler::CreateStatic(&HandleAddPropertyAccess),
+		FParamSchemaBuilder()
+			.RequiredAssetPath(TEXT("asset_path"),  TEXT("Blueprint asset path"))
+			.Required(TEXT("member_class"), TEXT("string"), TEXT("Class that owns the property (e.g. 'Item', 'UItem', 'AActor'). Resolved by string, native-first; accepts U/A prefix or bare name."), {TEXT("target_class")})
+			.Required(TEXT("member_name"), TEXT("string"),  TEXT("Name of the UPROPERTY to read/write (e.g. 'Icon')"))
+			.Optional(TEXT("graph_name"),  TEXT("string"),  TEXT("Graph name (defaults to EventGraph)"))
+			.Optional(TEXT("is_setter"),   TEXT("bool"),    TEXT("If true, creates a VariableSet (write) node; otherwise a VariableGet (read) node. Default: false."))
+			.Optional(TEXT("position"),    TEXT("array"),   TEXT("Node position as [x, y] (default: [0, 0])"))
+			.Build());
+
+	// ---- Genuine thread-safe Property Access (real UK2Node_PropertyAccess) ----
+
+	Registry.RegisterAction(TEXT("blueprint"), TEXT("add_property_access_node"),
+		TEXT("Author a GENUINE thread-safe Property Access node (UK2Node_PropertyAccess) into a Blueprint/AnimBP graph. "
+		     "Unlike add_property_access (which emits a foreign-member VariableGet with a 'self' object pin — itself NON-thread-safe "
+		     "and the cause of 'Accessing an object reference is not thread-safe' errors), this spawns the real Property Access node. "
+		     "Its path-based read is resolved by the AnimBP property-access compiler either directly (when thread-safe) or via a "
+		     "game-thread-cached copy — so the resulting graph compiles thread-safe-clean. "
+		     "The node class is MinimalAPI/unlinkable (its header lives in PropertyAccessNode/Private), so it is created REFLECTIVELY "
+		     "(LoadClass + NewObject<UK2Node>), exactly like the EvaluateChooser2 surgery. "
+		     "'path' is the verbatim resolution chain: element 0 is a member/function on the access root (e.g. the AnimInstance's own "
+		     "member struct variable 'CharacterProperties', or a thread-safe function like 'GetDeltaSeconds'); subsequent elements are "
+		     "struct field internal names (for a UserDefinedStruct field, the GUID-suffixed name e.g. 'Velocity_19_<GUID>'). "
+		     "The path is set reflectively then AllocateDefaultPins resolves the leaf type and creates the single output pin named 'Value'. "
+		     "Returns node_id and value_pin_name ('Value'). Requires the PropertyAccessNode editor module (present in any editor build)."),
+		FMonolithActionHandler::CreateStatic(&HandleAddPropertyAccessNode),
+		FParamSchemaBuilder()
+			.RequiredAssetPath(TEXT("asset_path"),  TEXT("Blueprint / Animation Blueprint asset path"))
+			.Required(TEXT("path"), TEXT("array"), TEXT("Verbatim resolution chain (array of strings). Element 0 = member/function on the access root (e.g. 'CharacterProperties' or 'GetDeltaSeconds'); subsequent elements = struct field internal names (GUID-suffixed for UserDefinedStruct fields)."))
+			.Optional(TEXT("graph_name"),  TEXT("string"), TEXT("Target graph/function name. Defaults to the first ubergraph if omitted; pass a function name (e.g. 'BlueprintThreadSafeUpdateAnimation' or 'UpdateEssentialValues') to author into that function graph."), {TEXT("target_graph"), TEXT("function_name")})
+			.Optional(TEXT("context_id"),  TEXT("string"), TEXT("Optional Property Access ContextId (FName). Leave empty for the default unbatched worker-thread context (matches the Game Animation Sample)."))
+			.Optional(TEXT("position"),    TEXT("array"),  TEXT("Node position as [x, y] (default: [0, 0])"))
 			.Build());
 }
 
@@ -484,62 +953,40 @@ FMonolithActionResult FMonolithBlueprintNodeActions::HandleAddNode(const TShared
 			? NewObject<UK2Node_CallArrayFunction>(Graph)
 			: NewObject<UK2Node_CallFunction>(Graph);
 
-		// Build list of function name variants to try:
-		// Blueprint-callable wrappers use K2_ prefix (e.g. GetActorLocation → K2_GetActorLocation)
-		TArray<FName> FuncNameCandidates;
-		FuncNameCandidates.Add(FName(*FuncName));
-		if (!FuncName.StartsWith(TEXT("K2_")))
+		// Shared with resolve_node's dry-run: stamps a self / external-BP / native
+		// function reference. BP-defined self functions bind via SetSelfMember (no
+		// class stored); other BPs via SetExternalMember on the authoritative
+		// GeneratedClass (never the transient skeleton).
+		FString RefError;
+		UFunction* ResolvedFunction = nullptr;
+		if (!ResolveCallFunctionReference(CallNode, BP, FuncName, TargetClassName, RefError, &ResolvedFunction))
 		{
-			FuncNameCandidates.Add(FName(*FString::Printf(TEXT("K2_%s"), *FuncName)));
+			return FMonolithActionResult::Error(RefError);
 		}
 
-		UFunction* Func = nullptr;
-		if (!TargetClassName.IsEmpty())
+		// Palette parity: functions whose metadata demands a specialized subclass
+		// (array-parm, data-table, material-collection, commutative binary op) are
+		// re-created on that class — the base node lacks its pin machinery (e.g.
+		// wildcard array-pin propagation). The provisional base node was never
+		// added to the graph and is simply dropped. Re-resolving onto the new node
+		// (rather than copying FunctionReference) preserves SetFromFunction's side
+		// effects such as purity flags.
+		UClass* NodeClass = ChooseCallFunctionNodeClass(ResolvedFunction);
+		if (NodeClass != UK2Node_CallFunction::StaticClass())
 		{
-			// Resolve class name — try as-is, with U prefix, and without U prefix
-			UClass* TargetClass = FindFirstObject<UClass>(*TargetClassName, EFindFirstObjectOptions::NativeFirst);
-			if (!TargetClass && !TargetClassName.StartsWith(TEXT("U")))
-				TargetClass = FindFirstObject<UClass>(*FString::Printf(TEXT("U%s"), *TargetClassName), EFindFirstObjectOptions::NativeFirst);
-			if (!TargetClass && TargetClassName.StartsWith(TEXT("U")))
-				TargetClass = FindFirstObject<UClass>(*TargetClassName.Mid(1), EFindFirstObjectOptions::NativeFirst);
-
-			if (TargetClass)
+			UK2Node_CallFunction* SpecializedNode = NewObject<UK2Node_CallFunction>(Graph, NodeClass);
+			if (ResolveCallFunctionReference(SpecializedNode, BP, FuncName, TargetClassName, RefError))
 			{
-				// FindFunctionByName searches the full inheritance chain by default
-				for (const FName& Candidate : FuncNameCandidates)
-				{
-					Func = TargetClass->FindFunctionByName(Candidate);
-					if (Func) break;
-				}
-			}
-			if (!Func)
-			{
-				return FMonolithActionResult::Error(FString::Printf(
-					TEXT("Function '%s' not found on class '%s' (also tried K2_ prefix). Ensure the function is BlueprintCallable."),
-					*FuncName, *TargetClassName));
-			}
-		}
-		else
-		{
-			for (TObjectIterator<UClass> It; It && !Func; ++It)
-			{
-				for (const FName& Candidate : FuncNameCandidates)
-				{
-					Func = It->FindFunctionByName(Candidate);
-					if (Func) break;
-				}
-			}
-			if (!Func)
-			{
-				return FMonolithActionResult::Error(FString::Printf(
-					TEXT("Function '%s' not found in any loaded class (also tried K2_ prefix)"), *FuncName));
+				CallNode = SpecializedNode;
 			}
 		}
 
-		CallNode->SetFromFunction(Func);
 		CallNode->NodePosX = PosX;
 		CallNode->NodePosY = PosY;
 		Graph->AddNode(CallNode, /*bUserAction=*/true, /*bSelectNewNode=*/false);
+		// AllocateDefaultPins regenerates pins from the now-set FunctionReference
+		// (self / external / native) — a BP-defined function that previously bound
+		// as "None" now expands its real parameter/return pins.
 		CallNode->AllocateDefaultPins();
 		NewNode = CallNode;
 	}
@@ -553,7 +1000,7 @@ FMonolithActionResult FMonolithBlueprintNodeActions::HandleAddNode(const TShared
 		}
 
 		UK2Node_VariableGet* VarNode = NewObject<UK2Node_VariableGet>(Graph);
-		VarNode->VariableReference.SetSelfMember(FName(*VarName));
+		BindVariableNodeReference(VarNode, BP, Graph, VarName);
 		VarNode->NodePosX = PosX;
 		VarNode->NodePosY = PosY;
 		Graph->AddNode(VarNode, true, false);
@@ -570,7 +1017,7 @@ FMonolithActionResult FMonolithBlueprintNodeActions::HandleAddNode(const TShared
 		}
 
 		UK2Node_VariableSet* VarNode = NewObject<UK2Node_VariableSet>(Graph);
-		VarNode->VariableReference.SetSelfMember(FName(*VarName));
+		BindVariableNodeReference(VarNode, BP, Graph, VarName);
 		VarNode->NodePosX = PosX;
 		VarNode->NodePosY = PosY;
 		Graph->AddNode(VarNode, true, false);
@@ -851,16 +1298,16 @@ FMonolithActionResult FMonolithBlueprintNodeActions::HandleAddNode(const TShared
 		FString EnumType = Params->GetStringField(TEXT("enum_type"));
 		if (EnumType.IsEmpty())
 		{
-			return FMonolithActionResult::Error(TEXT("SwitchOnEnum node requires 'enum_type' (e.g. enum_type=ECollisionChannel)"));
+			return FMonolithActionResult::Error(TEXT("SwitchOnEnum node requires 'enum_type' (e.g. enum_type=ECollisionChannel, or a /Script or /Game asset path for a UserDefinedEnum)"));
 		}
 
-		UEnum* FoundEnum = FindFirstObject<UEnum>(*EnumType, EFindFirstObjectOptions::NativeFirst);
-		if (!FoundEnum && !EnumType.StartsWith(TEXT("E")))
-			FoundEnum = FindFirstObject<UEnum>(*FString::Printf(TEXT("E%s"), *EnumType), EFindFirstObjectOptions::NativeFirst);
+		// Shared with resolve_node: short name / E-prefix / /Script path / unloaded
+		// UserDefinedEnum asset path.
+		UEnum* FoundEnum = ResolveSwitchEnumType(EnumType);
 		if (!FoundEnum)
 		{
 			return FMonolithActionResult::Error(FString::Printf(
-				TEXT("Enum not found for SwitchOnEnum: '%s' (also tried 'E%s')"), *EnumType, *EnumType));
+				TEXT("Enum not found for SwitchOnEnum: '%s' (tried short-name lookup, 'E%s', and asset-path load). For a UserDefinedEnum pass its full object path, e.g. /Game/Enums/EMyEnum.EMyEnum."), *EnumType, *EnumType));
 		}
 
 		UK2Node_SwitchEnum* SwitchNode = NewObject<UK2Node_SwitchEnum>(Graph);
@@ -977,114 +1424,151 @@ FMonolithActionResult FMonolithBlueprintNodeActions::HandleAddNode(const TShared
 		ReturnNode->AllocateDefaultPins();
 		NewNode = ReturnNode;
 	}
-	// ---- CallDelegate (Event Dispatcher call) ----
+	// ---- ComponentBoundEvent ----
+	// Emits the green event-entry node spawned by clicking "+" next to a
+	// component delegate in Designer. Inherits from K2Node_Event; the abbreviated
+	// spawn pattern (no PostPlacedNewNode / CreateNewGuid) is sufficient because
+	// K2Node_ComponentBoundEvent does not override either method in UE 5.7.
+	else if (NodeType == TEXT("ComponentBoundEvent"))
+	{
+		FString CompNameStr = Params->GetStringField(TEXT("component_name"));
+		FString DelegateNameStr = Params->GetStringField(TEXT("delegate_property_name"));
+		if (CompNameStr.IsEmpty() || DelegateNameStr.IsEmpty())
+		{
+			return FMonolithActionResult::Error(
+				TEXT("ComponentBoundEvent requires 'component_name' and 'delegate_property_name'"));
+		}
+
+		FObjectProperty* CompProp = MonolithBlueprintInternal::FindComponentProperty(BP, FName(*CompNameStr));
+		if (!CompProp)
+		{
+			return FMonolithActionResult::Error(FString::Printf(
+				TEXT("Component variable '%s' not found on Blueprint '%s' (must be a named subobject on the BP — SCS component for Actor BPs, named widget for UMG BPs)"),
+				*CompNameStr, *BP->GetName()));
+		}
+
+		FMulticastDelegateProperty* DelegateProp = MonolithBlueprintInternal::FindMulticastDelegateProperty(
+			CompProp->PropertyClass, FName(*DelegateNameStr));
+		if (!DelegateProp)
+		{
+			return FMonolithActionResult::Error(FString::Printf(
+				TEXT("BlueprintAssignable multicast delegate '%s' not found on class '%s'"),
+				*DelegateNameStr, *CompProp->PropertyClass->GetName()));
+		}
+
+		// Reject duplicates BP-wide. Engine's CanPasteHere uses
+		// FindBoundEventForComponent (Blueprint scope, all graphs); match that
+		// or callers will hit a hard compile error after authoring.
+		if (const UK2Node_ComponentBoundEvent* ExBound =
+			FKismetEditorUtilities::FindBoundEventForComponent(BP, FName(*DelegateNameStr), FName(*CompNameStr)))
+		{
+			return FMonolithActionResult::Error(FString::Printf(
+				TEXT("ComponentBoundEvent for '%s.%s' already exists in this Blueprint (node: %s)"),
+				*CompNameStr, *DelegateNameStr, *ExBound->GetName()));
+		}
+
+		UK2Node_ComponentBoundEvent* BoundNode = NewObject<UK2Node_ComponentBoundEvent>(Graph);
+		BoundNode->InitializeComponentBoundEventParams(CompProp, DelegateProp);
+		BoundNode->NodePosX = PosX;
+		BoundNode->NodePosY = PosY;
+		Graph->AddNode(BoundNode, /*bUserAction=*/true, /*bSelectNewNode=*/false);
+		BoundNode->AllocateDefaultPins();
+
+		NewNode = BoundNode;
+	}
+	// ---- AddDelegate ----
+	// "Bind Event to <DelegateProperty>" graph node. Caller wires the resulting
+	// node's "Delegate" pin to a CustomEvent's OutputDelegate pin via connect_pins
+	// in a follow-up call (or via add_nodes_bulk + connect_pins_bulk).
+	else if (NodeType == TEXT("AddDelegate"))
+	{
+		UClass* OwnerClass = nullptr;
+		FMulticastDelegateProperty* DelegateProp = nullptr;
+		bool bSelfContext = false;
+		FMonolithActionResult Resolved = MonolithBlueprintInternal::ResolveDelegateOwnerAndProperty(
+			Params, BP->GeneratedClass, TEXT("AddDelegate"),
+			OwnerClass, DelegateProp, bSelfContext);
+		if (!Resolved.bSuccess) return Resolved;
+
+		UK2Node_AddDelegate* AddNode = NewObject<UK2Node_AddDelegate>(Graph);
+		AddNode->SetFromProperty(DelegateProp, bSelfContext, DelegateProp->GetOwnerClass());
+		AddNode->NodePosX = PosX;
+		AddNode->NodePosY = PosY;
+		Graph->AddNode(AddNode, /*bUserAction=*/true, /*bSelectNewNode=*/false);
+		AddNode->AllocateDefaultPins();
+
+		NewNode = AddNode;
+	}
+	// ---- RemoveDelegate ----
+	// "Unbind Event from <DelegateProperty>" graph node. Removes a previously
+	// bound event at runtime. Same shape as AddDelegate — caller wires the node's
+	// "Delegate" pin to the CustomEvent that was previously bound.
+	else if (NodeType == TEXT("RemoveDelegate"))
+	{
+		UClass* OwnerClass = nullptr;
+		FMulticastDelegateProperty* DelegateProp = nullptr;
+		bool bSelfContext = false;
+		FMonolithActionResult Resolved = MonolithBlueprintInternal::ResolveDelegateOwnerAndProperty(
+			Params, BP->GeneratedClass, TEXT("RemoveDelegate"),
+			OwnerClass, DelegateProp, bSelfContext);
+		if (!Resolved.bSuccess) return Resolved;
+
+		UK2Node_RemoveDelegate* RemoveNode = NewObject<UK2Node_RemoveDelegate>(Graph);
+		RemoveNode->SetFromProperty(DelegateProp, bSelfContext, DelegateProp->GetOwnerClass());
+		RemoveNode->NodePosX = PosX;
+		RemoveNode->NodePosY = PosY;
+		Graph->AddNode(RemoveNode, /*bUserAction=*/true, /*bSelectNewNode=*/false);
+		RemoveNode->AllocateDefaultPins();
+
+		NewNode = RemoveNode;
+	}
+	// ---- ClearDelegate ----
+	// "Unbind all Events from <DelegateProperty>" graph node. Removes every
+	// listener at runtime in one call. Same shape as AddDelegate but binds
+	// no event reference.
+	else if (NodeType == TEXT("ClearDelegate"))
+	{
+		UClass* OwnerClass = nullptr;
+		FMulticastDelegateProperty* DelegateProp = nullptr;
+		bool bSelfContext = false;
+		FMonolithActionResult Resolved = MonolithBlueprintInternal::ResolveDelegateOwnerAndProperty(
+			Params, BP->GeneratedClass, TEXT("ClearDelegate"),
+			OwnerClass, DelegateProp, bSelfContext);
+		if (!Resolved.bSuccess) return Resolved;
+
+		UK2Node_ClearDelegate* ClearNode = NewObject<UK2Node_ClearDelegate>(Graph);
+		ClearNode->SetFromProperty(DelegateProp, bSelfContext, DelegateProp->GetOwnerClass());
+		ClearNode->NodePosX = PosX;
+		ClearNode->NodePosY = PosY;
+		Graph->AddNode(ClearNode, /*bUserAction=*/true, /*bSelectNewNode=*/false);
+		ClearNode->AllocateDefaultPins();
+
+		NewNode = ClearNode;
+	}
+	// ---- CallDelegate ----
+	// "Call <DelegateProperty>" graph node — broadcasts a multicast delegate
+	// to all bound listeners. Used when the dispatcher itself is BP-resident
+	// (i.e. the broadcast site is in a Blueprint, not C++). Spawned node has
+	// one input pin per delegate signature parameter; caller wires payload
+	// values via set_pin_default / connect_pins as needed.
 	else if (NodeType == TEXT("CallDelegate"))
 	{
-		FString DelegateName = Params->GetStringField(TEXT("delegate_name"));
-		if (DelegateName.IsEmpty())
-		{
-			return FMonolithActionResult::Error(TEXT("CallDelegate node requires 'delegate_name' (name of event dispatcher)"));
-		}
+		UClass* OwnerClass = nullptr;
+		FMulticastDelegateProperty* DelegateProp = nullptr;
+		bool bSelfContext = false;
+		FMonolithActionResult Resolved = MonolithBlueprintInternal::ResolveDelegateOwnerAndProperty(
+			Params, BP->GeneratedClass, TEXT("CallDelegate"),
+			OwnerClass, DelegateProp, bSelfContext);
+		if (!Resolved.bSuccess) return Resolved;
 
-		// The Blueprint must be compiled for the generated class to have the delegate property
-		UClass* GenClass = BP->GeneratedClass ? BP->GeneratedClass : BP->SkeletonGeneratedClass;
-		if (!GenClass)
-		{
-			return FMonolithActionResult::Error(TEXT("Blueprint has no generated class. Compile the Blueprint first."));
-		}
+		UK2Node_CallDelegate* CallNode = NewObject<UK2Node_CallDelegate>(Graph);
+		CallNode->SetFromProperty(DelegateProp, bSelfContext, DelegateProp->GetOwnerClass());
+		CallNode->NodePosX = PosX;
+		CallNode->NodePosY = PosY;
+		Graph->AddNode(CallNode, /*bUserAction=*/true, /*bSelectNewNode=*/false);
+		CallNode->AllocateDefaultPins();
 
-		// Search for the multicast delegate property — try ALL property types
-		// Blueprint event dispatchers may use FMulticastInlineDelegateProperty or FMulticastSparseDelegateProperty
-		FProperty* MCDProp = nullptr;
-		TArray<FString> NameCandidates;
-		NameCandidates.Add(DelegateName);
-		NameCandidates.Add(DelegateName + TEXT("_EventDispatcher"));
-		NameCandidates.Add(DelegateName + TEXT("__pf"));  // Possible BP-compiled suffix
-
-		for (TFieldIterator<FProperty> PropIt(GenClass, EFieldIteratorFlags::IncludeSuper); PropIt; ++PropIt)
-		{
-			// Check if this is any type of multicast delegate
-			if (!CastField<FMulticastDelegateProperty>(*PropIt))
-				continue;
-
-			FString PropName = PropIt->GetName();
-			for (const FString& Candidate : NameCandidates)
-			{
-				if (PropName == Candidate || PropName.Contains(DelegateName))
-				{
-					MCDProp = *PropIt;
-					break;
-				}
-			}
-			if (MCDProp) break;
-		}
-
-		if (!MCDProp)
-		{
-			// Fallback: Search via the skeleton generated class
-			UClass* SkelClass = BP->SkeletonGeneratedClass;
-			if (SkelClass && SkelClass != GenClass)
-			{
-				for (TFieldIterator<FProperty> PropIt(SkelClass, EFieldIteratorFlags::IncludeSuper); PropIt; ++PropIt)
-				{
-					if (!CastField<FMulticastDelegateProperty>(*PropIt))
-						continue;
-					if (PropIt->GetName().Contains(DelegateName))
-					{
-						MCDProp = *PropIt;
-						break;
-					}
-				}
-			}
-		}
-
-		if (!MCDProp)
-		{
-			// List ALL multicast delegate properties for debug
-			TArray<FString> AvailableDispatchers;
-			for (TFieldIterator<FProperty> PropIt(GenClass, EFieldIteratorFlags::IncludeSuper); PropIt; ++PropIt)
-			{
-				if (CastField<FMulticastDelegateProperty>(*PropIt))
-				{
-					AvailableDispatchers.Add(FString::Printf(TEXT("%s (%s)"), *PropIt->GetName(), *PropIt->GetClass()->GetName()));
-				}
-			}
-			// Also check skeleton class
-			if (BP->SkeletonGeneratedClass)
-			{
-				for (TFieldIterator<FProperty> PropIt(BP->SkeletonGeneratedClass); PropIt; ++PropIt)
-				{
-					if (CastField<FMulticastDelegateProperty>(*PropIt))
-					{
-						AvailableDispatchers.AddUnique(FString::Printf(TEXT("%s (%s) [skel]"), *PropIt->GetName(), *PropIt->GetClass()->GetName()));
-					}
-				}
-			}
-			return FMonolithActionResult::Error(FString::Printf(
-				TEXT("Delegate property '%s' not found. Available MC delegates (gen+skel): %s"),
-				*DelegateName,
-				AvailableDispatchers.Num() > 0 ? *FString::Join(AvailableDispatchers, TEXT(", ")) : TEXT("(none — compile the Blueprint first)")));
-		}
-
-		UK2Node_CallDelegate* DelegateNode = NewObject<UK2Node_CallDelegate>(Graph);
-		DelegateNode->SetFromProperty(MCDProp, false, MCDProp->GetOwnerClass());
-		DelegateNode->NodePosX = PosX;
-		DelegateNode->NodePosY = PosY;
-		Graph->AddNode(DelegateNode, true, false);
-		DelegateNode->AllocateDefaultPins();
-
-		// Verify the node got proper pins (self + exec at minimum)
-		bool bHasNonExecPins = false;
-		for (const UEdGraphPin* Pin : DelegateNode->Pins)
-		{
-			if (Pin && Pin->PinType.PinCategory != UEdGraphSchema_K2::PC_Exec && Pin->PinName != TEXT("self"))
-			{
-				bHasNonExecPins = true;
-				break;
-			}
-		}
-
-		NewNode = DelegateNode;
+		NewNode = CallNode;
 	}
 	// ---- InterfaceCall (call function on actor via Blueprint Interface) ----
 	else if (NodeType == TEXT("InterfaceCall"))
@@ -1178,7 +1662,7 @@ FMonolithActionResult FMonolithBlueprintNodeActions::HandleAddNode(const TShared
 		else
 		{
 			return FMonolithActionResult::Error(FString::Printf(
-				TEXT("Unknown node_type '%s'. Supported types: CallFunction, VariableGet, VariableSet, CustomEvent, Branch, Sequence, MacroInstance, SpawnActorFromClass, DynamicCast, Self, Return, MakeStruct, BreakStruct, SwitchOnEnum, SwitchOnInt, SwitchOnString, FormatText, MakeArray, Select. Also accepts any UK2Node_ class name as generic fallback."),
+				TEXT("Unknown node_type '%s'. Supported types: CallFunction, VariableGet, VariableSet, CustomEvent, Branch, Sequence, MacroInstance, SpawnActorFromClass, DynamicCast, Self, Return, MakeStruct, BreakStruct, SwitchOnEnum, SwitchOnInt, SwitchOnString, FormatText, MakeArray, Select, ComponentBoundEvent, AddDelegate, RemoveDelegate, ClearDelegate, CallDelegate. Also accepts any UK2Node_ class name as generic fallback."),
 				*NodeType));
 		}
 	}
@@ -1188,15 +1672,352 @@ FMonolithActionResult FMonolithBlueprintNodeActions::HandleAddNode(const TShared
 		return FMonolithActionResult::Error(TEXT("Failed to create node — NewObject returned null"));
 	}
 
+	// Gap #15: every authored K2Node must carry a valid NodeGuid, else UE's cook path
+	// warns "missing NodeGuid ... deterministic cooking issues". All node-type branches
+	// converge here, so a single CreateNewGuid covers them all.
+	NewNode->CreateNewGuid();
+
 	FBlueprintEditorUtils::MarkBlueprintAsModified(BP);
 
-	TSharedPtr<FJsonObject> Root = MonolithBlueprintInternal::SerializeNode(NewNode);
+	TSharedPtr<FJsonObject> Root = MonolithBlueprintInternal::SerializeNode(NewNode, bGenericFallback);
 	Root->SetStringField(TEXT("asset_path"), AssetPath);
 	Root->SetStringField(TEXT("graph"), Graph->GetName());
 	if (bGenericFallback)
 	{
 		Root->SetStringField(TEXT("warning"),
 			TEXT("Created via generic K2Node fallback — node may require additional configuration via set_pin_default or dedicated handler"));
+	}
+	return FMonolithActionResult::Success(Root);
+}
+
+// ============================================================
+//  add_property_access  (Phase 1, gap #11)
+//
+//  Authors a VariableGet/VariableSet bound to a UPROPERTY on an
+//  ARBITRARY foreign class. The plain add_node VariableGet branch
+//  hardcodes SetSelfMember (self-context), which yields a 0-pin
+//  wildcard node for foreign-class properties. Here we resolve the
+//  member's owning class by string (same FindFirstObject mechanism
+//  CallFunction uses) and call SetExternalMember BEFORE
+//  AllocateDefaultPins so the pin types resolve from the member ref.
+// ============================================================
+
+FMonolithActionResult FMonolithBlueprintNodeActions::HandleAddPropertyAccess(const TSharedPtr<FJsonObject>& Params)
+{
+	FString AssetPath;
+	UBlueprint* BP = MonolithBlueprintInternal::LoadBlueprintFromParams(Params, AssetPath);
+	if (!BP)
+	{
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Blueprint not found: %s"), *AssetPath));
+	}
+
+	const FString MemberClassName = Params->GetStringField(TEXT("member_class"));
+	if (MemberClassName.IsEmpty())
+	{
+		return FMonolithActionResult::Error(TEXT("add_property_access requires 'member_class'"));
+	}
+
+	const FString MemberName = Params->GetStringField(TEXT("member_name"));
+	if (MemberName.IsEmpty())
+	{
+		return FMonolithActionResult::Error(TEXT("add_property_access requires 'member_name'"));
+	}
+
+	bool bIsSetter = false;
+	Params->TryGetBoolField(TEXT("is_setter"), bIsSetter);
+
+	const FString GraphName = Params->GetStringField(TEXT("graph_name"));
+	UEdGraph* Graph = MonolithBlueprintInternal::FindGraphByName(BP, GraphName);
+	if (!Graph)
+	{
+		return FMonolithActionResult::Error(FString::Printf(
+			TEXT("Graph not found: %s"), GraphName.IsEmpty() ? TEXT("EventGraph") : *GraphName));
+	}
+
+	// Parse position
+	int32 PosX = 0;
+	int32 PosY = 0;
+	const TArray<TSharedPtr<FJsonValue>>* PosArray = nullptr;
+	if (Params->TryGetArrayField(TEXT("position"), PosArray) && PosArray && PosArray->Num() >= 2)
+	{
+		PosX = (int32)(*PosArray)[0]->AsNumber();
+		PosY = (int32)(*PosArray)[1]->AsNumber();
+	}
+
+	// Resolve member_class by string — mirror the CallFunction class-resolution
+	// idiom (native-first, then U-prefix and de-U-prefix variants). ENGINE-GENERIC:
+	// any class, resolved at runtime; never hardcode a sibling-plugin class name.
+	UClass* MemberClass = FindFirstObject<UClass>(*MemberClassName, EFindFirstObjectOptions::NativeFirst);
+	if (!MemberClass && !MemberClassName.StartsWith(TEXT("U")))
+		MemberClass = FindFirstObject<UClass>(*FString::Printf(TEXT("U%s"), *MemberClassName), EFindFirstObjectOptions::NativeFirst);
+	if (!MemberClass && MemberClassName.StartsWith(TEXT("U")))
+		MemberClass = FindFirstObject<UClass>(*MemberClassName.Mid(1), EFindFirstObjectOptions::NativeFirst);
+
+	if (!MemberClass)
+	{
+		return FMonolithActionResult::Error(FString::Printf(
+			TEXT("Class '%s' not found (also tried U-prefix variants). Pass the property's owning class name."),
+			*MemberClassName));
+	}
+
+	// Warn (but don't fail) if the named property isn't found on the class — the
+	// node still authors usefully, and the caller may target a class whose
+	// property surface isn't loaded the same way; SetExternalMember is the
+	// authoritative bind regardless.
+	const bool bPropertyFound = (MemberClass->FindPropertyByName(FName(*MemberName)) != nullptr);
+
+	// Create the node and bind the EXTERNAL member BEFORE AllocateDefaultPins so
+	// pin types resolve from the member reference (wrong order = wildcard node —
+	// the exact failure this action fixes). Native UPROPERTYs carry no member
+	// GUID, so the 2-arg SetExternalMember overload is correct (MemberReference.h:177).
+	UEdGraphNode* NewNode = nullptr;
+	UEdGraphPin* ValuePin = nullptr;
+	UEdGraphPin* TargetPin = nullptr;
+
+	if (bIsSetter)
+	{
+		UK2Node_VariableSet* VarNode = NewObject<UK2Node_VariableSet>(Graph);
+		VarNode->VariableReference.SetExternalMember(FName(*MemberName), MemberClass);
+		VarNode->NodePosX = PosX;
+		VarNode->NodePosY = PosY;
+		Graph->AddNode(VarNode, /*bUserAction=*/true, /*bSelectNewNode=*/false);
+		VarNode->AllocateDefaultPins();
+		NewNode = VarNode;
+	}
+	else
+	{
+		UK2Node_VariableGet* VarNode = NewObject<UK2Node_VariableGet>(Graph);
+		VarNode->VariableReference.SetExternalMember(FName(*MemberName), MemberClass);
+		VarNode->NodePosX = PosX;
+		VarNode->NodePosY = PosY;
+		Graph->AddNode(VarNode, /*bUserAction=*/true, /*bSelectNewNode=*/false);
+		VarNode->AllocateDefaultPins();
+		NewNode = VarNode;
+	}
+
+	if (!NewNode)
+	{
+		return FMonolithActionResult::Error(TEXT("Failed to create property-access node — NewObject returned null"));
+	}
+
+	// Ensure a non-zero NodeGuid (gap #15's universal fix lands separately, but
+	// this new node must not ship a zero GUID). EdGraphNode.cpp:791.
+	NewNode->CreateNewGuid();
+
+	// Identify the value pin (the data pin carrying the property's value) and the
+	// target pin (the "self"/object input the caller wires to supply the instance).
+	// For an external-member node the self pin is a PC_Object input named PN_Self;
+	// the value pin is the other non-exec data pin (output for getter, input for setter).
+	const FName SelfPinName = UEdGraphSchema_K2::PN_Self;
+	const EEdGraphPinDirection ValueDir = bIsSetter ? EGPD_Input : EGPD_Output;
+	for (UEdGraphPin* P : NewNode->Pins)
+	{
+		if (!P) continue;
+		if (P->PinName == SelfPinName)
+		{
+			TargetPin = P;
+			continue;
+		}
+		if (!ValuePin && P->Direction == ValueDir && P->PinType.PinCategory != UEdGraphSchema_K2::PC_Exec)
+		{
+			ValuePin = P;
+		}
+	}
+
+	FBlueprintEditorUtils::MarkBlueprintAsModified(BP);
+
+	TSharedPtr<FJsonObject> Root = MonolithBlueprintInternal::SerializeNode(NewNode);
+	Root->SetStringField(TEXT("asset_path"), AssetPath);
+	Root->SetStringField(TEXT("graph"), Graph->GetName());
+	Root->SetStringField(TEXT("node_id"), NewNode->GetName());
+	Root->SetStringField(TEXT("member_class"), MemberClass->GetName());
+	Root->SetStringField(TEXT("member_name"), MemberName);
+	Root->SetBoolField(TEXT("is_setter"), bIsSetter);
+	Root->SetStringField(TEXT("value_pin_id"), ValuePin ? ValuePin->PinId.ToString() : FString());
+	Root->SetStringField(TEXT("target_pin_id"), TargetPin ? TargetPin->PinId.ToString() : FString());
+	if (ValuePin)
+	{
+		Root->SetStringField(TEXT("value_pin_name"), ValuePin->PinName.ToString());
+	}
+	if (TargetPin)
+	{
+		Root->SetStringField(TEXT("target_pin_name"), TargetPin->PinName.ToString());
+	}
+	if (!bPropertyFound)
+	{
+		Root->SetStringField(TEXT("warning"), FString::Printf(
+			TEXT("Property '%s' was not found on class '%s' via reflection — node was authored with the external member reference, but verify the property name."),
+			*MemberName, *MemberClass->GetName()));
+	}
+	return FMonolithActionResult::Success(Root);
+}
+
+// ============================================================
+//  add_property_access_node  (genuine thread-safe Property Access)
+//
+//  Spawns a REAL UK2Node_PropertyAccess reflectively (the class is
+//  MinimalAPI, header in PropertyAccessNode/Private -- not includable),
+//  mirroring the EvaluateChooser2 surgery pattern. The private
+//  TArray<FString> Path UPROPERTY is set via FArrayProperty reflection
+//  BEFORE AllocateDefaultPins(), so AllocatePins()->ResolvePropertyAccess()
+//  resolves the leaf property + creates the 'Value' output pin with the
+//  correct type. Optionally sets the private FName ContextId UPROPERTY.
+//
+//  Why this is thread-safe (unlike add_property_access): the AnimBP
+//  property-access compiler either resolves the path on the worker thread
+//  directly (if thread-safe) or generates a game-thread-cached variable
+//  the worker reads — never a raw cross-thread object deref. This is the
+//  pattern the Game Animation Sample's SandboxCharacter_CMC_ABP uses for
+//  Velocity / Acceleration / Stance reads.
+// ============================================================
+
+FMonolithActionResult FMonolithBlueprintNodeActions::HandleAddPropertyAccessNode(const TSharedPtr<FJsonObject>& Params)
+{
+	FString AssetPath;
+	UBlueprint* BP = MonolithBlueprintInternal::LoadBlueprintFromParams(Params, AssetPath);
+	if (!BP)
+	{
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Blueprint not found: %s"), *AssetPath));
+	}
+
+	// Parse the verbatim path (array of strings). At least one element required.
+	TArray<FString> Path;
+	const TArray<TSharedPtr<FJsonValue>>* PathArr = nullptr;
+	if (!Params->TryGetArrayField(TEXT("path"), PathArr) || !PathArr || PathArr->Num() == 0)
+	{
+		return FMonolithActionResult::Error(TEXT("add_property_access_node requires a non-empty 'path' array of strings"));
+	}
+	for (const TSharedPtr<FJsonValue>& Elem : *PathArr)
+	{
+		FString S;
+		if (!Elem.IsValid() || !Elem->TryGetString(S) || S.IsEmpty())
+		{
+			return FMonolithActionResult::Error(TEXT("Each 'path' element must be a non-empty string"));
+		}
+		Path.Add(S);
+	}
+
+	// Resolve the target graph (defaults to first ubergraph; FindGraphByName already
+	// searches FunctionGraphs so a named thread-safe function graph resolves directly).
+	const FString GraphName = Params->GetStringField(TEXT("graph_name"));
+	UEdGraph* Graph = MonolithBlueprintInternal::FindGraphByName(BP, GraphName);
+	if (!Graph)
+	{
+		return FMonolithActionResult::Error(FString::Printf(
+			TEXT("Graph not found: %s"), GraphName.IsEmpty() ? TEXT("(first ubergraph)") : *GraphName));
+	}
+
+	// Optional ContextId.
+	FString ContextId;
+	Params->TryGetStringField(TEXT("context_id"), ContextId);
+
+	// Parse position.
+	int32 PosX = 0;
+	int32 PosY = 0;
+	const TArray<TSharedPtr<FJsonValue>>* PosArray = nullptr;
+	if (Params->TryGetArrayField(TEXT("position"), PosArray) && PosArray && PosArray->Num() >= 2)
+	{
+		PosX = (int32)(*PosArray)[0]->AsNumber();
+		PosY = (int32)(*PosArray)[1]->AsNumber();
+	}
+
+	// Resolve the UK2Node_PropertyAccess class reflectively. LoadClass forces the owning
+	// editor module (PropertyAccessNode) to provide the class if present. The header is in
+	// PropertyAccessNode/Private and cannot be included — same constraint the EvaluateChooser2
+	// surgery handles. No Build.cs dependency is required (we never link a symbol from it).
+	static const TCHAR* PropertyAccessClassPath = TEXT("/Script/PropertyAccessNode.K2Node_PropertyAccess");
+	UClass* PAClass = LoadClass<UObject>(nullptr, PropertyAccessClassPath);
+	if (!PAClass)
+	{
+		PAClass = FindObject<UClass>(nullptr, PropertyAccessClassPath);
+	}
+	if (!PAClass)
+	{
+		return FMonolithActionResult::Error(
+			TEXT("UK2Node_PropertyAccess class not resolvable (/Script/PropertyAccessNode.K2Node_PropertyAccess). "
+			     "The PropertyAccessNode editor module is required — it ships with the editor; ensure this is an editor build."));
+	}
+
+	// Reflect the private members we must set BEFORE pin allocation.
+	FArrayProperty* PathProp = FindFProperty<FArrayProperty>(PAClass, TEXT("Path"));
+	if (!PathProp || !CastField<FStrProperty>(PathProp->Inner))
+	{
+		return FMonolithActionResult::Error(
+			TEXT("UK2Node_PropertyAccess::Path (TArray<FString>) not found via reflection — engine layout changed."));
+	}
+	FNameProperty* ContextProp = FindFProperty<FNameProperty>(PAClass, TEXT("ContextId"));
+
+	// Spawn the node reflectively (NewObject<UK2Node> with the resolved class), add it to
+	// the graph, then set Path (and ContextId) reflectively, THEN AllocateDefaultPins so
+	// AllocatePins()->ResolvePropertyAccess() resolves the leaf type and creates 'Value'.
+	UK2Node* Node = NewObject<UK2Node>(Graph, PAClass, NAME_None, RF_Transactional);
+	if (!Node)
+	{
+		return FMonolithActionResult::Error(TEXT("Failed to create UK2Node_PropertyAccess — NewObject returned null"));
+	}
+
+	Graph->Modify();
+	Graph->AddNode(Node, /*bUserAction=*/false, /*bSelectNewNode=*/false);
+	Node->CreateNewGuid();
+	Node->NodePosX = PosX;
+	Node->NodePosY = PosY;
+
+	// Set Path reflectively (FStrProperty inner — mirrors the established FScriptArrayHelper idiom).
+	{
+		void* ArrayValuePtr = PathProp->ContainerPtrToValuePtr<void>(Node);
+		FScriptArrayHelper Helper(PathProp, ArrayValuePtr);
+		Helper.Resize(Path.Num());
+		FStrProperty* InnerStr = CastField<FStrProperty>(PathProp->Inner);
+		for (int32 i = 0; i < Path.Num(); ++i)
+		{
+			InnerStr->SetPropertyValue(Helper.GetRawPtr(i), Path[i]);
+		}
+	}
+
+	// Set ContextId reflectively if requested.
+	if (ContextProp && !ContextId.IsEmpty())
+	{
+		ContextProp->SetPropertyValue_InContainer(Node, FName(*ContextId));
+	}
+
+	// Allocate pins — runs AllocatePins() -> ResolvePropertyAccess(), resolving the leaf
+	// and creating the 'Value' output pin with the resolved type.
+	Node->AllocateDefaultPins();
+	Node->PostPlacedNewNode();
+
+	// Locate the 'Value' output pin (the resolved data pin callers wire downstream).
+	UEdGraphPin* ValuePin = nullptr;
+	for (UEdGraphPin* P : Node->Pins)
+	{
+		if (P && P->Direction == EGPD_Output && P->PinName == TEXT("Value"))
+		{
+			ValuePin = P;
+			break;
+		}
+	}
+
+	FBlueprintEditorUtils::MarkBlueprintAsModified(BP);
+
+	TSharedPtr<FJsonObject> Root = MonolithBlueprintInternal::SerializeNode(Node);
+	Root->SetStringField(TEXT("asset_path"), AssetPath);
+	Root->SetStringField(TEXT("graph"), Graph->GetName());
+	Root->SetStringField(TEXT("node_id"), Node->GetName());
+	Root->SetStringField(TEXT("value_pin_name"), TEXT("Value"));
+	Root->SetStringField(TEXT("value_pin_id"), ValuePin ? ValuePin->PinId.ToString() : FString());
+	{
+		TArray<TSharedPtr<FJsonValue>> PathOut;
+		for (const FString& S : Path) { PathOut.Add(MakeShared<FJsonValueString>(S)); }
+		Root->SetArrayField(TEXT("path"), PathOut);
+	}
+	if (!ContextId.IsEmpty()) Root->SetStringField(TEXT("context_id"), ContextId);
+	if (!ValuePin)
+	{
+		// The path did not resolve to a leaf (e.g. wrong field name / GUID, or the access
+		// root member is not present on this Blueprint). Node is still authored; warn.
+		Root->SetStringField(TEXT("warning"),
+			TEXT("Property Access authored but its 'Value' pin did not resolve — verify the path: element 0 must be a member/function "
+			     "on the access root (the AnimInstance's own variable or a thread-safe function), and struct field elements must use "
+			     "the exact internal field name (GUID-suffixed for UserDefinedStruct fields)."));
 	}
 	return FMonolithActionResult::Success(Root);
 }
@@ -1261,16 +2082,37 @@ FMonolithActionResult FMonolithBlueprintNodeActions::HandleConnectPins(const TSh
 
 	FString GraphName = Params->GetStringField(TEXT("graph_name"));
 
-	UEdGraphNode* SrcNode = MonolithBlueprintInternal::FindNodeById(BP, GraphName, SourceNodeId);
+	// A node ID is unique only WITHIN a graph. When graph_name is omitted, collect
+	// every graph the ID resolves in so a cross-graph collision surfaces as a clear
+	// "pass graph_name" error rather than silently connecting the wrong node.
+	const TCHAR* GraphNameHint = GraphName.IsEmpty()
+		? TEXT(" If this node ID exists in more than one graph, pass graph_name to target the intended node.")
+		: TEXT("");
+
+	TArray<FString> SrcMatchGraphs;
+	UEdGraphNode* SrcNode = MonolithBlueprintInternal::FindNodeById(BP, GraphName, SourceNodeId, &SrcMatchGraphs);
 	if (!SrcNode)
 	{
 		return FMonolithActionResult::Error(FString::Printf(TEXT("Source node not found: %s"), *SourceNodeId));
 	}
+	if (GraphName.IsEmpty() && SrcMatchGraphs.Num() > 1)
+	{
+		return FMonolithActionResult::Error(FString::Printf(
+			TEXT("Source node ID '%s' exists in %d graphs (%s); pass graph_name to disambiguate."),
+			*SourceNodeId, SrcMatchGraphs.Num(), *FString::Join(SrcMatchGraphs, TEXT(", "))));
+	}
 
-	UEdGraphNode* TgtNode = MonolithBlueprintInternal::FindNodeById(BP, GraphName, TargetNodeId);
+	TArray<FString> TgtMatchGraphs;
+	UEdGraphNode* TgtNode = MonolithBlueprintInternal::FindNodeById(BP, GraphName, TargetNodeId, &TgtMatchGraphs);
 	if (!TgtNode)
 	{
 		return FMonolithActionResult::Error(FString::Printf(TEXT("Target node not found: %s"), *TargetNodeId));
+	}
+	if (GraphName.IsEmpty() && TgtMatchGraphs.Num() > 1)
+	{
+		return FMonolithActionResult::Error(FString::Printf(
+			TEXT("Target node ID '%s' exists in %d graphs (%s); pass graph_name to disambiguate."),
+			*TargetNodeId, TgtMatchGraphs.Num(), *FString::Join(TgtMatchGraphs, TEXT(", "))));
 	}
 
 	FString SrcAvailPins;
@@ -1278,7 +2120,7 @@ FMonolithActionResult FMonolithBlueprintNodeActions::HandleConnectPins(const TSh
 	if (!SrcPin)
 	{
 		return FMonolithActionResult::Error(FString::Printf(
-			TEXT("Source pin '%s' not found on node '%s'. Available pins: %s"), *SourcePinName, *SourceNodeId, *SrcAvailPins));
+			TEXT("Source pin '%s' not found on node '%s'. Available pins: %s.%s"), *SourcePinName, *SourceNodeId, *SrcAvailPins, GraphNameHint));
 	}
 
 	FString TgtAvailPins;
@@ -1286,7 +2128,7 @@ FMonolithActionResult FMonolithBlueprintNodeActions::HandleConnectPins(const TSh
 	if (!TgtPin)
 	{
 		return FMonolithActionResult::Error(FString::Printf(
-			TEXT("Target pin '%s' not found on node '%s'. Available pins: %s"), *TargetPinName, *TargetNodeId, *TgtAvailPins));
+			TEXT("Target pin '%s' not found on node '%s'. Available pins: %s.%s"), *TargetPinName, *TargetNodeId, *TgtAvailPins, GraphNameHint));
 	}
 
 	const UEdGraphSchema_K2* Schema = GetDefault<UEdGraphSchema_K2>();
@@ -1412,10 +2254,19 @@ FMonolithActionResult FMonolithBlueprintNodeActions::HandleDisconnectPins(const 
 	FString TargetNodeId = Params->GetStringField(TEXT("target_node"));
 	FString TargetPinName = Params->GetStringField(TEXT("target_pin"));
 
+	// Schema-mediated breaks, matching the editor's interactive path. The raw
+	// pin-level calls (BreakAllPinLinks / BreakLinkTo) notify only the FAR
+	// side's nodes (or nobody), so this node never heard the disconnect and
+	// type-dependent wildcard pins (e.g. UK2Node_CallArrayFunction, macro
+	// instances) stayed stuck on the old resolved type instead of reverting
+	// to wildcard. UEdGraphSchema::BreakPinLinks / BreakSinglePinLink fire
+	// PinConnectionListChanged on BOTH owning nodes.
+	const UEdGraphSchema* Schema = Node->GetGraph()->GetSchema();
+
 	if (TargetNodeId.IsEmpty())
 	{
 		// Break all connections on this pin
-		Pin->BreakAllPinLinks(true);
+		Schema->BreakPinLinks(*Pin, /*bSendsNodeNotification=*/true);
 	}
 	else
 	{
@@ -1438,7 +2289,7 @@ FMonolithActionResult FMonolithBlueprintNodeActions::HandleDisconnectPins(const 
 				TEXT("Target pin '%s' not found on node '%s'. Available pins: %s"), *TargetPinName, *TargetNodeId, *TgtAvailPins2));
 		}
 
-		Pin->BreakLinkTo(TargetPin);
+		Schema->BreakSinglePinLink(Pin, TargetPin);
 	}
 
 	FBlueprintEditorUtils::MarkBlueprintAsModified(BP);
@@ -1515,7 +2366,25 @@ FMonolithActionResult FMonolithBlueprintNodeActions::HandleSetPinDefault(const T
 			TEXT("Pin '%s' has active connections — disconnect it first before setting a default value"), *PinName));
 	}
 
-	Pin->DefaultValue = Value;
+	const bool bIsRefPin =
+		(Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_Class) ||
+		(Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_Object);
+
+	if (bIsRefPin)
+	{
+		FString ResolveError;
+		UObject* Resolved = MonolithBlueprintInternal::ResolveDefaultObjectForPin(Pin, Value, ResolveError);
+		if (!Resolved)
+		{
+			return FMonolithActionResult::Error(ResolveError);
+		}
+		Pin->DefaultObject = Resolved;
+		Pin->DefaultValue.Reset();
+	}
+	else
+	{
+		Pin->DefaultValue = Value;
+	}
 	Node->PinDefaultValueChanged(Pin);
 	FBlueprintEditorUtils::MarkBlueprintAsModified(BP);
 
@@ -1624,6 +2493,13 @@ FMonolithActionResult FMonolithBlueprintNodeActions::HandleBatchExecute(const TS
 	bool bCompileOnComplete = false;
 	Params->TryGetBoolField(TEXT("compile_on_complete"), bCompileOnComplete);
 
+	// A top-level graph_name applies to every op that doesn't specify its own.
+	// Previously it was silently dropped (unknown-param warning) while every graph op
+	// ran against the default EventGraph — which has severed function bodies whose
+	// author believed the ops were targeting the named function graph.
+	FString TopLevelGraphName;
+	Params->TryGetStringField(TEXT("graph_name"), TopLevelGraphName);
+
 	GEditor->BeginTransaction(NSLOCTEXT("Monolith", "BPBatchExec", "BP Batch Execute"));
 
 	TArray<TSharedPtr<FJsonValue>> Results;
@@ -1670,6 +2546,10 @@ FMonolithActionResult FMonolithBlueprintNodeActions::HandleBatchExecute(const TS
 		for (auto& Pair : Op->Values)
 		{
 			SubParams->SetField(Pair.Key, Pair.Value);
+		}
+		if (!TopLevelGraphName.IsEmpty() && !SubParams->HasField(TEXT("graph_name")))
+		{
+			SubParams->SetStringField(TEXT("graph_name"), TopLevelGraphName);
 		}
 
 		FMonolithActionResult SubResult = FMonolithActionResult::Error(FString::Printf(TEXT("Unknown op: %s"), *OpName));
@@ -1805,6 +2685,7 @@ FMonolithActionResult FMonolithBlueprintNodeActions::HandleResolveNode(const TSh
 	}
 
 	TArray<FString> Warnings;
+	bool bGenericFallback = false;
 
 	// Create a transient Blueprint + graph so AllocateDefaultPins() can find an
 	// owning Blueprint via the outer chain.  Without this, nodes like
@@ -1828,57 +2709,67 @@ FMonolithActionResult FMonolithBlueprintNodeActions::HandleResolveNode(const TSh
 
 		FString TargetClassName = Params->GetStringField(TEXT("target_class"));
 
-		TArray<FName> Candidates;
-		Candidates.Add(FName(*FuncName));
-		if (!FuncName.StartsWith(TEXT("K2_")))
+		// Load the context Blueprint (from asset_path) so a self / self-defined
+		// function resolves against the REAL class exactly as add_node would. Point
+		// the transient BP at the context's classes so self-scope pin resolution
+		// (SetSelfMember) finds a BP-authored function during the dry-run.
+		UBlueprint* ContextBP = nullptr;
+		if (!Params->GetStringField(TEXT("asset_path")).IsEmpty())
 		{
-			Candidates.Add(FName(*FString::Printf(TEXT("K2_%s"), *FuncName)));
+			FString ResolveAssetPath;
+			ContextBP = MonolithBlueprintInternal::LoadBlueprintFromParams(Params, ResolveAssetPath);
 		}
-
-		UFunction* Func = nullptr;
-		if (!TargetClassName.IsEmpty())
+		if (ContextBP)
 		{
-			UClass* TargetClass = FindFirstObject<UClass>(*TargetClassName, EFindFirstObjectOptions::NativeFirst);
-			if (!TargetClass && !TargetClassName.StartsWith(TEXT("U")))
-				TargetClass = FindFirstObject<UClass>(*FString::Printf(TEXT("U%s"), *TargetClassName), EFindFirstObjectOptions::NativeFirst);
-			if (!TargetClass && TargetClassName.StartsWith(TEXT("U")))
-				TargetClass = FindFirstObject<UClass>(*TargetClassName.Mid(1), EFindFirstObjectOptions::NativeFirst);
-
-			if (TargetClass)
-			{
-				for (const FName& C : Candidates)
-				{
-					Func = TargetClass->FindFunctionByName(C);
-					if (Func) break;
-				}
-			}
-			if (!Func)
-			{
-				return FMonolithActionResult::Error(FString::Printf(
-					TEXT("Function '%s' not found on class '%s'"), *FuncName, *TargetClassName));
-			}
-		}
-		else
-		{
-			for (TObjectIterator<UClass> It; It && !Func; ++It)
-			{
-				for (const FName& C : Candidates)
-				{
-					Func = It->FindFunctionByName(C);
-					if (Func) break;
-				}
-			}
-			if (!Func)
-			{
-				return FMonolithActionResult::Error(FString::Printf(
-					TEXT("Function '%s' not found in any loaded class"), *FuncName));
-			}
+			if (ContextBP->ParentClass)            TempBP->ParentClass = ContextBP->ParentClass;
+			if (ContextBP->GeneratedClass)         TempBP->GeneratedClass = ContextBP->GeneratedClass;
+			if (ContextBP->SkeletonGeneratedClass) TempBP->SkeletonGeneratedClass = ContextBP->SkeletonGeneratedClass;
 		}
 
 		UK2Node_CallFunction* CallNode = NewObject<UK2Node_CallFunction>(TempGraph);
-		CallNode->SetFromFunction(Func);
+		// Same resolver add_node uses — self (SetSelfMember) / external-BP
+		// (GeneratedClass) / native — so the preview matches the real write.
+		FString RefError;
+		UFunction* ResolvedFunction = nullptr;
+		if (!ResolveCallFunctionReference(CallNode, ContextBP, FuncName, TargetClassName, RefError, &ResolvedFunction))
+		{
+			return FMonolithActionResult::Error(RefError);
+		}
+		// Palette parity with add_node: preview on the same specialized subclass
+		// the real write will use (see ChooseCallFunctionNodeClass).
+		UClass* NodeClass = ChooseCallFunctionNodeClass(ResolvedFunction);
+		if (NodeClass != UK2Node_CallFunction::StaticClass())
+		{
+			UK2Node_CallFunction* SpecializedNode = NewObject<UK2Node_CallFunction>(TempGraph, NodeClass);
+			if (ResolveCallFunctionReference(SpecializedNode, ContextBP, FuncName, TargetClassName, RefError))
+			{
+				CallNode = SpecializedNode;
+			}
+		}
 		CallNode->AllocateDefaultPins();
 		Node = CallNode;
+	}
+	else if (NodeType == TEXT("SwitchOnEnum"))
+	{
+		FString EnumType = Params->GetStringField(TEXT("enum_type"));
+		if (EnumType.IsEmpty())
+		{
+			return FMonolithActionResult::Error(TEXT("SwitchOnEnum requires 'enum_type' (e.g. enum_type=ECollisionChannel, or a /Script or /Game asset path for a UserDefinedEnum)"));
+		}
+
+		// Same resolver add_node uses — short name / E-prefix / /Script path /
+		// unloaded UserDefinedEnum asset path — so a user UENUM previews correctly.
+		UEnum* FoundEnum = ResolveSwitchEnumType(EnumType);
+		if (!FoundEnum)
+		{
+			return FMonolithActionResult::Error(FString::Printf(
+				TEXT("Enum not found for SwitchOnEnum: '%s' (tried short-name lookup, 'E%s', and asset-path load). For a UserDefinedEnum pass its full object path, e.g. /Game/Enums/EMyEnum.EMyEnum."), *EnumType, *EnumType));
+		}
+
+		UK2Node_SwitchEnum* SwitchNode = NewObject<UK2Node_SwitchEnum>(TempGraph);
+		SwitchNode->SetEnum(FoundEnum);
+		SwitchNode->AllocateDefaultPins();
+		Node = SwitchNode;
 	}
 	else if (NodeType == TEXT("VariableGet"))
 	{
@@ -1990,6 +2881,122 @@ FMonolithActionResult FMonolithBlueprintNodeActions::HandleResolveNode(const TSh
 		Node = ReturnNode;
 		Warnings.Add(TEXT("Return node pins depend on the function signature in the actual Blueprint"));
 	}
+	else if (NodeType == TEXT("ComponentBoundEvent"))
+	{
+		FString AssetPath;
+		UBlueprint* BP = MonolithBlueprintInternal::LoadBlueprintFromParams(Params, AssetPath);
+		if (!BP)
+		{
+			return FMonolithActionResult::Error(
+				TEXT("resolve_node for ComponentBoundEvent requires asset_path to resolve the component variable"));
+		}
+
+		FString CompNameStr = Params->GetStringField(TEXT("component_name"));
+		FString DelegateNameStr = Params->GetStringField(TEXT("delegate_property_name"));
+		if (CompNameStr.IsEmpty() || DelegateNameStr.IsEmpty())
+		{
+			return FMonolithActionResult::Error(
+				TEXT("ComponentBoundEvent dry-run requires 'component_name' and 'delegate_property_name'"));
+		}
+
+		FObjectProperty* CompProp = MonolithBlueprintInternal::FindComponentProperty(BP, FName(*CompNameStr));
+		if (!CompProp)
+		{
+			return FMonolithActionResult::Error(FString::Printf(
+				TEXT("Component variable '%s' not found on Blueprint '%s' (must be a named subobject on the BP — SCS component for Actor BPs, named widget for UMG BPs)"),
+				*CompNameStr, *BP->GetName()));
+		}
+
+		FMulticastDelegateProperty* DelegateProp = MonolithBlueprintInternal::FindMulticastDelegateProperty(
+			CompProp->PropertyClass, FName(*DelegateNameStr));
+		if (!DelegateProp)
+		{
+			return FMonolithActionResult::Error(FString::Printf(
+				TEXT("BlueprintAssignable multicast delegate '%s' not found"), *DelegateNameStr));
+		}
+
+		UK2Node_ComponentBoundEvent* BoundNode = NewObject<UK2Node_ComponentBoundEvent>(TempGraph);
+		BoundNode->InitializeComponentBoundEventParams(CompProp, DelegateProp);
+		BoundNode->AllocateDefaultPins();
+		Node = BoundNode;
+	}
+	else if (NodeType == TEXT("AddDelegate") ||
+	         NodeType == TEXT("RemoveDelegate") ||
+	         NodeType == TEXT("ClearDelegate") ||
+	         NodeType == TEXT("CallDelegate"))
+	{
+		// Self-context fallback: if target_class is empty, try to resolve the BP
+		// from asset_path so the helper can use BP->GeneratedClass as the owner.
+		// If both target_class and asset_path are missing, the helper reports a
+		// clear error including the node-type label.
+		UClass* SelfContextClass = nullptr;
+		FString TargetClassName = Params->GetStringField(TEXT("target_class"));
+		if (TargetClassName.IsEmpty())
+		{
+			FString AssetPath;
+			if (UBlueprint* BP = MonolithBlueprintInternal::LoadBlueprintFromParams(Params, AssetPath))
+			{
+				SelfContextClass = BP->GeneratedClass;
+			}
+		}
+
+		UClass* OwnerClass = nullptr;
+		FMulticastDelegateProperty* DelegateProp = nullptr;
+		bool bSelfContext = false;
+		FMonolithActionResult Resolved = MonolithBlueprintInternal::ResolveDelegateOwnerAndProperty(
+			Params, SelfContextClass, *NodeType,
+			OwnerClass, DelegateProp, bSelfContext);
+		if (!Resolved.bSuccess) return Resolved;
+
+		// Delegate-node pins are not built from DelegateProp directly: AllocateDefaultPins
+		// RE-resolves the member reference against the node's owning Blueprint class
+		// (UK2Node::GetBlueprintClassFromNode). Against the dummy Actor TempBP the
+		// self-context lookup finds no such delegate, so the node silently allocates
+		// only its base pins (execute/then/self) — every signature parameter is dropped
+		// and self types as plain Actor. Point the transient BP at the real owner so
+		// the dry-run resolves the same signature a real add_node would; prefer the
+		// owner's skeleton class so just-edited signature params are visible before
+		// a full compile, matching in-graph node behavior.
+		TempBP->ParentClass = OwnerClass;
+		TempBP->GeneratedClass = OwnerClass;
+		TempBP->SkeletonGeneratedClass = OwnerClass;
+		if (UBlueprint* OwnerBP = Cast<UBlueprint>(OwnerClass->ClassGeneratedBy))
+		{
+			if (OwnerBP->SkeletonGeneratedClass)
+			{
+				TempBP->SkeletonGeneratedClass = OwnerBP->SkeletonGeneratedClass;
+			}
+		}
+
+		if (NodeType == TEXT("AddDelegate"))
+		{
+			UK2Node_AddDelegate* N = NewObject<UK2Node_AddDelegate>(TempGraph);
+			N->SetFromProperty(DelegateProp, bSelfContext, DelegateProp->GetOwnerClass());
+			N->AllocateDefaultPins();
+			Node = N;
+		}
+		else if (NodeType == TEXT("RemoveDelegate"))
+		{
+			UK2Node_RemoveDelegate* N = NewObject<UK2Node_RemoveDelegate>(TempGraph);
+			N->SetFromProperty(DelegateProp, bSelfContext, DelegateProp->GetOwnerClass());
+			N->AllocateDefaultPins();
+			Node = N;
+		}
+		else if (NodeType == TEXT("ClearDelegate"))
+		{
+			UK2Node_ClearDelegate* N = NewObject<UK2Node_ClearDelegate>(TempGraph);
+			N->SetFromProperty(DelegateProp, bSelfContext, DelegateProp->GetOwnerClass());
+			N->AllocateDefaultPins();
+			Node = N;
+		}
+		else // CallDelegate
+		{
+			UK2Node_CallDelegate* N = NewObject<UK2Node_CallDelegate>(TempGraph);
+			N->SetFromProperty(DelegateProp, bSelfContext, DelegateProp->GetOwnerClass());
+			N->AllocateDefaultPins();
+			Node = N;
+		}
+	}
 	else
 	{
 		// Generic fallback — try to find any UK2Node subclass
@@ -2005,12 +3012,13 @@ FMonolithActionResult FMonolithBlueprintNodeActions::HandleResolveNode(const TSh
 			UK2Node* GenericNode = NewObject<UK2Node>(TempGraph, NodeClass);
 			GenericNode->AllocateDefaultPins();
 			Node = GenericNode;
+			bGenericFallback = true;
 			Warnings.Add(TEXT("Resolved via generic K2Node fallback — pins may differ in actual Blueprint context"));
 		}
 		else
 		{
 			return FMonolithActionResult::Error(FString::Printf(
-				TEXT("Unsupported node_type for resolve_node: '%s'. Supported: CallFunction, VariableGet, VariableSet, Branch, CustomEvent, Sequence, Self, MacroInstance, Return, or any UK2Node_ class name"), *NodeType));
+				TEXT("Unsupported node_type for resolve_node: '%s'. Supported: CallFunction, VariableGet, VariableSet, Branch, CustomEvent, SwitchOnEnum, Sequence, Self, MacroInstance, Return, ComponentBoundEvent, AddDelegate, RemoveDelegate, ClearDelegate, CallDelegate, or any UK2Node_ class name"), *NodeType));
 		}
 	}
 
@@ -2069,7 +3077,12 @@ FMonolithActionResult FMonolithBlueprintNodeActions::HandleResolveNode(const TSh
 	{
 		Root->SetStringField(TEXT("resolved_function_class"), ResolvedClass);
 	}
-	Root->SetStringField(TEXT("node_title"), Node->GetNodeTitle(ENodeTitleType::FullTitle).ToString());
+	// Generic-fallback nodes are unconfigured; some legacy node classes crash in
+	// GetNodeTitle() on unconfigured state (UK2Node_SpawnActor null-derefs its
+	// Blueprint pin's DefaultObject). Report the class name for those instead.
+	Root->SetStringField(TEXT("node_title"), bGenericFallback
+		? Node->GetClass()->GetName()
+		: Node->GetNodeTitle(ENodeTitleType::FullTitle).ToString());
 	Root->SetArrayField(TEXT("pins"), PinsArr);
 	Root->SetNumberField(TEXT("pin_count"), PinsArr.Num());
 
@@ -2565,6 +3578,7 @@ FMonolithActionResult FMonolithBlueprintNodeActions::HandleAddTimeline(const TSh
 	// Step 5: Add to graph and allocate pins
 	Graph->AddNode(TimelineNode, /*bUserAction=*/true, /*bSelectNewNode=*/false);
 	TimelineNode->AllocateDefaultPins();
+	TimelineNode->CreateNewGuid(); // Gap #15: NodeGuid (distinct from TimelineGuid) for deterministic cooking
 
 	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(BP);
 
@@ -2701,6 +3715,32 @@ FMonolithActionResult FMonolithBlueprintNodeActions::HandleAddEventNode(const TS
 		}
 	}
 
+	// Fallback: when the alias resolved to a name the parent chain doesn't
+	// declare (e.g. "Tick" -> "ReceiveTick" against UUserWidget, which declares
+	// "Tick" not "ReceiveTick"), retry with the original un-aliased EventName.
+	// Without this, callers typing AActor-style names on a non-AActor parent
+	// silently fall through to K2Node_CustomEvent and never bind to the
+	// inherited override — runtime is silent.
+	if (!EventFunc && ResolvedEventName != EventName && ParentClass)
+	{
+		FName OriginalFName(*EventName);
+		for (UClass* TestClass = ParentClass; TestClass; TestClass = TestClass->GetSuperClass())
+		{
+			UFunction* TestFunc = TestClass->FindFunctionByName(OriginalFName, EIncludeSuperFlag::ExcludeSuper);
+			if (TestFunc)
+			{
+				DeclaringClass = TestClass;
+				EventFunc = TestFunc;
+				// Realign both forms of the name — the override-uniqueness check uses
+				// EventFName, SetExternalMember below uses EventFName, and the response
+				// telemetry uses ResolvedEventName.
+				ResolvedEventName = EventName;
+				EventFName = OriginalFName;
+				// Keep walking up — match the resolved-name walk's topmost-declarer contract
+			}
+		}
+	}
+
 	// If not found in parent chain, search implemented interfaces
 	if (!EventFunc)
 	{
@@ -2813,6 +3853,7 @@ FMonolithActionResult FMonolithBlueprintNodeActions::HandleAddEventNode(const TS
 		EventNode->NodePosY = PosY;
 		Graph->AddNode(EventNode, /*bUserAction=*/true, /*bSelectNewNode=*/false);
 		EventNode->AllocateDefaultPins();
+		EventNode->CreateNewGuid(); // Gap #15: valid NodeGuid for deterministic cooking
 
 		FBlueprintEditorUtils::MarkBlueprintAsModified(BP);
 
@@ -2839,6 +3880,7 @@ FMonolithActionResult FMonolithBlueprintNodeActions::HandleAddEventNode(const TS
 		EventNode->NodePosY = PosY;
 		Graph->AddNode(EventNode, /*bUserAction=*/true, /*bSelectNewNode=*/false);
 		EventNode->AllocateDefaultPins();
+		EventNode->CreateNewGuid(); // Gap #15: valid NodeGuid for deterministic cooking
 
 		// RPC / Multicast replication flags (Phase 5A)
 		bool bNetFlagsChanged = false;
@@ -3002,6 +4044,7 @@ FMonolithActionResult FMonolithBlueprintNodeActions::HandleAddCommentNode(const 
 	}
 
 	Graph->AddNode(CommentNode, /*bUserAction=*/true, /*bSelectNewNode=*/false);
+	CommentNode->CreateNewGuid(); // Gap #15: valid NodeGuid for deterministic cooking
 
 	FBlueprintEditorUtils::MarkBlueprintAsModified(BP);
 
@@ -3163,6 +4206,7 @@ FMonolithActionResult FMonolithBlueprintNodeActions::HandlePromotePinToVariable(
 		GetNode->NodePosY = VarNodePosY;
 		Graph->AddNode(GetNode, /*bUserAction=*/true, /*bSelectNewNode=*/false);
 		GetNode->AllocateDefaultPins();
+		GetNode->CreateNewGuid(); // Gap #15: valid NodeGuid for deterministic cooking
 		VarNode = GetNode;
 
 		// Rewire: connect the VariableGet's output to each of the original pin's consumers
@@ -3209,6 +4253,7 @@ FMonolithActionResult FMonolithBlueprintNodeActions::HandlePromotePinToVariable(
 		SetNode->NodePosY = VarNodePosY;
 		Graph->AddNode(SetNode, /*bUserAction=*/true, /*bSelectNewNode=*/false);
 		SetNode->AllocateDefaultPins();
+		SetNode->CreateNewGuid(); // Gap #15: valid NodeGuid for deterministic cooking
 		VarNode = SetNode;
 
 		// Find the input data pin on the VariableSet node (the value pin, not exec)
@@ -3269,7 +4314,7 @@ FMonolithActionResult FMonolithBlueprintNodeActions::HandlePromotePinToVariable(
 //  get_timeline_data  (Phase 3A)
 // ============================================================
 
-static FString InterpModeToString(ERichCurveInterpMode Mode)
+static FString NodeInterpModeToString(ERichCurveInterpMode Mode)
 {
 	switch (Mode)
 	{
@@ -3298,7 +4343,7 @@ static TSharedPtr<FJsonObject> SerializeRichCurveKeys(const FRichCurve& Curve)
 		TSharedPtr<FJsonObject> KeyObj = MakeShared<FJsonObject>();
 		KeyObj->SetNumberField(TEXT("time"), Key.Time);
 		KeyObj->SetNumberField(TEXT("value"), Key.Value);
-		KeyObj->SetStringField(TEXT("interp_mode"), InterpModeToString(Key.InterpMode));
+		KeyObj->SetStringField(TEXT("interp_mode"), NodeInterpModeToString(Key.InterpMode));
 		KeysArr.Add(MakeShared<FJsonValueObject>(KeyObj));
 	}
 
@@ -3540,9 +4585,13 @@ FMonolithActionResult FMonolithBlueprintNodeActions::HandleAddTimelineTrack(cons
 	Template->Modify();
 
 	FString CreatedType;
+	FTTTrackId NewTrackId;
 
 	if (TrackTypeStr.Equals(TEXT("float"), ESearchCase::IgnoreCase))
 	{
+		NewTrackId.TrackType = FTTTrackBase::TT_FloatInterp;
+		NewTrackId.TrackIndex = Template->FloatTracks.Num();
+
 		FTTFloatTrack NewTrack;
 		NewTrack.SetTrackName(TrackName, Template);
 		NewTrack.CurveFloat = NewObject<UCurveFloat>(OwnerClass, NAME_None, RF_Public);
@@ -3551,6 +4600,9 @@ FMonolithActionResult FMonolithBlueprintNodeActions::HandleAddTimelineTrack(cons
 	}
 	else if (TrackTypeStr.Equals(TEXT("vector"), ESearchCase::IgnoreCase))
 	{
+		NewTrackId.TrackType = FTTTrackBase::TT_VectorInterp;
+		NewTrackId.TrackIndex = Template->VectorTracks.Num();
+
 		FTTVectorTrack NewTrack;
 		NewTrack.SetTrackName(TrackName, Template);
 		NewTrack.CurveVector = NewObject<UCurveVector>(OwnerClass, NAME_None, RF_Public);
@@ -3559,6 +4611,9 @@ FMonolithActionResult FMonolithBlueprintNodeActions::HandleAddTimelineTrack(cons
 	}
 	else if (TrackTypeStr.Equals(TEXT("event"), ESearchCase::IgnoreCase))
 	{
+		NewTrackId.TrackType = FTTTrackBase::TT_Event;
+		NewTrackId.TrackIndex = Template->EventTracks.Num();
+
 		FTTEventTrack NewTrack;
 		NewTrack.SetTrackName(TrackName, Template);
 		NewTrack.CurveKeys = NewObject<UCurveFloat>(OwnerClass, NAME_None, RF_Public);
@@ -3568,6 +4623,9 @@ FMonolithActionResult FMonolithBlueprintNodeActions::HandleAddTimelineTrack(cons
 	}
 	else if (TrackTypeStr.Equals(TEXT("color"), ESearchCase::IgnoreCase))
 	{
+		NewTrackId.TrackType = FTTTrackBase::TT_LinearColorInterp;
+		NewTrackId.TrackIndex = Template->LinearColorTracks.Num();
+
 		FTTLinearColorTrack NewTrack;
 		NewTrack.SetTrackName(TrackName, Template);
 		NewTrack.CurveLinearColor = NewObject<UCurveLinearColor>(OwnerClass, NAME_None, RF_Public);
@@ -3580,12 +4638,40 @@ FMonolithActionResult FMonolithBlueprintNodeActions::HandleAddTimelineTrack(cons
 			TEXT("Unknown track_type '%s'. Must be: float, vector, event, or color"), *TrackTypeStr));
 	}
 
-	FBlueprintEditorUtils::MarkBlueprintAsModified(BP);
+	// K2Node_Timeline::AllocateDefaultPins creates track pins from the template's
+	// DISPLAY track list (GetNumDisplayTracks/GetDisplayTrackId), not the raw track
+	// arrays — a track that is never registered there produces no pin, ever.
+	// Mirrors STimelineEditor::CreateNewTrack.
+	Template->AddDisplayTrack(NewTrackId);
+
+	// The K2Node_Timeline in the event graph only surfaces the new track's output pin
+	// after ReconstructNode() — pins regenerate from the template's track arrays in
+	// AllocateDefaultPins. Without this the track data exists but the pin never appears,
+	// and connect_pins to it fails.
+	int32 NodesReconstructed = 0;
+	TArray<UEdGraph*> AllGraphs;
+	BP->GetAllGraphs(AllGraphs);
+	for (UEdGraph* G : AllGraphs)
+	{
+		if (!G) continue;
+		for (UEdGraphNode* GNode : G->Nodes)
+		{
+			UK2Node_Timeline* TLNode = Cast<UK2Node_Timeline>(GNode);
+			if (TLNode && TLNode->TimelineName.ToString() == TimelineName)
+			{
+				TLNode->ReconstructNode();
+				++NodesReconstructed;
+			}
+		}
+	}
+
+	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(BP);
 
 	TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
 	Root->SetStringField(TEXT("timeline_name"), TimelineName);
 	Root->SetStringField(TEXT("track_name"), TrackNameStr);
 	Root->SetStringField(TEXT("track_type"), CreatedType);
+	Root->SetNumberField(TEXT("nodes_reconstructed"), NodesReconstructed);
 	return FMonolithActionResult::Success(Root);
 }
 

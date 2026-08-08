@@ -14,4 +14,10 @@ public:
 	static FMonolithActionResult HandleCreateDataTable(const TSharedPtr<FJsonObject>& Params);
 	static FMonolithActionResult HandleAddDataTableRow(const TSharedPtr<FJsonObject>& Params);
 	static FMonolithActionResult HandleGetDataTableRows(const TSharedPtr<FJsonObject>& Params);
+
+	// Raw UObject asset creation (not Blueprint)
+	static FMonolithActionResult HandleCreateDataAsset(const TSharedPtr<FJsonObject>& Params);
+
+	// Create + populate a DataAsset in one call (create_data_asset body + reflection-walker fill).
+	static FMonolithActionResult HandleSeedDataAsset(const TSharedPtr<FJsonObject>& Params);
 };

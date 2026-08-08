@@ -23,15 +23,28 @@ public:
 
 	// --- MCP Server ---
 
+	/** Master enable for the Monolith MCP HTTP server. Set false to disable
+	 *  the localhost listener entirely (e.g. when working on an untrusted
+	 *  network and you don't need AI tooling for the session). UE's
+	 *  FHttpServerModule has no bind-address parameter, so the listener is
+	 *  reachable on all network interfaces — this flag is the user-facing
+	 *  kill-switch. Takes effect on next editor restart. (Issue #38) */
+	UPROPERTY(config, EditAnywhere, Category="MCP Server")
+	bool bMcpServerEnabled = true;
+
 	/** Port for the embedded MCP HTTP server */
 	UPROPERTY(config, EditAnywhere, Category="MCP Server", meta=(ClampMin="1024", ClampMax="65535"))
 	int32 ServerPort = 9316;
 
 	// --- Auto-Update ---
 
-	/** Check GitHub Releases for updates on editor startup */
+	/** Check GitHub Releases for updates on editor startup. Off by default
+	 *  (Issue #38) — auto-fetching prebuilt zips from GitHub without
+	 *  integrity verification or explicit user opt-in is supply-chain risk
+	 *  for a freshly-installed plugin. Users who want auto-update enable
+	 *  it explicitly here. */
 	UPROPERTY(config, EditAnywhere, Category="Auto-Update")
-	bool bAutoUpdateEnabled = true;
+	bool bAutoUpdateEnabled = false;
 
 	// --- Indexing ---
 
@@ -89,9 +102,18 @@ public:
 	UPROPERTY(config, EditAnywhere, Category="Indexing|Deep Indexers")
 	bool bIndexGAS = true;
 
+	/** Walk MetaSound graphs and index nodes/connections/parameters into the project index. Disable to skip MetaSound deep indexing if memory is tight. */
+	UPROPERTY(config, EditAnywhere, Category="Indexing|Deep Indexers", meta=(DisplayName="Index MetaSounds",
+		ToolTip="Walk MetaSound graphs and index nodes/connections/parameters into the project index. Disable to skip MetaSound deep indexing if memory is tight."))
+	bool bIndexMetaSounds = true;
+
 	/** Enable AI asset indexing (behavior trees, blackboards, state trees, EQS, smart objects) */
 	UPROPERTY(config, EditAnywhere, Category="Indexing|Deep Indexers")
 	bool bIndexAI = true;
+
+	/** Enable Level Sequence Director Blueprint indexing (director functions, variables, event-track bindings) */
+	UPROPERTY(config, EditAnywhere, Category="Indexing|Deep Indexers")
+	bool bIndexLevelSequences = true;
 
 	/** Enable dependency graph indexing */
 	UPROPERTY(config, EditAnywhere, Category="Indexing|Post-Pass Indexers")
@@ -128,6 +150,43 @@ public:
 	/** Index content from enabled marketplace plugins (installed via Fab/Epic launcher) */
 	UPROPERTY(config, EditAnywhere, Category="Indexing")
 	bool bIndexMarketplacePlugins = true;
+
+	// --- Indexing Performance ---
+
+	/** Memory budget for indexing in megabytes. 0 = auto-detect from installed RAM. Indexing will pause and run GC when this limit is exceeded. */
+	UPROPERTY(config, EditAnywhere, Category="Indexing|Performance", DisplayName="Memory Budget (MB)",
+		meta=(ClampMin="0", ClampMax="65536", ToolTip="0 = auto-detect tier based on installed RAM (64+ GB -> 32 GB, 32+ GB -> 16 GB, 16 GB -> 6 GB, <16 GB -> 3 GB). Set explicitly to override."))
+	int32 MemoryBudgetMB = 0;
+
+	/** Number of assets to process per batch during deep indexing. 0 = auto-detect from installed RAM. Lower values reduce memory spikes but increase indexing time. */
+	UPROPERTY(config, EditAnywhere, Category="Indexing|Performance", DisplayName="Deep Index Batch Size",
+		meta=(ClampMin="0", ClampMax="64", ToolTip="0 = auto-detect tier (32+ GB -> 8, 16 GB -> 4, <16 GB -> 2). Set explicitly to override. Lower = less memory, slower indexing."))
+	int32 DeepIndexBatchSize = 0;
+
+	/** Number of assets to process per batch for post-pass indexers (levels, meshes). 0 = auto-detect from installed RAM. These are memory-heavy so use smaller batches. */
+	UPROPERTY(config, EditAnywhere, Category="Indexing|Performance", DisplayName="Post-Pass Batch Size",
+		meta=(ClampMin="0", ClampMax="32", ToolTip="0 = auto-detect tier (32+ GB -> 4, 16 GB -> 2, <16 GB -> 1). Set explicitly to override. Lower for large assets."))
+	int32 PostPassBatchSize = 0;
+
+	/** Run garbage collection every N batches during indexing. Lower values keep memory lower but slow down indexing. */
+	UPROPERTY(config, EditAnywhere, Category="Indexing|Performance", DisplayName="GC Frequency (Batches)",
+		meta=(ClampMin="1", ClampMax="20", ToolTip="Run GC every N batches. 1 = every batch, higher = less frequent."))
+	int32 GCFrequencyBatches = 2;
+
+	/** Time to yield between batches when memory pressure is detected (seconds). Allows editor to remain responsive. */
+	UPROPERTY(config, EditAnywhere, Category="Indexing|Performance", DisplayName="Yield Time (seconds)",
+		meta=(ClampMin="0.0", ClampMax="1.0", ToolTip="Sleep time when throttling due to memory pressure."))
+	float YieldTimeSeconds = 0.1f;
+
+	/** Defer first-time indexing until explicitly triggered via console command. Useful for very large projects. */
+	UPROPERTY(config, EditAnywhere, Category="Indexing|Performance", DisplayName="Defer First-Time Index",
+		meta=(ToolTip="If true, first-time indexing won't run automatically. Use 'Monolith.StartIndex' console command to trigger."))
+	bool bDeferFirstTimeIndex = false;
+
+	/** Log memory statistics periodically during indexing. Off by default to keep shipped-project logs quiet — opt in when debugging indexer behavior. */
+	UPROPERTY(config, EditAnywhere, Category="Indexing|Performance", DisplayName="Log Memory Stats",
+		meta=(ToolTip="Log memory usage during indexing for debugging. Default off — enable when investigating memory pressure."))
+	bool bLogMemoryStats = false;
 
 	// --- Module Toggles ---
 
@@ -187,6 +246,21 @@ public:
 		meta=(DisplayName="Enable AI Module",
 			  ToolTip="Registers ai_query actions for AI asset manipulation (BT, BB, ST, EQS, SO, Navigation, Perception)."))
 	bool bEnableAI = true;
+
+	UPROPERTY(config, EditAnywhere, Category="Modules|Optional",
+		meta=(DisplayName="Enable External Inventory Module",
+			  ToolTip="Allows an external sibling plugin to register inventory_query actions."))
+	bool bEnableExternalInventoryModule = true;
+
+	UPROPERTY(config, EditAnywhere, Category="Modules|Optional",
+		meta=(DisplayName="Enable Audio Module",
+			  ToolTip="Registers audio_query actions for audio asset creation, inspection, batch management, Sound Cue graph building, and MetaSound graph building."))
+	bool bEnableAudio = true;
+
+	UPROPERTY(config, EditAnywhere, Category="Modules|Optional",
+		meta=(DisplayName="Enable Level Sequence Module",
+			  ToolTip="Registers level_sequence_query actions for Level Sequence Director Blueprint introspection (director functions, variables, event-track bindings to director functions, cross-sequence reverse lookup of function callers)."))
+	bool bEnableLevelSequence = true;
 
 	// --- Modules|Mesh ---
 

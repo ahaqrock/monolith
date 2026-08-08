@@ -1,4 +1,6 @@
 #include "MonolithGASInternal.h"
+#include "MonolithAssetUtils.h"
+#include "MonolithPackagePathValidator.h"
 #include "Engine/Blueprint.h"
 #include "Engine/BlueprintGeneratedClass.h"
 #include "Engine/Engine.h"
@@ -22,12 +24,14 @@ UBlueprint* LoadBlueprintFromParams(const TSharedPtr<FJsonObject>& Params, FStri
 		return nullptr;
 	}
 
-	// Try loading as Blueprint first
+	// Try loading as Blueprint first.
+	// `_C`-suffix paths are skipped because they refer to a generated class, not the
+	// UBlueprint asset — those go through LoadClass elsewhere. The non-`_C` branch
+	// uses the canonical 4-tier resolver (registry-first, class-mismatch-terminal).
 	FString FullPath = OutAssetPath;
 	if (!FullPath.EndsWith(TEXT("_C")))
 	{
-		UObject* Obj = StaticLoadObject(UBlueprint::StaticClass(), nullptr, *FullPath);
-		if (UBlueprint* BP = Cast<UBlueprint>(Obj))
+		if (UBlueprint* BP = Cast<UBlueprint>(FMonolithAssetUtils::LoadAssetByPath(UBlueprint::StaticClass(), FullPath)))
 		{
 			return BP;
 		}
@@ -39,7 +43,7 @@ UBlueprint* LoadBlueprintFromParams(const TSharedPtr<FJsonObject>& Params, FStri
 
 UObject* LoadAssetFromPath(const FString& AssetPath, FString& OutError)
 {
-	UObject* Obj = StaticLoadObject(UObject::StaticClass(), nullptr, *AssetPath);
+	UObject* Obj = FMonolithAssetUtils::LoadAssetByPath(UObject::StaticClass(), AssetPath);
 	if (!Obj)
 	{
 		OutError = FString::Printf(TEXT("Asset not found: %s"), *AssetPath);
@@ -57,6 +61,28 @@ UPackage* GetOrCreatePackage(const FString& SavePath, FString& OutError)
 	else if (!PackageName.StartsWith(TEXT("/")))
 	{
 		PackageName = TEXT("/Game/") + PackageName;
+	}
+
+	// Defensive: reject malformed paths (e.g. "//Game/...") before CreatePackage asserts and kills the editor.
+	FString NormalizedName;
+	if (const FString ValidationError = MonolithCore::ValidatePackagePath(PackageName, NormalizedName); !ValidationError.IsEmpty())
+	{
+		UE_LOG(LogMonolithGAS, Warning, TEXT("GetOrCreatePackage rejected path: %s"), *ValidationError);
+		OutError = ValidationError;
+		return nullptr;
+	}
+
+	// Every caller derives its asset name from its OWN copy of SavePath before calling
+	// in here, so silently accepting the object-path form would create the package at
+	// the stripped path while the object kept the name "Foo.Foo". Reject instead, with
+	// the corrected path in the message.
+	if (NormalizedName != PackageName)
+	{
+		OutError = FString::Printf(
+			TEXT("Pass the package path, not the object path: use '%s' instead of '%s'"),
+			*NormalizedName, *PackageName);
+		UE_LOG(LogMonolithGAS, Warning, TEXT("GetOrCreatePackage rejected path: %s"), *OutError);
+		return nullptr;
 	}
 
 	UPackage* Package = CreatePackage(*PackageName);
@@ -83,7 +109,8 @@ FGameplayTag StringToTag(const FString& TagString)
 	return FGameplayTag::RequestGameplayTag(FName(*TagString), false);
 }
 
-FGameplayTagContainer ParseTagContainer(const TSharedPtr<FJsonObject>& Params, const FString& FieldName)
+FGameplayTagContainer ParseTagContainer(const TSharedPtr<FJsonObject>& Params, const FString& FieldName,
+	TArray<FString>& OutSkipped)
 {
 	FGameplayTagContainer Container;
 	const TArray<TSharedPtr<FJsonValue>>* TagArray;
@@ -99,10 +126,23 @@ FGameplayTagContainer ParseTagContainer(const TSharedPtr<FJsonObject>& Params, c
 				{
 					Container.AddTag(Tag);
 				}
+				else
+				{
+					// F.7b — surface unregistered tag strings to caller via OutSkipped (was: silent drop).
+					UE_LOG(LogMonolithGAS, Warning, TEXT("Gameplay tag not found: '%s' (field=%s)"), *TagStr, *FieldName);
+					OutSkipped.Add(TagStr);
+				}
 			}
 		}
 	}
 	return Container;
+}
+
+FGameplayTagContainer ParseTagContainer(const TSharedPtr<FJsonObject>& Params, const FString& FieldName)
+{
+	// Backwards-compat one-arg overload — delegates to the skipped-aware version and discards OutSkipped.
+	TArray<FString> Discarded;
+	return ParseTagContainer(Params, FieldName, Discarded);
 }
 
 TSharedPtr<FJsonValue> TagContainerToJson(const FGameplayTagContainer& Container)

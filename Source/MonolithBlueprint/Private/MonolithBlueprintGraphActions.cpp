@@ -1,6 +1,7 @@
 #include "MonolithBlueprintGraphActions.h"
 #include "MonolithBlueprintInternal.h"
 #include "MonolithJsonUtils.h"
+#include "MonolithPinTypeGrammar.h"
 #include "MonolithParamSchema.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "BlueprintEditorLibrary.h"
@@ -9,6 +10,7 @@
 #include "K2Node_Event.h"
 #include "K2Node_CreateDelegate.h"
 #include "EdGraphSchema_K2.h"
+#include "UObject/UObjectIterator.h"
 
 // --- Registration ---
 
@@ -18,8 +20,8 @@ void FMonolithBlueprintGraphActions::RegisterActions(FMonolithToolRegistry& Regi
 		TEXT("Add a new function graph to a Blueprint"),
 		FMonolithActionHandler::CreateStatic(&HandleAddFunction),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blueprint asset path"))
-			.Required(TEXT("name"), TEXT("string"), TEXT("Function name"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path"))
+			.Required(TEXT("name"), TEXT("string"), TEXT("Function name"), {TEXT("function_name")})
 			.Optional(TEXT("is_pure"), TEXT("bool"), TEXT("Mark as pure (no exec pins)"), TEXT("false"))
 			.Optional(TEXT("is_const"), TEXT("bool"), TEXT("Mark as const"), TEXT("false"))
 			.Optional(TEXT("is_static"), TEXT("bool"), TEXT("Mark as static"), TEXT("false"))
@@ -31,11 +33,28 @@ void FMonolithBlueprintGraphActions::RegisterActions(FMonolithToolRegistry& Regi
 			.Optional(TEXT("reliable"), TEXT("bool"), TEXT("Use reliable replication (default: false)"))
 			.Build());
 
+	Registry.RegisterAction(TEXT("blueprint"), TEXT("set_function_thread_safe"),
+		TEXT("Set (or clear) the 'Thread Safe' flag on an existing Blueprint function graph. Sets FKismetUserDeclaredFunctionMetadata::bThreadSafe on the function's entry node and recompiles. Required for functions called from BlueprintThreadSafeUpdateAnimation. Searches function graphs (including AnimBP function graphs)."),
+		FMonolithActionHandler::CreateStatic(&HandleSetFunctionThreadSafe),
+		FParamSchemaBuilder()
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path"))
+			.Required(TEXT("function_name"), TEXT("string"), TEXT("Function graph name"), {TEXT("name")})
+			.Optional(TEXT("thread_safe"), TEXT("bool"), TEXT("Set the Thread Safe flag (true) or clear it (false)"), TEXT("true"))
+			.Build());
+
+	Registry.RegisterAction(TEXT("blueprint"), TEXT("override_parent_function"),
+		TEXT("Author a Blueprint override of an overridable parent function (BlueprintImplementableEvent / BlueprintNativeEvent), including those that RETURN a value (e.g. UCommonActivatableWidget::BP_GetDesiredFocusTarget -> UWidget*). add_function cannot do this and the event-node form has no ReturnValue pin. Declaring class is resolved generically by name. Returns graph_name, entry_node_id, return_pin_id/name, override_class, has_return_value."),
+		FMonolithActionHandler::CreateStatic(&HandleOverrideParentFunction),
+		FParamSchemaBuilder()
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path"))
+			.Required(TEXT("parent_function_name"), TEXT("string"), TEXT("Name of the overridable parent function"))
+			.Build());
+
 	Registry.RegisterAction(TEXT("blueprint"), TEXT("remove_function"),
 		TEXT("Remove a function graph from a Blueprint by name"),
 		FMonolithActionHandler::CreateStatic(&HandleRemoveFunction),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path"))
 			.Required(TEXT("name"), TEXT("string"), TEXT("Function name to remove"))
 			.Build());
 
@@ -43,7 +62,7 @@ void FMonolithBlueprintGraphActions::RegisterActions(FMonolithToolRegistry& Regi
 		TEXT("Rename an existing function graph in a Blueprint"),
 		FMonolithActionHandler::CreateStatic(&HandleRenameFunction),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path"))
 			.Required(TEXT("old_name"), TEXT("string"), TEXT("Current function name"))
 			.Required(TEXT("new_name"), TEXT("string"), TEXT("New function name"))
 			.Build());
@@ -52,7 +71,7 @@ void FMonolithBlueprintGraphActions::RegisterActions(FMonolithToolRegistry& Regi
 		TEXT("Add a new macro graph to a Blueprint"),
 		FMonolithActionHandler::CreateStatic(&HandleAddMacro),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path"))
 			.Required(TEXT("name"), TEXT("string"), TEXT("Macro name"))
 			.Build());
 
@@ -60,7 +79,7 @@ void FMonolithBlueprintGraphActions::RegisterActions(FMonolithToolRegistry& Regi
 		TEXT("Remove a macro graph from a Blueprint by name"),
 		FMonolithActionHandler::CreateStatic(&HandleRemoveMacro),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path"))
 			.Required(TEXT("macro_name"), TEXT("string"), TEXT("Macro name to remove"))
 			.Build());
 
@@ -68,7 +87,7 @@ void FMonolithBlueprintGraphActions::RegisterActions(FMonolithToolRegistry& Regi
 		TEXT("Rename an existing macro graph in a Blueprint"),
 		FMonolithActionHandler::CreateStatic(&HandleRenameMacro),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path"))
 			.Required(TEXT("old_name"), TEXT("string"), TEXT("Current macro name"))
 			.Required(TEXT("new_name"), TEXT("string"), TEXT("New macro name"))
 			.Build());
@@ -77,7 +96,7 @@ void FMonolithBlueprintGraphActions::RegisterActions(FMonolithToolRegistry& Regi
 		TEXT("Add a new event dispatcher (multicast delegate) to a Blueprint"),
 		FMonolithActionHandler::CreateStatic(&HandleAddEventDispatcher),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path"))
 			.Required(TEXT("name"), TEXT("string"), TEXT("Event dispatcher name"))
 			.Build());
 
@@ -85,7 +104,7 @@ void FMonolithBlueprintGraphActions::RegisterActions(FMonolithToolRegistry& Regi
 		TEXT("Add input/output parameters to a Blueprint function"),
 		FMonolithActionHandler::CreateStatic(&HandleSetFunctionParams),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path"))
 			.Required(TEXT("function_name"), TEXT("string"), TEXT("Function graph name"))
 			.Optional(TEXT("inputs"), TEXT("array"), TEXT("Array of {name, type} objects for inputs"))
 			.Optional(TEXT("outputs"), TEXT("array"), TEXT("Array of {name, type} objects for outputs"))
@@ -95,7 +114,7 @@ void FMonolithBlueprintGraphActions::RegisterActions(FMonolithToolRegistry& Regi
 		TEXT("Add an interface to a Blueprint's implemented interface list"),
 		FMonolithActionHandler::CreateStatic(&HandleImplementInterface),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path"))
 			.Required(TEXT("interface_class"), TEXT("string"), TEXT("Interface class name (e.g. IMyInterface)"))
 			.Build());
 
@@ -103,7 +122,7 @@ void FMonolithBlueprintGraphActions::RegisterActions(FMonolithToolRegistry& Regi
 		TEXT("Remove an interface from a Blueprint"),
 		FMonolithActionHandler::CreateStatic(&HandleRemoveInterface),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path"))
 			.Required(TEXT("interface_class"), TEXT("string"), TEXT("Interface class name to remove"))
 			.Optional(TEXT("preserve_functions"), TEXT("bool"), TEXT("Keep stub functions after removal"), TEXT("false"))
 			.Build());
@@ -112,7 +131,7 @@ void FMonolithBlueprintGraphActions::RegisterActions(FMonolithToolRegistry& Regi
 		TEXT("Change the parent class of a Blueprint"),
 		FMonolithActionHandler::CreateStatic(&HandleReparentBlueprint),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path"))
 			.Required(TEXT("new_parent_class"), TEXT("string"), TEXT("New parent class name"))
 			.Build());
 
@@ -122,7 +141,7 @@ void FMonolithBlueprintGraphActions::RegisterActions(FMonolithToolRegistry& Regi
 		TEXT("Remove an event dispatcher (multicast delegate) from a Blueprint. Warns if any graph nodes still reference it."),
 		FMonolithActionHandler::CreateStatic(&HandleRemoveEventDispatcher),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"),      TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"),      TEXT("Blueprint asset path"))
 			.Required(TEXT("dispatcher_name"), TEXT("string"), TEXT("Event dispatcher name (without _Signature suffix)"))
 			.Build());
 
@@ -130,7 +149,7 @@ void FMonolithBlueprintGraphActions::RegisterActions(FMonolithToolRegistry& Regi
 		TEXT("Set (replace) the signature parameters on an event dispatcher. Existing params are cleared and replaced with the new list."),
 		FMonolithActionHandler::CreateStatic(&HandleSetEventDispatcherParams),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"),      TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"),      TEXT("Blueprint asset path"))
 			.Required(TEXT("dispatcher_name"), TEXT("string"), TEXT("Event dispatcher name (without _Signature suffix)"))
 			.Required(TEXT("params"),          TEXT("array"),  TEXT("Array of {name, type} objects for the new signature"))
 			.Build());
@@ -141,7 +160,7 @@ void FMonolithBlueprintGraphActions::RegisterActions(FMonolithToolRegistry& Regi
 		TEXT("Add an interface to a Blueprint AND create all stub function graphs in one call. Returns the interface name and list of created graphs. Much more useful than implement_interface alone — this one actually wires up the stubs."),
 		FMonolithActionHandler::CreateStatic(&HandleScaffoldInterfaceImplementation),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"),       TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"),       TEXT("Blueprint asset path"))
 			.Required(TEXT("interface_class"),   TEXT("string"), TEXT("Interface class name (e.g. BPI_Interactable or IBpi_Interactable)"))
 			.Build());
 }
@@ -261,6 +280,118 @@ FMonolithActionResult FMonolithBlueprintGraphActions::HandleAddFunction(const TS
 	return FMonolithActionResult::Success(Root);
 }
 
+// --- override_parent_function (gap #6) ---
+// Authors a Blueprint override of a parent BlueprintImplementableEvent / BlueprintNativeEvent
+// that RETURNS a value (e.g. UCommonActivatableWidget::BP_GetDesiredFocusTarget -> UWidget*).
+// add_function can't do this (it makes a fresh graph, ignoring the parent signature) and the
+// event-node form has no ReturnValue pin by design. Engine-generic: the declaring class is
+// resolved by name via GetOverrideFunctionClass — nothing hardcoded.
+
+FMonolithActionResult FMonolithBlueprintGraphActions::HandleOverrideParentFunction(const TSharedPtr<FJsonObject>& Params)
+{
+	FString AssetPath;
+	UBlueprint* BP = MonolithBlueprintInternal::LoadBlueprintFromParams(Params, AssetPath);
+	if (!BP)
+	{
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Blueprint not found: %s"), *AssetPath));
+	}
+
+	FString ParentFuncName = Params->GetStringField(TEXT("parent_function_name"));
+	if (ParentFuncName.IsEmpty())
+	{
+		return FMonolithActionResult::Error(TEXT("Missing required parameter: parent_function_name"));
+	}
+
+	// Resolve the parent class that DECLARES this overridable function.
+	// Mirrors engine BlueprintEditor.cpp:6857-6870 / DataprepEditorUtils.cpp:211.
+	UFunction* OverrideFunc = nullptr;
+	UClass* const OverrideFuncClass =
+		FBlueprintEditorUtils::GetOverrideFunctionClass(BP, FName(*ParentFuncName), &OverrideFunc);
+
+	if (!OverrideFuncClass || !OverrideFunc)
+	{
+		return FMonolithActionResult::Error(FString::Printf(
+			TEXT("'%s' is not an overridable function on the parent of %s (not found, or not a BlueprintImplementableEvent / BlueprintNativeEvent)."),
+			*ParentFuncName, *BP->GetName()));
+	}
+
+	// Reject if an override graph with this name already exists.
+	for (const UEdGraph* Existing : BP->FunctionGraphs)
+	{
+		if (Existing && Existing->GetName() == ParentFuncName)
+		{
+			return FMonolithActionResult::Error(FString::Printf(
+				TEXT("Override function graph already exists: %s"), *ParentFuncName));
+		}
+	}
+
+	UEdGraph* NewGraph = FBlueprintEditorUtils::CreateNewGraph(
+		BP, FName(*ParentFuncName), UEdGraph::StaticClass(), UEdGraphSchema_K2::StaticClass());
+	if (!NewGraph)
+	{
+		return FMonolithActionResult::Error(FString::Printf(
+			TEXT("Failed to create override graph: %s"), *ParentFuncName));
+	}
+
+	// Override authoring uses the <UClass> template + the declaring class with
+	// bIsUserCreated=false. (The <UFunction> overload is copy-signature, NOT override —
+	// the gaps-doc had this backwards.) The entry/result nodes inherit the parent signature,
+	// so a value-returning override gets its ReturnValue pin.
+	FBlueprintEditorUtils::AddFunctionGraph<UClass>(BP, NewGraph, /*bIsUserCreated=*/false, OverrideFuncClass);
+
+	UK2Node_FunctionEntry* EntryNode = nullptr;
+	UK2Node_FunctionResult* ResultNode = nullptr;
+	for (UEdGraphNode* Node : NewGraph->Nodes)
+	{
+		if (!EntryNode)  EntryNode  = Cast<UK2Node_FunctionEntry>(Node);
+		if (!ResultNode) ResultNode = Cast<UK2Node_FunctionResult>(Node);
+	}
+
+	// Locate the ReturnValue pin on the result node (the whole point of #6 vs the event form).
+	FString ReturnPinId;
+	FString ReturnPinName;
+	if (ResultNode)
+	{
+		UEdGraphPin* ReturnPin = nullptr;
+		for (UEdGraphPin* Pin : ResultNode->Pins)
+		{
+			if (Pin && Pin->Direction == EGPD_Input && Pin->PinName == UEdGraphSchema_K2::PN_ReturnValue)
+			{
+				ReturnPin = Pin;
+				break;
+			}
+		}
+		// Fall back to the first non-exec input if the return isn't literally named ReturnValue.
+		if (!ReturnPin)
+		{
+			for (UEdGraphPin* Pin : ResultNode->Pins)
+			{
+				if (Pin && Pin->Direction == EGPD_Input && Pin->PinType.PinCategory != UEdGraphSchema_K2::PC_Exec)
+				{
+					ReturnPin = Pin;
+					break;
+				}
+			}
+		}
+		if (ReturnPin)
+		{
+			ReturnPinId = ReturnPin->PinId.ToString();
+			ReturnPinName = ReturnPin->PinName.ToString();
+		}
+	}
+
+	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(BP);
+
+	TSharedPtr<FJsonObject> Root = MakeShared<FJsonObject>();
+	Root->SetStringField(TEXT("graph_name"), NewGraph->GetName());
+	Root->SetStringField(TEXT("entry_node_id"), EntryNode ? EntryNode->GetName() : FString());
+	Root->SetStringField(TEXT("return_pin_id"), ReturnPinId);
+	Root->SetStringField(TEXT("return_pin_name"), ReturnPinName);
+	Root->SetStringField(TEXT("override_class"), OverrideFuncClass->GetName());
+	Root->SetBoolField(TEXT("has_return_value"), !ReturnPinId.IsEmpty());
+	return FMonolithActionResult::Success(Root);
+}
+
 // --- remove_function ---
 
 FMonolithActionResult FMonolithBlueprintGraphActions::HandleRemoveFunction(const TSharedPtr<FJsonObject>& Params)
@@ -298,6 +429,76 @@ FMonolithActionResult FMonolithBlueprintGraphActions::HandleRemoveFunction(const
 
 	TSharedPtr<FJsonObject> Root = MakeShared<FJsonObject>();
 	Root->SetStringField(TEXT("removed_function"), FuncName);
+	return FMonolithActionResult::Success(Root);
+}
+
+// --- set_function_thread_safe ---
+// Sets/clears FKismetUserDeclaredFunctionMetadata::bThreadSafe on a function graph's entry node.
+// The BP compiler turns bThreadSafe into the BlueprintThreadSafe function metadata, i.e. it ticks
+// the "Thread Safe" checkbox programmatically. Mirrors HandleRemoveFunction's graph search and
+// HandleAddFunction's entry-node-find pattern. Function graphs only (AnimBP function graphs also
+// live in BP->FunctionGraphs).
+
+FMonolithActionResult FMonolithBlueprintGraphActions::HandleSetFunctionThreadSafe(const TSharedPtr<FJsonObject>& Params)
+{
+	FString AssetPath;
+	UBlueprint* BP = MonolithBlueprintInternal::LoadBlueprintFromParams(Params, AssetPath);
+	if (!BP)
+	{
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Blueprint not found: %s"), *AssetPath));
+	}
+
+	FString FuncName;
+	if (!Params->TryGetStringField(TEXT("function_name"), FuncName) || FuncName.IsEmpty())
+	{
+		Params->TryGetStringField(TEXT("name"), FuncName);
+	}
+	if (FuncName.IsEmpty())
+	{
+		return FMonolithActionResult::Error(TEXT("Missing required parameter: function_name"));
+	}
+
+	bool bThreadSafe = true;
+	Params->TryGetBoolField(TEXT("thread_safe"), bThreadSafe);
+
+	// Function graphs only (covers AnimBP function graphs, which also live here).
+	UEdGraph* Graph = nullptr;
+	for (UEdGraph* G : BP->FunctionGraphs)
+	{
+		if (G && G->GetName() == FuncName)
+		{
+			Graph = G;
+			break;
+		}
+	}
+
+	if (!Graph)
+	{
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Function not found: %s"), *FuncName));
+	}
+
+	// Find the entry node (mirror HandleAddFunction).
+	UK2Node_FunctionEntry* EntryNode = nullptr;
+	for (UEdGraphNode* Node : Graph->Nodes)
+	{
+		EntryNode = Cast<UK2Node_FunctionEntry>(Node);
+		if (EntryNode) break;
+	}
+
+	if (!EntryNode)
+	{
+		return FMonolithActionResult::Error(FString::Printf(
+			TEXT("No function entry node found in graph: %s"), *FuncName));
+	}
+
+	EntryNode->Modify();
+	EntryNode->MetaData.bThreadSafe = bThreadSafe;
+
+	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(BP);
+
+	TSharedPtr<FJsonObject> Root = MakeShared<FJsonObject>();
+	Root->SetStringField(TEXT("function_name"), FuncName);
+	Root->SetBoolField(TEXT("thread_safe"), EntryNode->MetaData.bThreadSafe);
 	return FMonolithActionResult::Success(Root);
 }
 
@@ -527,15 +728,26 @@ FMonolithActionResult FMonolithBlueprintGraphActions::HandleAddEventDispatcher(c
 		}
 	}
 
+	// The multicast delegate member variable is what the Blueprint compiler turns into the
+	// FMulticastDelegateProperty on the generated class — without it the dispatcher exists only
+	// as a signature graph and CallDelegate/AddDelegate can never bind it. Mirrors
+	// FBlueprintEditor::OnAddNewDelegate (variable first, graph second, rollback on failure).
+	FEdGraphPinType DelegateType;
+	DelegateType.PinCategory = UEdGraphSchema_K2::PC_MCDelegate;
+	if (!FBlueprintEditorUtils::AddMemberVariable(BP, UniqueName, DelegateType))
+	{
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to add delegate member variable: %s"), *DispatcherName));
+	}
+
 	UEdGraph* NewGraph = FBlueprintEditorUtils::CreateNewGraph(
 		BP, UniqueName, UEdGraph::StaticClass(), UEdGraphSchema_K2::StaticClass());
 
 	if (!NewGraph)
 	{
+		FBlueprintEditorUtils::RemoveMemberVariable(BP, UniqueName);
 		return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to create delegate signature graph: %s"), *DispatcherName));
 	}
 
-	BP->DelegateSignatureGraphs.Add(NewGraph);
 	NewGraph->bEditable = false;
 
 	const UEdGraphSchema_K2* K2Schema = GetDefault<UEdGraphSchema_K2>();
@@ -544,6 +756,7 @@ FMonolithActionResult FMonolithBlueprintGraphActions::HandleAddEventDispatcher(c
 	K2Schema->AddExtraFunctionFlags(NewGraph, (FUNC_BlueprintCallable | FUNC_BlueprintEvent | FUNC_Public));
 	K2Schema->MarkFunctionEntryAsEditable(NewGraph, true);
 
+	BP->DelegateSignatureGraphs.Add(NewGraph);
 	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(BP);
 
 	// Compute display name (strip _Signature if UE added it)
@@ -606,31 +819,65 @@ FMonolithActionResult FMonolithBlueprintGraphActions::HandleSetFunctionParams(co
 		return FMonolithActionResult::Error(FString::Printf(TEXT("No FunctionEntry node found in: %s"), *FuncName));
 	}
 
+	// Parse EVERY requested pin type BEFORE touching the graph. Strict parse — a
+	// typo'd type used to fall back to a silent bool pin — and a type error found
+	// mid-loop would otherwise leave the function with a partial pin set that a
+	// retry then duplicates.
+	auto ParsePinArray = [&Params](const TCHAR* FieldName, const TCHAR* Label,
+		TArray<TPair<FName, FEdGraphPinType>>& OutParsed, FString& OutError) -> bool
+	{
+		const TArray<TSharedPtr<FJsonValue>>* PinArray = nullptr;
+		if (!Params->TryGetArrayField(FieldName, PinArray) || !PinArray)
+		{
+			return true;
+		}
+
+		for (const TSharedPtr<FJsonValue>& PinVal : *PinArray)
+		{
+			const TSharedPtr<FJsonObject>* PinObj = nullptr;
+			if (!PinVal->TryGetObject(PinObj) || !PinObj) continue;
+
+			FString PinName, TypeStr;
+			(*PinObj)->TryGetStringField(TEXT("name"), PinName);
+			(*PinObj)->TryGetStringField(TEXT("type"), TypeStr);
+
+			if (PinName.IsEmpty() || TypeStr.IsEmpty()) continue;
+
+			FEdGraphPinType PinType;
+			FString TypeError;
+			if (!MonolithPinTypeGrammar::TryParsePinType(TypeStr, PinType, TypeError))
+			{
+				OutError = FString::Printf(TEXT("%s '%s' has an invalid type '%s': %s"),
+					Label, *PinName, *TypeStr, *TypeError);
+				return false;
+			}
+			OutParsed.Emplace(FName(*PinName), MoveTemp(PinType));
+		}
+		return true;
+	};
+
+	TArray<TPair<FName, FEdGraphPinType>> NewInputs;
+	TArray<TPair<FName, FEdGraphPinType>> NewOutputs;
+	FString ParseError;
+	if (!ParsePinArray(TEXT("inputs"), TEXT("Input"), NewInputs, ParseError) ||
+		!ParsePinArray(TEXT("outputs"), TEXT("Output"), NewOutputs, ParseError))
+	{
+		return FMonolithActionResult::Error(ParseError);
+	}
+
 	int32 InputsAdded = 0;
 	int32 OutputsAdded = 0;
 
 	// Process inputs — add as user-defined pins on the entry node
-	const TArray<TSharedPtr<FJsonValue>>* InputsArray = nullptr;
-	if (Params->TryGetArrayField(TEXT("inputs"), InputsArray) && InputsArray)
+	for (const TPair<FName, FEdGraphPinType>& Input : NewInputs)
 	{
-		for (const TSharedPtr<FJsonValue>& InputVal : *InputsArray)
-		{
-			const TSharedPtr<FJsonObject>* InputObj = nullptr;
-			if (!InputVal->TryGetObject(InputObj) || !InputObj) continue;
-
-			FString PinName, TypeStr;
-			(*InputObj)->TryGetStringField(TEXT("name"), PinName);
-			(*InputObj)->TryGetStringField(TEXT("type"), TypeStr);
-
-			if (PinName.IsEmpty() || TypeStr.IsEmpty()) continue;
-
-			FEdGraphPinType PinType = MonolithBlueprintInternal::ParsePinTypeFromString(TypeStr);
-			EntryNode->CreateUserDefinedPin(FName(*PinName), PinType, EGPD_Output);
-			++InputsAdded;
-		}
+		EntryNode->CreateUserDefinedPin(Input.Key, Input.Value, EGPD_Output);
+		++InputsAdded;
 	}
 
-	// Process outputs — add as user-defined pins on the result node
+	// Process outputs — add as user-defined pins on the result node.
+	// Keyed on the FIELD being present, not on NewOutputs being non-empty, so an
+	// empty "outputs" array still materialises the result node as it always did.
 	const TArray<TSharedPtr<FJsonValue>>* OutputsArray = nullptr;
 	if (Params->TryGetArrayField(TEXT("outputs"), OutputsArray) && OutputsArray)
 	{
@@ -644,19 +891,9 @@ FMonolithActionResult FMonolithBlueprintGraphActions::HandleSetFunctionParams(co
 			Creator.Finalize();
 		}
 
-		for (const TSharedPtr<FJsonValue>& OutputVal : *OutputsArray)
+		for (const TPair<FName, FEdGraphPinType>& Output : NewOutputs)
 		{
-			const TSharedPtr<FJsonObject>* OutputObj = nullptr;
-			if (!OutputVal->TryGetObject(OutputObj) || !OutputObj) continue;
-
-			FString PinName, TypeStr;
-			(*OutputObj)->TryGetStringField(TEXT("name"), PinName);
-			(*OutputObj)->TryGetStringField(TEXT("type"), TypeStr);
-
-			if (PinName.IsEmpty() || TypeStr.IsEmpty()) continue;
-
-			FEdGraphPinType PinType = MonolithBlueprintInternal::ParsePinTypeFromString(TypeStr);
-			ResultNode->CreateUserDefinedPin(FName(*PinName), PinType, EGPD_Input);
+			ResultNode->CreateUserDefinedPin(Output.Key, Output.Value, EGPD_Input);
 			++OutputsAdded;
 		}
 	}
@@ -1029,7 +1266,19 @@ FMonolithActionResult FMonolithBlueprintGraphActions::HandleRemoveEventDispatche
 		}
 	}
 
+	// Remove the delegate member variable alongside the graph, matching SMyBlueprint::OnDeleteDelegate.
+	// The variable exists for dispatchers created in-editor (and via add_event_dispatcher as of this
+	// fix); leaving it behind orphans a PC_MCDelegate variable on the Blueprint.
+	FBlueprintEditorUtils::RemoveMemberVariable(BP, SigGraph->GetFName());
 	FBlueprintEditorUtils::RemoveGraph(BP, SigGraph, EGraphRemoveFlags::Recompile);
+
+	for (TObjectIterator<UK2Node_CreateDelegate> It(RF_ClassDefaultObject, /*bIncludeDerivedClasses*/ true, /*InternalExcludeFlags*/ EInternalObjectFlags::Garbage); It; ++It)
+	{
+		if (IsValid(*It) && IsValid(It->GetGraph()))
+		{
+			It->HandleAnyChange();
+		}
+	}
 
 	TSharedPtr<FJsonObject> Root = MakeShared<FJsonObject>();
 	Root->SetStringField(TEXT("removed_dispatcher"), DispatcherName);
@@ -1106,6 +1355,31 @@ FMonolithActionResult FMonolithBlueprintGraphActions::HandleSetEventDispatcherPa
 			TEXT("No FunctionEntry node found in dispatcher signature graph: %s"), *DispatcherName));
 	}
 
+	// Parse EVERY requested param type BEFORE touching the node. This replaces the
+	// existing signature wholesale, so a type error discovered mid-loop would leave
+	// the dispatcher with its old pins already stripped and no replacements.
+	// Strict parse — a typo'd type used to fall back to a silent bool pin.
+	TArray<TPair<FName, FEdGraphPinType>> NewParams;
+	for (const TSharedPtr<FJsonValue>& ParamVal : *ParamsArray)
+	{
+		const TSharedPtr<FJsonObject>* ParamObj = nullptr;
+		if (!ParamVal->TryGetObject(ParamObj) || !ParamObj) continue;
+
+		FString PinName, TypeStr;
+		(*ParamObj)->TryGetStringField(TEXT("name"), PinName);
+		(*ParamObj)->TryGetStringField(TEXT("type"), TypeStr);
+		if (PinName.IsEmpty() || TypeStr.IsEmpty()) continue;
+
+		FEdGraphPinType PinType;
+		FString TypeError;
+		if (!MonolithPinTypeGrammar::TryParsePinType(TypeStr, PinType, TypeError))
+		{
+			return FMonolithActionResult::Error(FString::Printf(
+				TEXT("Parameter '%s' has an invalid type '%s': %s"), *PinName, *TypeStr, *TypeError));
+		}
+		NewParams.Emplace(FName(*PinName), MoveTemp(PinType));
+	}
+
 	// Clear existing user-defined pins safely — iterate a copy since removal mutates the array
 	TArray<TSharedPtr<FUserPinInfo>> PinsToRemove = EntryNode->UserDefinedPins;
 	for (const TSharedPtr<FUserPinInfo>& PinInfo : PinsToRemove)
@@ -1118,18 +1392,9 @@ FMonolithActionResult FMonolithBlueprintGraphActions::HandleSetEventDispatcherPa
 
 	// Add new params
 	int32 ParamsAdded = 0;
-	for (const TSharedPtr<FJsonValue>& ParamVal : *ParamsArray)
+	for (const TPair<FName, FEdGraphPinType>& Param : NewParams)
 	{
-		const TSharedPtr<FJsonObject>* ParamObj = nullptr;
-		if (!ParamVal->TryGetObject(ParamObj) || !ParamObj) continue;
-
-		FString PinName, TypeStr;
-		(*ParamObj)->TryGetStringField(TEXT("name"), PinName);
-		(*ParamObj)->TryGetStringField(TEXT("type"), TypeStr);
-		if (PinName.IsEmpty() || TypeStr.IsEmpty()) continue;
-
-		FEdGraphPinType PinType = MonolithBlueprintInternal::ParsePinTypeFromString(TypeStr);
-		EntryNode->CreateUserDefinedPin(FName(*PinName), PinType, EGPD_Output);
+		EntryNode->CreateUserDefinedPin(Param.Key, Param.Value, EGPD_Output);
 		++ParamsAdded;
 	}
 

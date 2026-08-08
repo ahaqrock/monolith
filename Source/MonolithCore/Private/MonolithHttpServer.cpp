@@ -4,8 +4,13 @@
 #include "MonolithToolRegistry.h"
 #include "MonolithSettings.h"
 #include "HttpServerModule.h"
+#include "HttpServerRequest.h"
 #include "HttpServerResponse.h"
 #include "GenericPlatform/GenericPlatformProcess.h"
+#include "Internationalization/Regex.h"
+#include "SocketSubsystem.h"
+#include "Sockets.h"
+#include "IPAddress.h"
 
 FMonolithHttpServer::FMonolithHttpServer()
 {
@@ -24,63 +29,60 @@ bool FMonolithHttpServer::Start(int32 Port)
 		return true;
 	}
 
-	HttpRouter = FHttpServerModule::Get().GetHttpRouter(Port, true);
-	if (!HttpRouter.IsValid())
+	// On a fresh editor launch, the OS keeps the port in TIME_WAIT for up to
+	// 2*MSL (~30s on macOS/Linux) after the previous editor shut down. Budget
+	// ~40s total so a rapid close+reopen cycle doesn't drop the MCP server on
+	// the floor.
+	constexpr int32 MaxAttempts = 20;
+	constexpr float BackoffSeconds = 2.0f;
+
+	for (int32 Attempt = 1; Attempt <= MaxAttempts; ++Attempt)
 	{
-		UE_LOG(LogMonolith, Error, TEXT("Failed to get HTTP router on port %d — port may be in use"), Port);
-		return false;
+		if (Attempt > 1)
+		{
+			UE_LOG(LogMonolith, Warning, TEXT("HTTP bind attempt %d/%d on port %d — waiting %.1fs"),
+				Attempt, MaxAttempts, Port, BackoffSeconds);
+			FPlatformProcess::Sleep(BackoffSeconds);
+
+			// Drop our routes only. We deliberately do NOT call
+			// StopAllListeners() — it is process-wide and would stop every
+			// other subsystem's listener too. Leaving the module's
+			// bHttpListenersEnabled flag true is what lets the GetHttpRouter
+			// call below evict a failed listener and build a fresh one; with
+			// listeners disabled it would hand back the dead one instead.
+			DeactivateRoutes();
+		}
+
+		HttpRouter = FHttpServerModule::Get().GetHttpRouter(Port, true);
+		if (!HttpRouter.IsValid())
+		{
+			UE_LOG(LogMonolith, Warning, TEXT("GetHttpRouter failed on port %d (attempt %d)"), Port, Attempt);
+			continue;
+		}
+
+		BindRoutes();
+		FHttpServerModule::Get().StartAllListeners();
+
+		// Brief wait for OS to complete bind before probing
+		FPlatformProcess::Sleep(0.1f);
+
+		if (ProbePort(Port))
+		{
+			bIsRunning = true;
+			BoundPort = Port;
+			StartTime = FDateTime::UtcNow();
+			UE_LOG(LogMonolith, Log, TEXT("Monolith MCP server listening on port %d (attempt %d)"), Port, Attempt);
+			return true;
+		}
+
+		UE_LOG(LogMonolith, Warning, TEXT("Port %d not listening after StartAllListeners (attempt %d)"), Port, Attempt);
 	}
 
-	// Bind POST /mcp — main JSON-RPC endpoint
-	RouteHandles.Add(HttpRouter->BindRoute(
-		FHttpPath(TEXT("/mcp")),
-		EHttpServerRequestVerbs::VERB_POST,
-		FHttpRequestHandler::CreateRaw(this, &FMonolithHttpServer::HandlePostMcp)
-	));
-
-	// Bind GET /mcp — SSE endpoint for server notifications
-	RouteHandles.Add(HttpRouter->BindRoute(
-		FHttpPath(TEXT("/mcp")),
-		EHttpServerRequestVerbs::VERB_GET,
-		FHttpRequestHandler::CreateRaw(this, &FMonolithHttpServer::HandleGetMcp)
-	));
-
-	// Bind DELETE /mcp — session termination
-	RouteHandles.Add(HttpRouter->BindRoute(
-		FHttpPath(TEXT("/mcp")),
-		EHttpServerRequestVerbs::VERB_DELETE,
-		FHttpRequestHandler::CreateRaw(this, &FMonolithHttpServer::HandleDeleteMcp)
-	));
-
-	// Bind OPTIONS /mcp — CORS preflight
-	RouteHandles.Add(HttpRouter->BindRoute(
-		FHttpPath(TEXT("/mcp")),
-		EHttpServerRequestVerbs::VERB_OPTIONS,
-		FHttpRequestHandler::CreateRaw(this, &FMonolithHttpServer::HandleOptions)
-	));
-
-	// Bind GET /health — lightweight health check (no JSON-RPC)
-	RouteHandles.Add(HttpRouter->BindRoute(
-		FHttpPath(TEXT("/health")),
-		EHttpServerRequestVerbs::VERB_GET,
-		FHttpRequestHandler::CreateRaw(this, &FMonolithHttpServer::HandleHealthCheck)
-	));
-
-	// Bind OPTIONS /health — CORS preflight
-	RouteHandles.Add(HttpRouter->BindRoute(
-		FHttpPath(TEXT("/health")),
-		EHttpServerRequestVerbs::VERB_OPTIONS,
-		FHttpRequestHandler::CreateRaw(this, &FMonolithHttpServer::HandleOptions)
-	));
-
-	FHttpServerModule::Get().StartAllListeners();
-
-	bIsRunning = true;
-	BoundPort = Port;
-	StartTime = FDateTime::UtcNow();
-
-	UE_LOG(LogMonolith, Log, TEXT("Monolith MCP server started on port %d"), Port);
-	return true;
+	UE_LOG(LogMonolith, Error, TEXT("Failed to bind Monolith MCP server on port %d after %d attempts (~%ds total)"),
+		Port, MaxAttempts, static_cast<int32>(MaxAttempts * BackoffSeconds));
+	// Clean up
+	DeactivateRoutes();
+	return false;
 }
 
 void FMonolithHttpServer::Stop()
@@ -90,20 +92,118 @@ void FMonolithHttpServer::Stop()
 		return;
 	}
 
+	DeactivateRoutes();
+
+	UE_LOG(LogMonolith, Log, TEXT("Monolith MCP server stopped"));
+}
+
+void FMonolithHttpServer::DeactivateRoutes()
+{
 	if (HttpRouter.IsValid())
 	{
 		for (const FHttpRouteHandle& Handle : RouteHandles)
 		{
 			HttpRouter->UnbindRoute(Handle);
 		}
-		RouteHandles.Empty();
+	}
+	RouteHandles.Empty();
+
+	// The HttpRouter and the module's listeners are intentionally left alone.
+	// FHttpServerModule::StopAllListeners() is process-wide: it would silently
+	// kill Web Remote Control, PerfCounters, ExternalRpcRegistry and every
+	// other plugin's HTTP routes along with ours. Unbinding our own handles is
+	// enough to take Monolith off the wire; the listener keeps holding the
+	// port until the editor exits.
+	bIsRunning = false;
+	BoundPort = 0;
+}
+
+void FMonolithHttpServer::BindRoutes()
+{
+	if (!HttpRouter.IsValid()) return;
+
+	RouteHandles.Add(HttpRouter->BindRoute(
+		FHttpPath(TEXT("/mcp")),
+		EHttpServerRequestVerbs::VERB_POST,
+		FHttpRequestHandler::CreateRaw(this, &FMonolithHttpServer::HandlePostMcp)));
+
+	RouteHandles.Add(HttpRouter->BindRoute(
+		FHttpPath(TEXT("/mcp")),
+		EHttpServerRequestVerbs::VERB_GET,
+		FHttpRequestHandler::CreateRaw(this, &FMonolithHttpServer::HandleGetMcp)));
+
+	RouteHandles.Add(HttpRouter->BindRoute(
+		FHttpPath(TEXT("/mcp")),
+		EHttpServerRequestVerbs::VERB_DELETE,
+		FHttpRequestHandler::CreateRaw(this, &FMonolithHttpServer::HandleDeleteMcp)));
+
+	RouteHandles.Add(HttpRouter->BindRoute(
+		FHttpPath(TEXT("/mcp")),
+		EHttpServerRequestVerbs::VERB_OPTIONS,
+		FHttpRequestHandler::CreateRaw(this, &FMonolithHttpServer::HandleOptions)));
+
+	RouteHandles.Add(HttpRouter->BindRoute(
+		FHttpPath(TEXT("/health")),
+		EHttpServerRequestVerbs::VERB_GET,
+		FHttpRequestHandler::CreateRaw(this, &FMonolithHttpServer::HandleHealthCheck)));
+
+	RouteHandles.Add(HttpRouter->BindRoute(
+		FHttpPath(TEXT("/health")),
+		EHttpServerRequestVerbs::VERB_OPTIONS,
+		FHttpRequestHandler::CreateRaw(this, &FMonolithHttpServer::HandleOptions)));
+}
+
+bool FMonolithHttpServer::ProbePort(int32 Port)
+{
+	ISocketSubsystem* SocketSubsystem = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
+	if (!SocketSubsystem) return false;
+
+	TSharedRef<FInternetAddr> Addr = SocketSubsystem->CreateInternetAddr();
+	bool bValid = false;
+	Addr->SetIp(TEXT("127.0.0.1"), bValid);
+	if (!bValid) return false;
+	Addr->SetPort(Port);
+
+	FSocket* Socket = SocketSubsystem->CreateSocket(NAME_Stream, TEXT("MonolithProbe"), false);
+	if (!Socket) return false;
+
+	bool bConnected = false;
+
+	if (Socket->SetNonBlocking(true))
+	{
+		// Connect() on a non-blocking socket reports success for both
+		// SE_EWOULDBLOCK and SE_EINPROGRESS, so its return value says nothing
+		// about whether anything is listening. Wait for writability, then ask
+		// the socket for its actual state — that is the verdict. Without this,
+		// a probe of a closed port would "succeed" and we would log that we
+		// are listening having bound nothing.
+		Socket->Connect(*Addr);
+		Socket->Wait(ESocketWaitConditions::WaitForWrite, FTimespan::FromMilliseconds(100));
+		bConnected = Socket->GetConnectionState() == SCS_Connected;
+	}
+	else
+	{
+		// Platform refused the mode change — fall back to a blocking connect.
+		bConnected = Socket->Connect(*Addr);
 	}
 
-	FHttpServerModule::Get().StopAllListeners();
+	Socket->Close();
+	SocketSubsystem->DestroySocket(Socket);
+	return bConnected;
+}
+
+bool FMonolithHttpServer::Restart(int32 Port)
+{
+	DeactivateRoutes();
+
+	// Drop our router handle so Start() re-fetches one. The module's listeners
+	// stay enabled, which is what lets GetHttpRouter evict a wedged listener
+	// and rebuild it — StopAllListeners() would disable them and make the
+	// module hand back the dead listener instead (besides stopping every other
+	// plugin's routes).
 	HttpRouter.Reset();
 
-	bIsRunning = false;
-	UE_LOG(LogMonolith, Log, TEXT("Monolith MCP server stopped"));
+	return Start(Port);
 }
 
 // ============================================================================
@@ -119,9 +219,9 @@ bool FMonolithHttpServer::HandlePostMcp(const FHttpServerRequest& Request, const
 	if (BodyString.IsEmpty())
 	{
 		TSharedPtr<FJsonObject> Err = FMonolithJsonUtils::ErrorResponse(
-			nullptr, FMonolithJsonUtils::ErrParseError, TEXT("Empty request body"));
+			nullptr, FMonolithJsonUtils::ErrParseError, TEXT("Empty request body — send a JSON-RPC 2.0 request, e.g. {\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}."));
 		auto Response = MakeJsonResponse(FMonolithJsonUtils::Serialize(Err), EHttpServerResponseCodes::BadRequest);
-		AddCorsHeaders(*Response);
+		AddCorsHeaders(*Response, Request);
 		OnComplete(MoveTemp(Response));
 		return true;
 	}
@@ -156,9 +256,9 @@ bool FMonolithHttpServer::HandlePostMcp(const FHttpServerRequest& Request, const
 		else
 		{
 			TSharedPtr<FJsonObject> Err = FMonolithJsonUtils::ErrorResponse(
-				nullptr, FMonolithJsonUtils::ErrParseError, TEXT("Invalid JSON"));
+				nullptr, FMonolithJsonUtils::ErrParseError, TEXT("Invalid JSON — body must be a valid JSON-RPC 2.0 request object or an array of them for batch."));
 			auto Response = MakeJsonResponse(FMonolithJsonUtils::Serialize(Err), EHttpServerResponseCodes::BadRequest);
-			AddCorsHeaders(*Response);
+			AddCorsHeaders(*Response, Request);
 			OnComplete(MoveTemp(Response));
 			return true;
 		}
@@ -182,7 +282,7 @@ bool FMonolithHttpServer::HandlePostMcp(const FHttpServerRequest& Request, const
 		// All notifications — 202 Accepted with no body
 		auto Response = FHttpServerResponse::Ok();
 		Response->Code = EHttpServerResponseCodes::Accepted;
-		AddCorsHeaders(*Response);
+		AddCorsHeaders(*Response, Request);
 		OnComplete(MoveTemp(Response));
 		return true;
 	}
@@ -206,7 +306,7 @@ bool FMonolithHttpServer::HandlePostMcp(const FHttpServerRequest& Request, const
 	}
 
 	auto Response = MakeJsonResponse(ResponseBody);
-	AddCorsHeaders(*Response);
+	AddCorsHeaders(*Response, Request);
 	OnComplete(MoveTemp(Response));
 	return true;
 }
@@ -219,7 +319,7 @@ bool FMonolithHttpServer::HandleGetMcp(const FHttpServerRequest& Request, const 
 	FString SseBody = TEXT("event: endpoint\ndata: \"/mcp\"\n\n");
 	auto Response = FHttpServerResponse::Create(SseBody, TEXT("text/event-stream"));
 	Response->Code = EHttpServerResponseCodes::Ok;
-	AddCorsHeaders(*Response);
+	AddCorsHeaders(*Response, Request);
 	Response->Headers.Add(TEXT("Cache-Control"), {TEXT("no-cache")});
 	Response->Headers.Add(TEXT("Connection"), {TEXT("keep-alive")});
 	OnComplete(MoveTemp(Response));
@@ -229,7 +329,7 @@ bool FMonolithHttpServer::HandleGetMcp(const FHttpServerRequest& Request, const 
 bool FMonolithHttpServer::HandleDeleteMcp(const FHttpServerRequest& Request, const FHttpResultCallback& OnComplete)
 {
 	auto Response = FHttpServerResponse::Ok();
-	AddCorsHeaders(*Response);
+	AddCorsHeaders(*Response, Request);
 	OnComplete(MoveTemp(Response));
 	return true;
 }
@@ -237,7 +337,7 @@ bool FMonolithHttpServer::HandleDeleteMcp(const FHttpServerRequest& Request, con
 bool FMonolithHttpServer::HandleOptions(const FHttpServerRequest& Request, const FHttpResultCallback& OnComplete)
 {
 	auto Response = FHttpServerResponse::Ok();
-	AddCorsHeaders(*Response);
+	AddCorsHeaders(*Response, Request);
 	OnComplete(MoveTemp(Response));
 	return true;
 }
@@ -261,7 +361,7 @@ bool FMonolithHttpServer::HandleHealthCheck(const FHttpServerRequest& Request, c
 	FJsonSerializer::Serialize(Health.ToSharedRef(), Writer);
 
 	auto Response = MakeJsonResponse(Body);
-	AddCorsHeaders(*Response);
+	AddCorsHeaders(*Response, Request);
 	OnComplete(MoveTemp(Response));
 	return true;
 }
@@ -274,21 +374,21 @@ TSharedPtr<FJsonObject> FMonolithHttpServer::ProcessJsonRpcRequest(const TShared
 {
 	if (!Request.IsValid())
 	{
-		return FMonolithJsonUtils::ErrorResponse(nullptr, FMonolithJsonUtils::ErrInvalidRequest, TEXT("Invalid request object"));
+		return FMonolithJsonUtils::ErrorResponse(nullptr, FMonolithJsonUtils::ErrInvalidRequest, TEXT("Invalid request object — must be a JSON object with jsonrpc, method, and id fields."));
 	}
 
 	// Validate jsonrpc version
 	FString Version;
 	if (!Request->TryGetStringField(TEXT("jsonrpc"), Version) || Version != TEXT("2.0"))
 	{
-		return FMonolithJsonUtils::ErrorResponse(nullptr, FMonolithJsonUtils::ErrInvalidRequest, TEXT("Missing or invalid jsonrpc version"));
+		return FMonolithJsonUtils::ErrorResponse(nullptr, FMonolithJsonUtils::ErrInvalidRequest, TEXT("Missing or invalid jsonrpc version — set \"jsonrpc\" to the string \"2.0\"."));
 	}
 
 	// Get method
 	FString Method;
 	if (!Request->TryGetStringField(TEXT("method"), Method))
 	{
-		return FMonolithJsonUtils::ErrorResponse(nullptr, FMonolithJsonUtils::ErrInvalidRequest, TEXT("Missing method field"));
+		return FMonolithJsonUtils::ErrorResponse(nullptr, FMonolithJsonUtils::ErrInvalidRequest, TEXT("Missing method field — set \"method\" to one of: initialize, tools/list, tools/call, ping."));
 	}
 
 	// Get id (null for notifications)
@@ -336,7 +436,7 @@ TSharedPtr<FJsonObject> FMonolithHttpServer::ProcessJsonRpcRequest(const TShared
 	else
 	{
 		Response = FMonolithJsonUtils::ErrorResponse(Id, FMonolithJsonUtils::ErrMethodNotFound,
-			FString::Printf(TEXT("Unknown method: %s"), *Method));
+			FString::Printf(TEXT("Unknown method: %s — use tools/list to enumerate available tools, then tools/call."), *Method));
 	}
 
 	// Notifications don't get responses
@@ -381,6 +481,16 @@ TSharedPtr<FJsonObject> FMonolithHttpServer::HandleInitialize(const TSharedPtr<F
 
 	Result->SetObjectField(TEXT("capabilities"), Capabilities);
 
+	// Onboarding hint so agents discover schemas instead of guessing parameter names.
+	Result->SetStringField(TEXT("instructions"),
+		TEXT("Monolith MCP server for Unreal Engine. ")
+		TEXT("Before calling a domain action, check its schema instead of guessing: ")
+		TEXT("monolith_discover() lists namespaces, monolith_discover('<namespace>') lists a ")
+		TEXT("namespace's action names + descriptions (terse by default — pass detail=true to ")
+		TEXT("inline param schemas), and describe_query('action_schema', ...) returns one action's ")
+		TEXT("exact parameter schema. monolith_guide(section='recipes') gives cross-namespace ")
+		TEXT("workflows, decision matrices, and gotchas."));
+
 	return FMonolithJsonUtils::SuccessResponse(Id, MakeShared<FJsonValueObject>(Result));
 }
 
@@ -423,6 +533,28 @@ TSharedPtr<FJsonObject> FMonolithHttpServer::HandleToolsList(const TSharedPtr<FJ
 				}
 				CoreTool->SetObjectField(TEXT("inputSchema"), InputSchema);
 
+				// Survivor A (plan §3.A) — MCP-spec tool annotations. Only emit
+				// the `annotations` block when at least one hint is non-default;
+				// avoids bloating the wire with default-false annotations on every
+				// individually-registered top-level tool. Spec ref:
+				// modelcontextprotocol.io/specification/2025-06-18/server/tools
+				const bool bAnyHint = ActionInfo.bReadOnlyHint
+					|| ActionInfo.bDestructiveHint
+					|| ActionInfo.bIdempotentHint
+					|| !ActionInfo.Title.IsEmpty();
+				if (bAnyHint)
+				{
+					TSharedPtr<FJsonObject> Ann = MakeShared<FJsonObject>();
+					Ann->SetBoolField(TEXT("readOnlyHint"), ActionInfo.bReadOnlyHint);
+					Ann->SetBoolField(TEXT("destructiveHint"), ActionInfo.bDestructiveHint);
+					Ann->SetBoolField(TEXT("idempotentHint"), ActionInfo.bIdempotentHint);
+					if (!ActionInfo.Title.IsEmpty())
+					{
+						Ann->SetStringField(TEXT("title"), ActionInfo.Title);
+					}
+					CoreTool->SetObjectField(TEXT("annotations"), Ann);
+				}
+
 				ToolsArray.Add(MakeShared<FJsonValueObject>(CoreTool));
 			}
 		}
@@ -433,14 +565,19 @@ TSharedPtr<FJsonObject> FMonolithHttpServer::HandleToolsList(const TSharedPtr<FJ
 			FString ToolName = FString::Printf(TEXT("%s_query"), *Namespace);
 			Tool->SetStringField(TEXT("name"), ToolName);
 
-			// Build description with action list
-			FString Description = FString::Printf(TEXT("Query the %s domain. Available actions: "), *Namespace);
+			// Action names still drive the `action` enum below (authoritative value
+			// constraint). The full list is NOT duplicated into the description prose —
+			// that copy was ~32k chars (~41% of the tools/list manifest). Clients fetch
+			// the list on demand via monolith_discover("<namespace>").
 			TArray<FString> ActionNames;
 			for (const FMonolithActionInfo& ActionInfo : Actions)
 			{
 				ActionNames.Add(ActionInfo.Action);
 			}
-			Description += FString::Join(ActionNames, TEXT(", "));
+
+			const FString Description = FString::Printf(
+				TEXT("Query the %s domain. Call monolith_discover(\"%s\") for the action list (name + description); pass detail=true or call describe_query action_schema for an action's full param schema."),
+				*Namespace, *Namespace);
 			Tool->SetStringField(TEXT("description"), Description);
 
 			// Build input schema
@@ -461,17 +598,38 @@ TSharedPtr<FJsonObject> FMonolithHttpServer::HandleToolsList(const TSharedPtr<FJ
 			ActionProp->SetArrayField(TEXT("enum"), EnumValues);
 			Properties->SetObjectField(TEXT("action"), ActionProp);
 
-			// "params" property — keep lightweight; full per-action schemas available via monolith_discover
+			// "params" property — keep lightweight; per-action schemas come from
+			// describe_query action_schema (or monolith_discover detail=true).
 			TSharedPtr<FJsonObject> ParamsProp = MakeShared<FJsonObject>();
 			ParamsProp->SetStringField(TEXT("type"), TEXT("object"));
 			ParamsProp->SetStringField(TEXT("description"),
-				FString::Printf(TEXT("Parameters for the action. Call monolith_discover(\"%s\") for full parameter schemas."), *Namespace));
+				FString::Printf(TEXT("Parameters for the action. monolith_discover(\"%s\") is terse by default (name + description); pass detail=true for full param schemas, or call describe_query action_schema for one action."), *Namespace));
 			Properties->SetObjectField(TEXT("params"), ParamsProp);
 
 			InputSchema->SetObjectField(TEXT("properties"), Properties);
 			InputSchema->SetArrayField(TEXT("required"), {MakeShared<FJsonValueString>(TEXT("action"))});
 
 			Tool->SetObjectField(TEXT("inputSchema"), InputSchema);
+
+			// Survivor A (plan §3.A) — MCP-spec dispatcher annotations. Pulled
+			// from the registry's per-namespace dispatcher map (set via
+			// FMonolithToolRegistry::SetDispatcherAnnotations at module init).
+			// Untagged dispatchers leave IsAnyNonDefault()==false → no
+			// `annotations` block on the wire.
+			const FMonolithDispatcherAnnotations DispatcherAnn = Registry.GetDispatcherAnnotations(Namespace);
+			if (DispatcherAnn.IsAnyNonDefault())
+			{
+				TSharedPtr<FJsonObject> Ann = MakeShared<FJsonObject>();
+				Ann->SetBoolField(TEXT("readOnlyHint"), DispatcherAnn.bReadOnlyHint);
+				Ann->SetBoolField(TEXT("destructiveHint"), DispatcherAnn.bDestructiveHint);
+				Ann->SetBoolField(TEXT("idempotentHint"), DispatcherAnn.bIdempotentHint);
+				if (!DispatcherAnn.Title.IsEmpty())
+				{
+					Ann->SetStringField(TEXT("title"), DispatcherAnn.Title);
+				}
+				Tool->SetObjectField(TEXT("annotations"), Ann);
+			}
+
 			ToolsArray.Add(MakeShared<FJsonValueObject>(Tool));
 		}
 	}
@@ -486,13 +644,13 @@ TSharedPtr<FJsonObject> FMonolithHttpServer::HandleToolsCall(const TSharedPtr<FJ
 {
 	if (!Params.IsValid())
 	{
-		return FMonolithJsonUtils::ErrorResponse(Id, FMonolithJsonUtils::ErrInvalidParams, TEXT("Missing params"));
+		return FMonolithJsonUtils::ErrorResponse(Id, FMonolithJsonUtils::ErrInvalidParams, TEXT("Missing params — tools/call params must include \"name\" and optionally \"arguments\"."));
 	}
 
 	FString ToolName;
 	if (!Params->TryGetStringField(TEXT("name"), ToolName))
 	{
-		return FMonolithJsonUtils::ErrorResponse(Id, FMonolithJsonUtils::ErrInvalidParams, TEXT("Missing tool name"));
+		return FMonolithJsonUtils::ErrorResponse(Id, FMonolithJsonUtils::ErrInvalidParams, TEXT("Missing tool name — set params.name to a tool like monolith_discover or <namespace>_query."));
 	}
 
 	// Get arguments
@@ -516,6 +674,73 @@ TSharedPtr<FJsonObject> FMonolithHttpServer::HandleToolsCall(const TSharedPtr<FJ
 		// Core tool: monolith_discover -> namespace="monolith", action="discover"
 		Namespace = TEXT("monolith");
 		Action = ToolName.Mid(9);
+
+		// Symmetric string-unwrap + top-level-extras merge (mirrors the *_query
+		// branch below). Some MCP clients (Claude Code) serialize the "params"
+		// object as a JSON-encoded string; others nest a real object; others
+		// scatter optional shaping flags (_fields/_omit/_compact_json) at the
+		// top level alongside the tool-specific args. Normalise all shapes
+		// so the dispatched action handler sees a single flat params object.
+		TSharedPtr<FJsonObject> TopLevelExtras = MakeShared<FJsonObject>();
+		for (const auto& Pair : Arguments->Values)
+		{
+			if (Pair.Key != TEXT("params"))
+			{
+				TopLevelExtras->SetField(Pair.Key, Pair.Value);
+			}
+		}
+
+		const TSharedPtr<FJsonObject>* NestedParams = nullptr;
+		TSharedPtr<FJsonObject> ParsedParamsObj; // lifetime holder for string-parsed params
+		bool bHasNestedParams = false;
+
+		if (Arguments->TryGetObjectField(TEXT("params"), NestedParams) && NestedParams)
+		{
+			bHasNestedParams = true;
+		}
+		else
+		{
+			// Try parsing "params" as a JSON string (Claude Code serializes objects to strings)
+			FString ParamsStr;
+			if (Arguments->TryGetStringField(TEXT("params"), ParamsStr) && !ParamsStr.IsEmpty())
+			{
+				TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(ParamsStr);
+				if (FJsonSerializer::Deserialize(Reader, ParsedParamsObj) && ParsedParamsObj.IsValid())
+				{
+					NestedParams = &ParsedParamsObj;
+					bHasNestedParams = true;
+				}
+			}
+		}
+
+		if (bHasNestedParams && NestedParams)
+		{
+			Arguments = MakeShared<FJsonObject>();
+			// Start with top-level extras (lower priority)
+			for (const auto& Pair : TopLevelExtras->Values)
+			{
+				Arguments->SetField(Pair.Key, Pair.Value);
+			}
+			// Overlay nested params (higher priority)
+			for (const auto& Pair : (*NestedParams)->Values)
+			{
+				Arguments->SetField(Pair.Key, Pair.Value);
+			}
+		}
+		else
+		{
+			// No nested "params" object — use top-level fields as params directly.
+			// If a "params" field exists but is NOT an object (or an object-parsable
+			// string), it is an ACTION param that happens to be named "params"
+			// (e.g. set_event_dispatcher_params) — keep it instead of silently
+			// dropping it; the registry's string-recovery pass restores its
+			// declared type.
+			if (TSharedPtr<FJsonValue> RawParamsField = Arguments->TryGetField(TEXT("params")))
+			{
+				TopLevelExtras->SetField(TEXT("params"), RawParamsField);
+			}
+			Arguments = TopLevelExtras;
+		}
 	}
 	else if (ToolName.EndsWith(TEXT("_query")) || ToolName.EndsWith(TEXT(".query")))
 	{
@@ -525,7 +750,7 @@ TSharedPtr<FJsonObject> FMonolithHttpServer::HandleToolsCall(const TSharedPtr<FJ
 		if (!Arguments->TryGetStringField(TEXT("action"), Action))
 		{
 			return FMonolithJsonUtils::ErrorResponse(Id, FMonolithJsonUtils::ErrInvalidParams,
-				TEXT("Missing 'action' in arguments"));
+				TEXT("Missing 'action' in arguments — for *_query tools, set arguments.action; call monolith_discover(\"<namespace>\") to enumerate."));
 		}
 
 		// Collect top-level fields (excluding reserved keys) — MCP clients may
@@ -582,18 +807,34 @@ TSharedPtr<FJsonObject> FMonolithHttpServer::HandleToolsCall(const TSharedPtr<FJ
 		}
 		else
 		{
-			// No nested "params" — use top-level fields as params directly
+			// No nested "params" object — use top-level fields as params directly.
+			// If a "params" field exists but is NOT an object (or an object-parsable
+			// string), it is an ACTION param that happens to be named "params"
+			// (e.g. set_event_dispatcher_params) — keep it instead of silently
+			// dropping it; the registry's string-recovery pass restores its
+			// declared type.
+			if (TSharedPtr<FJsonValue> RawParamsField = Arguments->TryGetField(TEXT("params")))
+			{
+				TopLevelExtras->SetField(TEXT("params"), RawParamsField);
+			}
 			Arguments = TopLevelExtras;
 		}
 	}
 	else
 	{
 		return FMonolithJsonUtils::ErrorResponse(Id, FMonolithJsonUtils::ErrMethodNotFound,
-			FString::Printf(TEXT("Unknown tool: %s"), *ToolName));
+			FString::Printf(TEXT("Unknown tool: %s — tool must start with monolith_ or end with _query; call tools/list to enumerate."), *ToolName));
 	}
+
+	// Record start time for duration measurement without shadowing the server start timestamp member.
+	double ActionStartTimeSeconds = FPlatformTime::Seconds();
 
 	// Execute via registry
 	FMonolithActionResult ActionResult = FMonolithToolRegistry::Get().ExecuteAction(Namespace, Action, Arguments);
+
+	// Calculate duration
+	double DurationMs = (FPlatformTime::Seconds() - ActionStartTimeSeconds) * 1000.0;
+	UE_LOG(LogMonolith, Verbose, TEXT("Monolith action %s.%s completed in %.2f ms"), *Namespace, *Action, DurationMs);
 
 	// Build MCP tool result
 	TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
@@ -659,10 +900,58 @@ TUniquePtr<FHttpServerResponse> FMonolithHttpServer::MakeSseResponse(const TArra
 	return Response;
 }
 
-void FMonolithHttpServer::AddCorsHeaders(FHttpServerResponse& Response)
+namespace
 {
-	Response.Headers.Add(TEXT("Access-Control-Allow-Origin"), {TEXT("*")});
+	// Allowlisted origins for browser CORS. Loopback only — the MCP server
+	// is a developer tool and should never be exposed cross-origin to the
+	// public web. Replaces the previous wildcard `*` that allowed any
+	// website to read project data via a tab pinging localhost (Issue #38).
+	//
+	// Includes IPv6 loopback `[::1]` because some browsers prefer it over
+	// 127.0.0.1 when resolving `localhost`. Anchored with ^ and $ so
+	// subdomain attacks like `http://localhost.evil.com` are rejected.
+	bool IsAllowedOrigin(const FString& Origin)
+	{
+		if (Origin.IsEmpty()) return false;
+
+		// Reject the literal string "null" (sandboxed iframes / file:// origins).
+		if (Origin.Equals(TEXT("null"), ESearchCase::IgnoreCase)) return false;
+
+		// Match: http(s)://localhost[:NNNN], http(s)://127.0.0.1[:NNNN],
+		// http(s)://[::1][:NNNN]. Reject anything else.
+		static const FRegexPattern Pattern(
+			TEXT("^https?://(localhost|127\\.0\\.0\\.1|\\[::1\\])(:\\d+)?$"));
+		FRegexMatcher Matcher(Pattern, Origin);
+		return Matcher.FindNext();
+	}
+}
+
+void FMonolithHttpServer::AddCorsHeaders(FHttpServerResponse& Response, const FHttpServerRequest& Request)
+{
+	// Always advertise the methods/headers we support — these are not
+	// origin-sensitive. The allow-origin echo is the gated piece.
 	Response.Headers.Add(TEXT("Access-Control-Allow-Methods"), {TEXT("GET, POST, DELETE, OPTIONS")});
 	Response.Headers.Add(TEXT("Access-Control-Allow-Headers"), {TEXT("Content-Type")});
+	Response.Headers.Add(TEXT("Vary"), {TEXT("Origin")});
+
+	// Pull the Origin header (HTTP header names are case-insensitive per RFC 7230,
+	// but the underlying TMap keys may preserve case — try both common spellings).
+	FString Origin;
+	if (const TArray<FString>* Hdr = Request.Headers.Find(TEXT("Origin")))
+	{
+		if (Hdr->Num() > 0) Origin = (*Hdr)[0];
+	}
+	else if (const TArray<FString>* HdrLower = Request.Headers.Find(TEXT("origin")))
+	{
+		if (HdrLower->Num() > 0) Origin = (*HdrLower)[0];
+	}
+
+	if (IsAllowedOrigin(Origin))
+	{
+		Response.Headers.Add(TEXT("Access-Control-Allow-Origin"), {Origin});
+	}
+	// else: omit ACAO entirely — browsers will block the response from being
+	// read by the requesting page. Same-origin and non-browser callers
+	// (Claude Code via the proxy) are unaffected.
 }
 

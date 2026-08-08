@@ -1,10 +1,15 @@
 #include "MonolithBlueprintComponentActions.h"
+#include "MonolithBlueprintComponentResolver.h"
 #include "MonolithBlueprintInternal.h"
 #include "MonolithJsonUtils.h"
 #include "MonolithParamSchema.h"
+#include "MonolithAssetUtils.h"
 #include "Engine/SimpleConstructionScript.h"
 #include "Engine/SCS_Node.h"
+#include "Engine/SkinnedAsset.h"
+#include "Components/SkinnedMeshComponent.h"
 #include "Kismet2/BlueprintEditorUtils.h"
+#include "Kismet2/KismetEditorUtilities.h"
 
 // ---------------------------------------------------------------------------
 // Registration
@@ -16,7 +21,7 @@ void FMonolithBlueprintComponentActions::RegisterActions(FMonolithToolRegistry& 
 		TEXT("Add a new component to a Blueprint's construction script. Returns variable_name, class, and parent."),
 		FMonolithActionHandler::CreateStatic(&HandleAddComponent),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path"))
 			.Required(TEXT("component_class"), TEXT("string"), TEXT("Component class name (e.g. 'StaticMeshComponent')"))
 			.Optional(TEXT("component_name"), TEXT("string"), TEXT("Variable name for the new component"))
 			.Optional(TEXT("parent"), TEXT("string"), TEXT("Parent component variable name (attach as child)"))
@@ -27,7 +32,7 @@ void FMonolithBlueprintComponentActions::RegisterActions(FMonolithToolRegistry& 
 		TEXT("Remove a component from a Blueprint's construction script. Optionally promotes children to the removed node's parent."),
 		FMonolithActionHandler::CreateStatic(&HandleRemoveComponent),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path"))
 			.Required(TEXT("component_name"), TEXT("string"), TEXT("Component variable name to remove"))
 			.Optional(TEXT("promote_children"), TEXT("boolean"), TEXT("Reparent children to removed node's parent (default: true)"))
 			.Build());
@@ -36,7 +41,7 @@ void FMonolithBlueprintComponentActions::RegisterActions(FMonolithToolRegistry& 
 		TEXT("Rename a component variable in a Blueprint."),
 		FMonolithActionHandler::CreateStatic(&HandleRenameComponent),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path"))
 			.Required(TEXT("component_name"), TEXT("string"), TEXT("Current component variable name"))
 			.Required(TEXT("new_name"), TEXT("string"), TEXT("New variable name"))
 			.Build());
@@ -45,18 +50,22 @@ void FMonolithBlueprintComponentActions::RegisterActions(FMonolithToolRegistry& 
 		TEXT("Change the parent of a component in a Blueprint. Pass empty string for new_parent to make it a root component."),
 		FMonolithActionHandler::CreateStatic(&HandleReparentComponent),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path"))
 			.Required(TEXT("component_name"), TEXT("string"), TEXT("Component variable name to reparent"))
 			.Required(TEXT("new_parent"), TEXT("string"), TEXT("New parent component variable name, or empty string to attach to root"))
 			.Optional(TEXT("attach_socket"), TEXT("string"), TEXT("Socket name on new parent to attach to"))
 			.Build());
 
 	Registry.RegisterAction(TEXT("blueprint"), TEXT("set_component_property"),
-		TEXT("Set a property on a component template in a Blueprint via text import."),
+		TEXT("Set a property on a component template in a Blueprint via text import. Writes to Blueprint-added (SCS) "
+			 "components, inherited native components, and components inherited from a parent Blueprint — the last "
+			 "get an Inheritable Component Handler override on THIS Blueprint so the parent is not modified. "
+			 "Returns 'source' (scs | cdo_native | ich_override) and 'persisted', which is false when the value "
+			 "equalled the inherited default and the override record was pruned on compile."),
 		FMonolithActionHandler::CreateStatic(&HandleSetComponentProperty),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blueprint asset path"))
-			.Required(TEXT("component_name"), TEXT("string"), TEXT("Component variable name"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path"))
+			.Required(TEXT("component_name"), TEXT("string"), TEXT("Component variable name or alias (Mesh, StaticMesh, CharacterMovement, Capsule, Root)"))
 			.Required(TEXT("property_name"), TEXT("string"), TEXT("Property name on the component"))
 			.Required(TEXT("value"), TEXT("string"), TEXT("Value as text (same format as copy/paste in Details panel)"))
 			.Build());
@@ -65,7 +74,7 @@ void FMonolithBlueprintComponentActions::RegisterActions(FMonolithToolRegistry& 
 		TEXT("Duplicate a component in a Blueprint. The copy is attached to the same parent as the original."),
 		FMonolithActionHandler::CreateStatic(&HandleDuplicateComponent),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path"))
 			.Required(TEXT("component_name"), TEXT("string"), TEXT("Component variable name to duplicate"))
 			.Optional(TEXT("new_name"), TEXT("string"), TEXT("Variable name for the duplicated component"))
 			.Build());
@@ -82,6 +91,25 @@ static USCS_Node* FindSCSNodeByName(USimpleConstructionScript* SCS, const FName&
 
 	// FindSCSNode searches all nodes (AllNodes)
 	return SCS->FindSCSNode(VarName);
+}
+
+/** Find a component property by exact name, then case-insensitively. */
+static FProperty* MonolithFindComponentProperty(UClass* ComponentClass, const FString& PropName)
+{
+	if (!ComponentClass) return nullptr;
+
+	if (FProperty* Exact = ComponentClass->FindPropertyByName(FName(*PropName)))
+	{
+		return Exact;
+	}
+	for (TFieldIterator<FProperty> It(ComponentClass); It; ++It)
+	{
+		if (It->GetName().Equals(PropName, ESearchCase::IgnoreCase))
+		{
+			return *It;
+		}
+	}
+	return nullptr;
 }
 
 /** Find the parent SCS_Node of a given node, or nullptr if it is a root node. */
@@ -455,11 +483,6 @@ FMonolithActionResult FMonolithBlueprintComponentActions::HandleSetComponentProp
 		return FMonolithActionResult::Error(FString::Printf(TEXT("Blueprint not found: %s"), *AssetPath));
 	}
 
-	if (!BP->SimpleConstructionScript)
-	{
-		return FMonolithActionResult::Error(TEXT("Blueprint has no SimpleConstructionScript"));
-	}
-
 	FString CompName  = Params->GetStringField(TEXT("component_name"));
 	FString PropName  = Params->GetStringField(TEXT("property_name"));
 	FString Value     = Params->GetStringField(TEXT("value"));
@@ -467,31 +490,24 @@ FMonolithActionResult FMonolithBlueprintComponentActions::HandleSetComponentProp
 	if (CompName.IsEmpty()) return FMonolithActionResult::Error(TEXT("component_name is required"));
 	if (PropName.IsEmpty()) return FMonolithActionResult::Error(TEXT("property_name is required"));
 
-	USCS_Node* Node = FindSCSNodeByName(BP->SimpleConstructionScript, FName(*CompName));
-	if (!Node)
+	// One resolver for the whole module — see MonolithBlueprintComponentResolver.h. Write intent
+	// (bCreateIchOverride=true): a component inherited from a parent Blueprint gets THIS
+	// Blueprint's own Inheritable Component Handler override so the write lands on the child
+	// rather than mutating the parent's template.
+	const MonolithBlueprintComponentResolver::FResult Resolved =
+		MonolithBlueprintComponentResolver::Resolve(
+			BP, CompName, UActorComponent::StaticClass(), /*bCreateIchOverride=*/true);
+
+	if (!Resolved.IsValid())
 	{
-		return FMonolithActionResult::Error(FString::Printf(TEXT("Component not found: %s"), *CompName));
+		return FMonolithActionResult::Error(Resolved.Error.IsEmpty()
+			? FString::Printf(TEXT("Component not found: %s"), *CompName)
+			: Resolved.Error);
 	}
 
-	UActorComponent* Template = Node->ComponentTemplate;
-	if (!Template)
-	{
-		return FMonolithActionResult::Error(FString::Printf(TEXT("Component '%s' has no ComponentTemplate"), *CompName));
-	}
+	UActorComponent* Template = Resolved.Template;
 
-	FProperty* Prop = Template->GetClass()->FindPropertyByName(FName(*PropName));
-	if (!Prop)
-	{
-		// Try case-insensitive search
-		for (TFieldIterator<FProperty> It(Template->GetClass()); It; ++It)
-		{
-			if (It->GetName().Equals(PropName, ESearchCase::IgnoreCase))
-			{
-				Prop = *It;
-				break;
-			}
-		}
-	}
+	FProperty* Prop = MonolithFindComponentProperty(Template->GetClass(), PropName);
 	if (!Prop)
 	{
 		return FMonolithActionResult::Error(FString::Printf(
@@ -504,20 +520,198 @@ FMonolithActionResult FMonolithBlueprintComponentActions::HandleSetComponentProp
 	FString OldValue;
 	Prop->ExportText_Direct(OldValue, ValuePtr, ValuePtr, Template, PPF_None);
 
-	const TCHAR* ImportResult = Prop->ImportText_Direct(*Value, ValuePtr, Template, PPF_None);
-	if (!ImportResult)
+	// Record the change for undo + ensure the CDO subobject is serialized on save.
+	Template->Modify();
+
+	// For FObjectProperty, resolve the path → load the object → assign the pointer
+	// directly. ImportText is fragile for TObjectPtrs on a CDO subobject — it may
+	// silently no-op if the value string isn't in the exact canonical form the
+	// parser expects. Loading the object ourselves bypasses that.
+	FObjectProperty* ObjProp = CastField<FObjectProperty>(Prop);
+	if (ObjProp)
 	{
-		return FMonolithActionResult::Error(FString::Printf(
-			TEXT("Failed to set property '%s' to value '%s' — check format"), *PropName, *Value));
+		// Accept both "/Game/.../Asset.Asset" and "Class'/Game/.../Asset.Asset'" forms.
+		FString Path = Value;
+		Path.TrimStartAndEndInline();
+		int32 QuoteStart = INDEX_NONE;
+		if (Path.FindChar(TEXT('\''), QuoteStart))
+		{
+			int32 QuoteEnd = INDEX_NONE;
+			if (Path.FindLastChar(TEXT('\''), QuoteEnd) && QuoteEnd > QuoteStart)
+			{
+				Path = Path.Mid(QuoteStart + 1, QuoteEnd - QuoteStart - 1);
+			}
+		}
+		const bool bIsNone = Path.Equals(TEXT("None"), ESearchCase::IgnoreCase) || Path.IsEmpty();
+		UObject* NewObject = nullptr;
+		if (!bIsNone)
+		{
+			// Load without class constraint — ObjProp->PropertyClass may be an
+			// abstract base (e.g. USkinnedAsset) and asset loader can't pick a
+			// concrete subclass from that. Validate compatibility after loading.
+			NewObject = FMonolithAssetUtils::LoadAssetByPath(UObject::StaticClass(), Path);
+			if (!NewObject)
+			{
+				return FMonolithActionResult::Error(FString::Printf(
+					TEXT("Failed to load object '%s' for property '%s' (expected %s or subclass)"),
+					*Path, *PropName, *ObjProp->PropertyClass->GetName()));
+			}
+			if (!NewObject->IsA(ObjProp->PropertyClass))
+			{
+				return FMonolithActionResult::Error(FString::Printf(
+					TEXT("Object '%s' is a %s, not compatible with property '%s' (expects %s)"),
+					*Path, *NewObject->GetClass()->GetName(), *PropName, *ObjProp->PropertyClass->GetName()));
+			}
+		}
+
+		// Route the write through the canonical setter when one exists. The
+		// engine contract: a UPROPERTY with `Setter=` metadata or a deprecated/
+		// aliased pair (USkinnedMeshComponent::SkinnedAsset ↔ SkeletalMesh,
+		// AnimClass, MeshDeformer, etc.) MUST go through the setter so all
+		// aliases are written and any side effects (render-state refresh,
+		// PostLoad alias re-sync) fire correctly. Writing the field directly
+		// produces a value that survives serialization but is then clobbered
+		// by PostLoad's alias re-sync — see SkinnedMeshComponent.cpp:660-663.
+		bool bWroteValue = false;
+
+		// 1) Special-case: USkinnedMeshComponent::SkinnedAsset is private with
+		//    no Setter meta of its own; it's the new field that PostLoad copies
+		//    from the deprecated SkeletalMesh. Route through SetSkinnedAssetAndUpdate
+		//    which writes both aliases atomically.
+		if (USkinnedMeshComponent* SMC = Cast<USkinnedMeshComponent>(Template))
+		{
+			if (PropName.Equals(TEXT("SkinnedAsset"), ESearchCase::IgnoreCase) ||
+				PropName.Equals(TEXT("SkeletalMesh"), ESearchCase::IgnoreCase) ||
+				PropName.Equals(TEXT("SkeletalMeshAsset"), ESearchCase::IgnoreCase))
+			{
+				if (USkinnedAsset* NewAsset = Cast<USkinnedAsset>(NewObject); NewAsset || bIsNone)
+				{
+					SMC->SetSkinnedAssetAndUpdate(NewAsset);
+					bWroteValue = true;
+				}
+			}
+		}
+
+		// 2) General: detect UPROPERTY `Setter=` metadata and call the named
+		//    setter via reflection. This honours the engine contract for any
+		//    deprecated/aliased UPROPERTY pair. Setter signature is always
+		//    `void SetX(T NewValue)` so a single-pointer params struct works.
+		if (!bWroteValue)
+		{
+			const FString SetterName = ObjProp->GetMetaData(TEXT("Setter"));
+			if (!SetterName.IsEmpty())
+			{
+				if (UFunction* SetterFunc = Template->GetClass()->FindFunctionByName(*SetterName))
+				{
+					struct FObjectSetterParams { UObject* InValue; } SetterParams;
+					SetterParams.InValue = NewObject;
+					Template->ProcessEvent(SetterFunc, &SetterParams);
+					bWroteValue = true;
+				}
+			}
+		}
+
+		// 3) Fallback: direct field write for properties with no setter contract.
+		if (!bWroteValue)
+		{
+			ObjProp->SetObjectPropertyValue(ValuePtr, NewObject);
+		}
+	}
+	else
+	{
+		const TCHAR* ImportResult = Prop->ImportText_Direct(*Value, ValuePtr, Template, PPF_None);
+		if (!ImportResult)
+		{
+			return FMonolithActionResult::Error(FString::Printf(
+				TEXT("Failed to set property '%s' to value '%s' — check format"), *PropName, *Value));
+		}
 	}
 
-	FBlueprintEditorUtils::MarkBlueprintAsModified(BP);
+	// Fire property-change notifications so setter-driven side effects run
+	// (e.g. SkeletalMeshComponent mirrors SkinnedAsset ↔ SkeletalMesh and
+	// updates render state). Without this, ObjectPtr properties can end up
+	// set in memory but never serialized to the .uasset.
+	{
+		FPropertyChangedEvent ChangeEvent(Prop, EPropertyChangeType::ValueSet);
+		Template->PostEditChangeProperty(ChangeEvent);
+	}
+
+	// What UE actually stored, read before any compile can move the object.
+	FString PostImportValue;
+	Prop->ExportText_Direct(PostImportValue, ValuePtr, ValuePtr, Template, PPF_None);
+	const FString ResolvedPropName = Prop->GetName();
+
+	// PERSISTENCE. A write to an INHERITED NATIVE component lands on the CDO default subobject,
+	// and a write to an Inheritable Component Handler override lands on an ICH record; neither is
+	// re-serialised by MarkBlueprintAsModified alone — both silently revert on the next
+	// reload/recompile. They persist only if the Blueprint is structurally modified AND
+	// recompiled. SCS-template writes keep the lighter handshake.
+	using EComponentSource = MonolithBlueprintComponentResolver::ESource;
+	const bool bNeedsStructuralRecompile =
+		Resolved.Source == EComponentSource::CdoNative || Resolved.Source == EComponentSource::IchOverride;
+
+	bool bPersisted = true;
+	FString PersistNote;
+
+	if (bNeedsStructuralRecompile)
+	{
+		BP->Modify();
+		FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(BP);
+		FKismetEditorUtilities::CompileBlueprint(BP);
+
+		// P1/P2. CompileBlueprint runs ValidateTemplates, which PRUNES any ICH record identical
+		// to its archetype and renames the pruned template into the transient package — so
+		// `Template` and `ValuePtr` may now dangle, and a value equal to the parent's is a silent
+		// no-op. Re-resolve read-only and report the truth rather than echoing a stale pointer.
+		const MonolithBlueprintComponentResolver::FResult After =
+			MonolithBlueprintComponentResolver::Resolve(
+				BP, CompName, UActorComponent::StaticClass(), /*bCreateIchOverride=*/false);
+
+		if (After.IsValid())
+		{
+			if (FProperty* AfterProp = MonolithFindComponentProperty(After.Template->GetClass(), PropName))
+			{
+				const void* AfterPtr = AfterProp->ContainerPtrToValuePtr<void>(After.Template);
+				FString AfterValue;
+				AfterProp->ExportText_Direct(AfterValue, AfterPtr, AfterPtr, After.Template, PPF_None);
+				bPersisted = AfterValue.Equals(PostImportValue);
+				PostImportValue = AfterValue;
+			}
+			if (Resolved.Source == EComponentSource::IchOverride &&
+				After.Source != EComponentSource::IchOverride)
+			{
+				bPersisted = false;
+				PersistNote = TEXT("The value matches the inherited default, so the override record was pruned "
+									"on compile and the component still reports the parent's value.");
+			}
+		}
+		else
+		{
+			bPersisted = false;
+			PersistNote = After.Error;
+		}
+	}
+	else
+	{
+		FBlueprintEditorUtils::MarkBlueprintAsModified(BP);
+	}
+	BP->MarkPackageDirty();
 
 	TSharedPtr<FJsonObject> Root = MakeShared<FJsonObject>();
 	Root->SetStringField(TEXT("component"), CompName);
-	Root->SetStringField(TEXT("property"), Prop->GetName());
+	if (!Resolved.ResolvedName.IsNone())
+	{
+		Root->SetStringField(TEXT("resolved_component"), Resolved.ResolvedName.ToString());
+	}
+	Root->SetStringField(TEXT("source"), MonolithBlueprintComponentResolver::SourceToString(Resolved.Source));
+	Root->SetStringField(TEXT("property"), ResolvedPropName);
 	Root->SetStringField(TEXT("old_value"), OldValue);
-	Root->SetStringField(TEXT("new_value"), Value);
+	Root->SetStringField(TEXT("new_value"), PostImportValue);
+	Root->SetBoolField(TEXT("persisted"), bPersisted);
+	if (!PersistNote.IsEmpty())
+	{
+		Root->SetStringField(TEXT("note"), PersistNote);
+	}
 	Root->SetStringField(TEXT("asset_path"), AssetPath);
 
 	return FMonolithActionResult::Success(Root);

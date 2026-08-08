@@ -157,7 +157,7 @@ void FMonolithUIAnimationActions::RegisterActions(FMonolithToolRegistry& Registr
         TEXT("List all UWidgetAnimation assets on a Widget Blueprint"),
         FMonolithActionHandler::CreateStatic(&HandleListAnimations),
         FParamSchemaBuilder()
-            .Required(TEXT("asset_path"), TEXT("string"), TEXT("Widget Blueprint asset path"))
+            .RequiredAssetPath(TEXT("asset_path"), TEXT("Widget Blueprint asset path"))
             .Build()
     );
 
@@ -166,17 +166,17 @@ void FMonolithUIAnimationActions::RegisterActions(FMonolithToolRegistry& Registr
         TEXT("Get tracks and keyframes for a specific animation on a Widget Blueprint"),
         FMonolithActionHandler::CreateStatic(&HandleGetAnimationDetails),
         FParamSchemaBuilder()
-            .Required(TEXT("asset_path"), TEXT("string"), TEXT("Widget Blueprint asset path"))
+            .RequiredAssetPath(TEXT("asset_path"), TEXT("Widget Blueprint asset path"))
             .Required(TEXT("animation_name"), TEXT("string"), TEXT("Name of the UWidgetAnimation"))
             .Build()
     );
 
     Registry.RegisterAction(
         TEXT("ui"), TEXT("create_animation"),
-        TEXT("Create a new UWidgetAnimation with tracks and keyframes on a Widget Blueprint"),
+        TEXT("[DEPRECATED -- use ui::create_animation_v2 instead] Create a new UWidgetAnimation with tracks and keyframes on a Widget Blueprint. Scheduled for removal one major release out (Phase L marker, 2026-04-26). Response payload is tagged {deprecated: true, use_action: \"ui::create_animation_v2\"}; the v2 surface supports multi-track + cubic / weighted-tangent interpolation that v1 cannot express."),
         FMonolithActionHandler::CreateStatic(&HandleCreateAnimation),
         FParamSchemaBuilder()
-            .Required(TEXT("asset_path"), TEXT("string"), TEXT("Widget Blueprint asset path"))
+            .RequiredAssetPath(TEXT("asset_path"), TEXT("Widget Blueprint asset path"))
             .Required(TEXT("animation_name"), TEXT("string"), TEXT("Name for the new animation"))
             .Required(TEXT("duration"), TEXT("number"), TEXT("Animation duration in seconds"))
             .Optional(TEXT("tracks"), TEXT("array"), TEXT("Array of track definitions: [{\"widget_name\": \"MyWidget\", \"property\": \"opacity|transform|color\", \"keyframes\": [{\"time\": 0.0, \"value\": 1.0}]}]"))
@@ -185,10 +185,10 @@ void FMonolithUIAnimationActions::RegisterActions(FMonolithToolRegistry& Registr
 
     Registry.RegisterAction(
         TEXT("ui"), TEXT("add_animation_keyframe"),
-        TEXT("Add a keyframe to an existing animation track"),
+        TEXT("[DEPRECATED -- use ui::create_animation_v2 (multi-key authoring) or ui::add_bezier_eased_segment instead] Add a single keyframe to an existing animation track. Scheduled for removal one major release out (Phase L marker, 2026-04-26). Response payload is tagged {deprecated: true, use_action: \"ui::create_animation_v2\"}; the v2 surface authors entire tracks at once and supports the cubic / weighted-tangent shapes that v1 cannot express."),
         FMonolithActionHandler::CreateStatic(&HandleAddAnimationKeyframe),
         FParamSchemaBuilder()
-            .Required(TEXT("asset_path"), TEXT("string"), TEXT("Widget Blueprint asset path"))
+            .RequiredAssetPath(TEXT("asset_path"), TEXT("Widget Blueprint asset path"))
             .Required(TEXT("animation_name"), TEXT("string"), TEXT("Name of the UWidgetAnimation"))
             .Required(TEXT("widget_name"), TEXT("string"), TEXT("Target widget name"))
             .Required(TEXT("property"), TEXT("string"), TEXT("Property: opacity, transform, color"))
@@ -203,7 +203,7 @@ void FMonolithUIAnimationActions::RegisterActions(FMonolithToolRegistry& Registr
         TEXT("Remove a UWidgetAnimation from a Widget Blueprint"),
         FMonolithActionHandler::CreateStatic(&HandleRemoveAnimation),
         FParamSchemaBuilder()
-            .Required(TEXT("asset_path"), TEXT("string"), TEXT("Widget Blueprint asset path"))
+            .RequiredAssetPath(TEXT("asset_path"), TEXT("Widget Blueprint asset path"))
             .Required(TEXT("animation_name"), TEXT("string"), TEXT("Name of the animation to remove"))
             .Build()
     );
@@ -433,7 +433,7 @@ FMonolithActionResult FMonolithUIAnimationActions::HandleCreateAnimation(const T
 
     // Create the UMovieScene
     UMovieScene* MovieScene = NewObject<UMovieScene>(
-        NewAnim, FName(*(AnimationName + TEXT("_MovieScene"))), RF_Transactional);
+        NewAnim, NewAnim->GetFName(), RF_Transactional);
     NewAnim->MovieScene = MovieScene;
 
     // Configure tick resolution and display rate
@@ -690,6 +690,11 @@ FMonolithActionResult FMonolithUIAnimationActions::HandleCreateAnimation(const T
     Result->SetNumberField(TEXT("tracks_created"), TrackCount);
     Result->SetNumberField(TEXT("keyframes_created"), KeyframeCount);
     Result->SetBoolField(TEXT("compiled"), true);
+    // Phase L deprecation hint -- v1 surface scheduled for removal one major release out.
+    // Same {deprecated, use_action} payload shape used elsewhere in the registry for
+    // cross-namespace alias deprecation, so callers can branch on a single tag.
+    Result->SetBoolField(TEXT("deprecated"), true);
+    Result->SetStringField(TEXT("use_action"), TEXT("ui::create_animation_v2"));
     return FMonolithActionResult::Success(Result);
 }
 
@@ -866,6 +871,9 @@ FMonolithActionResult FMonolithUIAnimationActions::HandleAddAnimationKeyframe(co
         Result->SetBoolField(TEXT("binding_created"), true);
         Result->SetBoolField(TEXT("track_created"), true);
         Result->SetBoolField(TEXT("added"), true);
+        // Phase L deprecation hint -- v1 surface scheduled for removal one major release out.
+        Result->SetBoolField(TEXT("deprecated"), true);
+        Result->SetStringField(TEXT("use_action"), TEXT("ui::create_animation_v2"));
         return FMonolithActionResult::Success(Result);
     }
 
@@ -896,10 +904,9 @@ FMonolithActionResult FMonolithUIAnimationActions::HandleRemoveAnimation(const T
             UMovieScene* MovieScene = WBP->Animations[i]->GetMovieScene();
             if (MovieScene)
             {
-                for (int32 p = 0; p < MovieScene->GetPossessableCount(); ++p)
+                if (MovieScene->GetPossessableCount() > 0)
                 {
-                    AnimGuid = MovieScene->GetPossessable(p).GetGuid();
-                    break; // We just need one to identify bindings
+                    AnimGuid = MovieScene->GetPossessable(0).GetGuid(); // We just need one to identify bindings
                 }
             }
             break;

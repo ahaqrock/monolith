@@ -5,7 +5,7 @@ description: Use when creating, editing, or inspecting Niagara particle systems 
 
 # Unreal Niagara VFX Workflows
 
-You have access to **Monolith** with 96 Niagara actions via `niagara_query()`.
+You have access to **Monolith** with 129 Niagara actions via `niagara_query()`.
 
 ## Discovery
 
@@ -29,6 +29,30 @@ All asset paths follow UE content browser format (no .uasset extension):
 - `emitter` — emitter name (string)
 - `module_node` — module GUID returned by `get_ordered_modules` (NOT module display name)
 
+## Cross-Namespace Capabilities
+
+These already-working features span multiple Monolith namespaces and are useful during Niagara workflows:
+
+### Texture/Material Preview
+Agents can call `material_query("render_preview", { "asset_path": "/Game/SomeTexture" })` to preview textures or materials before assigning them to renderers. Works with any texture or material asset path.
+
+### Module Stage Info from get_ordered_modules
+`get_ordered_modules` already returns a `usage` field per module indicating which stage it belongs to (e.g. `"Emitter Update"`, `"Particle Spawn"`). There is no need for a separate stage query — the stage is included in the standard module listing.
+
+For selector-based shared-graph stages, pass an explicit selector when needed (PR #65):
+- `usage: "particle_simulation_stage"` with `usage_id`, `stage_name`, or `stage_index`
+- `usage: "particle_event"` with `usage_id` or `handler_index`
+
+These selectors work on `get_ordered_modules`, `add_module`, `move_module`, and `duplicate_module`.
+
+`add_event_handler` only creates the handler and its `ParticleEventScript` container — it does **not** auto-add `ReceiveDeathEvent` / `ReceiveLocationEvent`, and it rejects an inter-emitter handler whose `source_emitter` cannot be resolved. For event-driven effects like fireworks, add the matching `Receive<Event>` module to the `particle_event` script (target it with the selector above) and set required payload fields such as `Position` to `Apply`.
+
+### Available Parameters with Usage Filter
+`get_available_parameters` with `usage: "particle"` lists all particle attributes including compiled emitter attributes. This is the fastest way to discover what bindings are available without inspecting individual modules.
+
+### CustomHlsl Module Input Fallback
+`set_module_input_value` automatically detects CustomHlsl modules and uses pin defaults directly as a fallback path. This means you can set inputs on custom HLSL modules the same way as built-in modules — no special handling required.
+
 ## Action Reference
 
 ### System Management (9)
@@ -45,19 +69,21 @@ All asset paths follow UE content browser format (no .uasset extension):
 | `set_system_property` | `asset_path`, `property`, `value` | Set system-level properties (WarmupTime, bDeterminism, bFixedTickDelta, RandomSeed, MaxPoolSize, etc.). Snake_case aliases supported |
 | `request_compile` | `asset_path` | Force recompile the system |
 
-### Read / Inspection (7 + 4 new summary)
+### Read / Inspection (7 + 4 summary + 3 new)
 | Action | Key Params | Purpose |
 |--------|-----------|---------|
 | `list_emitters` | `asset_path` | List all emitters (name, index, enabled, sim_target, renderer_count, GUID) |
 | `list_renderers` | `asset_path`, `emitter` | List renderers (`type` short name, index, enabled, material) |
-| `list_module_scripts` | `query` | Search module scripts. Space-separated queries work ("Gravity Force") |
+| `list_module_scripts` | `query`, `include_metadata`? | Search module scripts. `include_metadata: true` loads each to get ModuleUsageBitmask, Category, Description |
+| `list_systems` | `search`?, `path`?, `limit`? | Search/list NiagaraSystem assets, optional path and keyword filter |
 | `list_renderer_properties` | `asset_path`, `emitter`, `renderer` | List editable properties on a renderer |
 | `list_emitter_properties` | `asset_path`, `emitter` | Discover what set_emitter_property accepts (reflection-based) |
-| `get_ordered_modules` | `asset_path`, `emitter` | Get modules with GUIDs (needed for module actions) |
+| `get_ordered_modules` | `asset_path`, `emitter`, `usage`?, `usage_id`?, `handler_index`?, `stage_name`?, `stage_index`? | Get modules with GUIDs and `usage` stage field (needed for module actions). Selector params target `particle_event` / `particle_simulation_stage` scripts (PR #65) |
 | `get_system_diagnostics` | `asset_path` | Compile errors, warnings, incompatibility checks |
 | `get_system_summary` | `asset_path` | One-call overview: emitters, user params, module counts, renderer types |
 | `get_emitter_summary` | `asset_path`, `emitter` | Deep emitter view: modules per stage, renderers, event handlers |
 | `get_module_input_value` | `asset_path`, `emitter`, `module_node`, `input` | Read current override value (literal, bound, DI, or dynamic input) |
+| `get_module_script_inputs` | `script_path` | Pre-add introspection: query module inputs, valid stages, metadata WITHOUT adding |
 | `validate_system` | `asset_path` | Pre-compile validation: GPU+Light error, missing materials, bounds warnings |
 
 ### System Management (9 + 5 new)
@@ -80,15 +106,16 @@ All asset paths follow UE content browser format (no .uasset extension):
 | `request_compile` | `asset_path` | Force recompile |
 | `get_module_graph` | `asset_path`, `emitter`, `module_node` | Get module's internal graph |
 
-### Module Editing (9)
+### Module Editing (10)
 | Action | Key Params | Purpose |
 |--------|-----------|---------|
 | `get_module_inputs` | `asset_path`, `emitter`, `module_node` | List all inputs on a module (includes DI curve data; returns short names) |
-| `add_module` | `asset_path`, `emitter`, `module_path`, `stage` | Add a module to an emitter stage |
+| `add_module` | `asset_path`, `emitter`, `module_path`, `stage` (or `usage` + `usage_id`?/`handler_index`?/`stage_name`?/`stage_index`?) | Add a module to an emitter stage, including `particle_event` and simulation-stage scripts via selectors (PR #65) |
 | `remove_module` | `asset_path`, `emitter`, `module_node` | Remove a module |
+| `clear_emitter_modules` | `asset_path`, `emitter`, `usage`? | Remove ALL modules from an emitter (optionally filter by stage) |
 | `move_module` | `asset_path`, `emitter`, `module_node`, `new_index` | Reorder a module (preserves input overrides) |
 | `set_module_enabled` | `asset_path`, `emitter`, `module_node`, `enabled` | Enable/disable a module |
-| `set_module_input_value` | `asset_path`, `emitter`, `module_node`, `input`, `value` | Set a module input to a literal value |
+| `set_module_input_value` | `asset_path`, `emitter`, `module_node`, `input`, `value` | Set a module input to a literal value. Auto-detects CustomHlsl modules and uses pin defaults directly |
 | `set_module_input_binding` | `asset_path`, `emitter`, `module_node`, `input`, `binding` | Bind a module input to a parameter |
 | `set_module_input_di` | `asset_path`, `emitter`, `module_node`, `input`, `di_class` | Set a data interface on a module input. Auto-resolves DI class names |
 | `set_static_switch_value` | `asset_path`, `emitter`, `module_node`, `input`, `value` | Set a static switch value (bool: true/false, enum: value name, int: number) |
@@ -105,6 +132,11 @@ All asset paths follow UE content browser format (no .uasset extension):
 | `remove_user_parameter` | `asset_path`, `name` | Remove a user parameter |
 | `set_parameter_default` | `asset_path`, `parameter`, `value` | Set parameter default value |
 | `set_curve_value` | `asset_path`, `emitter`, `module_node`, `input`, `keys` | Set curve keys on a module input |
+
+### Composite Helpers (1)
+| Action | Key Params | Purpose |
+|--------|-----------|---------|
+| `set_spawn_shape` | `asset_path`, `emitter`, `shape` | Set spawn location shape. Shapes: Cylinder, Sphere, Box, Cone, Torus, Grid, GridV2, Line, Ring, Disc, Wedge, CurlNoise, SkelMesh, StaticMesh, Shape (V2). Line/Ring/Disc use ShapeLocation V2 |
 
 ### DI & Curve Configuration (2 new)
 | Action | Key Params | Purpose |
@@ -127,7 +159,7 @@ All asset paths follow UE content browser format (no .uasset extension):
 ### Event Handlers (4)
 | Action | Key Params | Purpose |
 |--------|-----------|---------|
-| `add_event_handler` | `asset_path`, `emitter`, `event_name`, `source_emitter`? | Add inter-emitter event handler |
+| `add_event_handler` | `asset_path`, `emitter`, `event_name`, `source_emitter` | Add inter-emitter event handler. `source_emitter` must resolve for cross-emitter links (unresolved = rejected). Returns `handler_index` + `usage_id` + `usage`; does NOT auto-add `Receive<Event>` modules (PR #65) |
 | `get_event_handlers` | `asset_path`, `emitter` | Read all event handlers with full properties |
 | `set_event_handler_property` | `asset_path`, `emitter`, `handler_index`/`usage_id`, `property`, `value` | Modify event handler property |
 | `remove_event_handler` | `asset_path`, `emitter`, `handler_index`/`usage_id` | Remove an event handler |
@@ -140,6 +172,28 @@ All asset paths follow UE content browser format (no .uasset extension):
 | `set_simulation_stage_property` | `asset_path`, `emitter`, `stage_index`/`stage_name`, `property`, `value` | Modify sim stage property |
 | `remove_simulation_stage` | `asset_path`, `emitter`, `stage_index`/`stage_name` | Remove a simulation stage |
 
+### Temporal Control (9)
+Composite, intent-named writers that replace scattered timing edits (`set_system_property` + `set_static_switch_value` + `set_module_input_value` round-trips against `EmitterState` / `InitializeParticle`).
+
+| Action | Key Params | Purpose |
+|--------|-----------|---------|
+| `get_system_timing` | `asset_path` | Bundle read: WarmupTime, WarmupTickCount, WarmupTickDelta, bFixedTickDelta, FixedTickDeltaTime, bRequireCurrentFrameData |
+| `set_warmup_profile` | `asset_path`, `warmup_time`, `warmup_tick_delta`? | Composite warmup write. Returns the engine-resolved (time, count, delta) triple so you can observe the ResolveWarmupTickCount snap |
+| `set_fixed_tick_delta` | `asset_path`, `enabled`, `fixed_delta_time`? | Toggle bFixedTickDelta with optional delta value |
+| `set_require_current_frame_data` | `asset_path`, `enabled` | Toggle bRequireCurrentFrameData |
+| `set_emitter_loop_profile` | `asset_path`, `emitter`?, `loop_behavior`?, `loop_duration`?, `loop_delay`?, `loop_count`?, `loop_delay_enabled`?, `loop_duration_mode`? | Composite EmitterState loop write. `loop_behavior`: `Once`/`Infinite`/`Multiple`. **Stateless-aware:** if `asset_path` resolves to a `UNiagaraStatelessEmitter`, omit `emitter` and the action dispatches into the stateless reflection write-path (response includes `stateless: true`). `loop_duration_mode` (`Fixed`/`Infinite`, maps to `ENiagaraLoopDurationMode`) is stateless-only — stateful path warns if supplied |
+| `get_emitter_timing_summary` | `asset_path`, `emitter`? | Read aggregator: loop topology + sim stages + InitializeParticle lifetime fields. Omit `emitter` for all. **Stateless-aware:** standalone `UNiagaraStatelessEmitter` asset paths return `stateless: true`, `null` lifetime fields, and `sim_stages: []` |
+| `set_sim_stage_iteration_count` | `asset_path`, `emitter`, `stage_index`/`stage_name`, `iteration_count` | Alias over set_simulation_stage_property for NumIterations |
+| `set_sim_stage_execute_behavior` | `asset_path`, `emitter`, `stage_index`/`stage_name`, `execute_behavior` | Alias for ExecuteBehavior. `Always`/`OnSimulationReset`/`NotOnSimulationReset` |
+| `set_particle_lifetime` | `asset_path`, `emitter`, `min`, `max`? | Convenience write to InitializeParticle. `min` only → Direct mode constant. `min` + `max` → Random mode min/max |
+
+### Stateless Emitters (1)
+`UNiagaraStatelessEmitter` (Lightweight Emitter) is a standalone emitter storage class distinct from `UNiagaraEmitter`. Lives outside the Niagara System wrapper — pass the asset path directly to the stateless-aware actions below. `set_emitter_loop_profile` and `get_emitter_timing_summary` (above) auto-detect standalone stateless assets and route to a reflection-based write/read against the protected `EmitterState` (`FNiagaraEmitterStateData`) UPROPERTY.
+
+| Action | Key Params | Purpose |
+|--------|-----------|---------|
+| `create_stateless_emitter` | `save_path` | Create a standalone `UNiagaraStatelessEmitter` (Lightweight Emitter) asset. No system wrapper needed — pair with the stateless-aware branches of `set_emitter_loop_profile` and `get_emitter_timing_summary` |
+
 ### NPC (Niagara Parameter Collections) (5)
 | Action | Key Params | Purpose |
 |--------|-----------|---------|
@@ -149,12 +203,14 @@ All asset paths follow UE content browser format (no .uasset extension):
 | `remove_npc_parameter` | `asset_path`, `name` | Remove parameter from NPC |
 | `set_npc_default` | `asset_path`, `name`, `value` | Set default value for NPC parameter |
 
-### Effect Types (3)
+### Effect Types & Scalability (5)
 | Action | Key Params | Purpose |
 |--------|-----------|---------|
 | `create_effect_type` | `save_path`, `cull_reaction`?, `max_distance`? | Create UNiagaraEffectType asset |
 | `get_effect_type` | `asset_path` | Read all scalability settings |
 | `set_effect_type_property` | `asset_path`, `property`, `value` | Set effect type property |
+| `get_scalability_settings` | `asset_path` | Read per-quality-level scalability configs from an effect type |
+| `set_scalability_settings` | `asset_path`, `settings` | Set per-quality-level scalability configs (distance, instance counts, proxies) |
 
 ### Advanced (6)
 | Action | Key Params | Purpose |
@@ -162,11 +218,17 @@ All asset paths follow UE content browser format (no .uasset extension):
 | `rename_emitter` | `asset_path`, `emitter`, `name` | Rename an emitter |
 | `get_emitter_property` | `asset_path`, `emitter`, `property` | Read a single emitter property |
 | `get_module_output_parameters` | `asset_path`, `emitter`, `module_node` | What attributes a module writes to |
-| `get_available_parameters` | `asset_path`, `emitter`?, `usage`? | List all bindable parameters |
+| `get_available_parameters` | `asset_path`, `emitter`?, `usage`? | List all bindable parameters. Use `usage: "particle"` to get all particle attributes including compiled emitter attributes |
 | `diff_systems` | `asset_path_a`, `asset_path_b`, `detail_level`? | Compare two systems |
 | `save_emitter_as_template` | `asset_path`, `emitter`, `save_path` | Extract emitter to standalone asset |
 | `clone_module_overrides` | `asset_path`, `source_emitter`, `source_module`, `target_emitter`, `target_module` | Copy input overrides between modules |
+| `duplicate_module` | `asset_path`, `source_emitter`, `source_module_node`, `target_emitter`?, `target_usage`?, `target_index`? | Duplicate a module with all overrides (composite of add_module + clone_module_overrides) |
+| `get_emitter_parent` | `asset_path`, `emitter` | Get parent emitter asset path (read-only) |
+| `rename_user_parameter` | `asset_path`, `old_name`, `new_name` | Rename user param and update all module bindings. HLSL string refs NOT updated |
 | `preview_system` | `asset_path`, `seek_time`?, `resolution`? | Capture preview screenshot |
+| `save_system` | `asset_path`, `only_if_dirty`? | Save any Niagara asset to disk |
+| `get_static_switch_value` | `asset_path`, `emitter`, `module_node`, `input`? | Get static switch value(s) — omit input to list all |
+| `import_system_spec` | `asset_path`, `spec`, `mode`? | Overwrite existing system with JSON spec |
 
 ### Renderers (6)
 | Action | Key Params | Purpose |
@@ -184,27 +246,40 @@ All asset paths follow UE content browser format (no .uasset extension):
 | `batch_execute` | `asset_path`, `commands` | Execute multiple actions in sequence |
 | `create_system_from_spec` | `spec` | Create a complete system from a JSON specification |
 
-### Data Interface & HLSL (2)
+### Data Interface & HLSL (3)
 | Action | Key Params | Purpose |
 |--------|-----------|---------|
 | `get_di_functions` | `di_class` | List functions available on a data interface class |
+| `get_di_properties` | `di_class` | Inspect editable properties + function signatures on a DI class via CDO reflection |
 | `get_compiled_gpu_hlsl` | `asset_path`, `emitter` | Get the compiled GPU HLSL for an emitter (auto-compiles if needed) |
 
-### Custom HLSL Module/Function Creation (2)
+### Custom HLSL Module/Function Creation (4)
 | Action | Key Params | Description |
 |--------|-----------|-------------|
-| `create_module_from_hlsl` | `name`, `save_path`, `hlsl`, `inputs[]`, `outputs[]` | Create a standalone Niagara module from custom HLSL |
-| `create_function_from_hlsl` | `name`, `save_path`, `hlsl`, `inputs[]`, `outputs[]` | Create a reusable Niagara function from custom HLSL |
+| `create_module_from_hlsl` | `name`, `save_path`, `hlsl`, `inputs[]`, `outputs[]` | Create a standalone Niagara module from custom HLSL. Generates a ParameterMap bridge graph, preserves DI input types (NeighborGrid3D / Grid3D / ParticleRead), and strictly validates input/output types — unknown types hard-fail (PR #65) |
+| `create_function_from_hlsl` | `name`, `save_path`, `hlsl`, `inputs[]`, `outputs[]` | Create a reusable Niagara function from custom HLSL (same validation as above) |
+| `get_custom_hlsl_text` | `script_path`, `node_guid`? | Read HLSL source from a `CustomHlsl` node via UPROPERTY reflection; `node_guid` disambiguates multi-node scripts (PR #65) |
+| `set_custom_hlsl_text` | `script_path`, `hlsl`, `node_guid`? | Overwrite a `CustomHlsl` node's HLSL under `Modify()` + transaction with recompile (PR #65) |
 
 **Input/output format:** `[{"name": "InValue", "type": "float"}, {"name": "Velocity", "type": "vec3"}]`
 **Supported types:** `float`, `int`, `bool`, `vec2`, `vec3`, `vec4`, `color`, `position`, `quat`, `matrix`
 
-**HLSL body rules:**
-- Use bare input names in HLSL (e.g. `InValue`, NOT `Module.InValue`)
-- **Outputs must use bare names** (e.g. `OutValue`, NOT `Particles.Color`) — dots in output names generate broken HLSL (`Out_Particles.Color` → struct member access parse error)
-- To write particle attributes, write directly to `Particles.X` in the HLSL body (ParameterMap resolution handles it) — don't put them in the outputs array
-- The compiler generates `In_X` for inputs and `Out_X` for outputs internally
-- Can't swizzle ParameterMap variables directly (`Particles.Color.xyz` is one token) — assign to local first: `float4 C = Particles.Color;`
+**CRITICAL: Before writing custom HLSL, read [`Plugins/Monolith/Docs/NIAGARA_HLSL_GUIDE.md`](../../Docs/NIAGARA_HLSL_GUIDE.md) for the complete body rules.**
+
+**HLSL body rules (summary):**
+1. Use bare input/output names (e.g. `InValue` / `OutValue`, NOT `Module.InValue`) — the compiler generates `In_X` / `Out_X` internally.
+2. Custom HLSL is injected inside an existing function body — global vars, bare functions, namespaces, and `::` static calls are invalid.
+3. Functions must be wrapped in a struct; instantiate the struct explicitly before calling methods.
+4. Struct methods cannot reach outer-scope variables — pass all inputs, constants, and Data Interfaces explicitly as parameters.
+5. **GPU ONLY:** in GPU simulation you CAN directly read/write `Particles.Velocity`, `Particles.Position`, etc., but MUST wrap in `#if GPU_SIMULATION ... #endif`. CPU simulation does NOT support `Particles.*` — use output parameters instead.
+6. CAN access Data Interface functions if a DI is passed as input (e.g. a Grid3D input enables `SamplePreviousGridVector3Value`).
+7. Grid attribute names are strings — `"Velocity"` in a Grid API call is a channel name, NOT an output variable reference.
+8. DI sampling behaves like GPU resource access — `SamplePrevious*` reads previous-frame state, not current-frame writes.
+9. Wrap all GPU-only APIs with `#if GPU_SIMULATION ... #endif`.
+10. Assign output defaults BEFORE any `#if GPU_SIMULATION` block so the CPU fallback path stays valid.
+11. Niagara HLSL requires strict type matching — avoid implicit casts between `float` / `float2` / `float3` / `int` / `bool`.
+12. Use unique struct names (avoid generic `FMath`) to prevent generated-shader symbol collisions across Custom nodes.
+- Can't swizzle ParameterMap variables directly (`Particles.Color.xyz` is one token) — assign to a local first: `float4 C = Particles.Color;`
 
 ## Common Workflows
 
@@ -251,6 +326,78 @@ niagara_query({ action: "add_module", params: { asset_path: "/Game/VFX/NS_Sparks
 niagara_query({ action: "list_renderer_properties", params: { asset_path: "/Game/VFX/NS_Sparks", emitter: "Fountain", renderer: "SpriteRenderer" } })
 niagara_query({ action: "set_renderer_property", params: { asset_path: "/Game/VFX/NS_Sparks", emitter: "Fountain", renderer: "SpriteRenderer", property: "SubImageSize", value: "4,4" } })
 ```
+
+### Preview a texture before using it
+```
+material_query({ action: "render_preview", params: { asset_path: "/Game/VFX/Textures/T_Smoke" } })
+```
+
+### Temporal control — configure an emitter loop in one call
+
+Goal: make `Fountain` loop 3 times over 2.5 seconds with a 0.5-second delay between iterations.
+
+```
+niagara_query({ action: "set_emitter_loop_profile", params: {
+  asset_path: "/Game/VFX/NS_Sparks",
+  emitter: "Fountain",
+  loop_behavior: "Multiple",
+  loop_count: 3,
+  loop_duration: 2.5,
+  loop_delay: 0.5,
+  loop_delay_enabled: true
+}})
+```
+
+One call replaces five: two `set_static_switch_value` (Loop Behavior, UseLoopDelay) + three `set_module_input_value` (Loop Duration, Loop Delay, Loop Count) against the EmitterState module.
+
+Before changing topology, inspect it:
+```
+niagara_query({ action: "get_emitter_timing_summary", params: {
+  asset_path: "/Game/VFX/NS_Sparks", emitter: "Fountain"
+}})
+```
+Returns loop topology + sim stages + InitializeParticle lifetime fields in one response — no need to walk `get_ordered_modules` → `get_module_inputs` per emitter.
+
+For a fire-and-forget burst over 0.4s with no looping:
+```
+niagara_query({ action: "set_emitter_loop_profile", params: {
+  asset_path: "/Game/VFX/NS_Impact",
+  emitter: "Sparks",
+  loop_behavior: "Once",
+  loop_duration: 0.4
+}})
+```
+
+### Create + configure a Lightweight Emitter end-to-end
+
+`UNiagaraStatelessEmitter` (Lightweight Emitter) is a separate asset class — no `UNiagaraSystem` wrapper needed. Pass the standalone asset path directly to the stateless-aware temporal-control actions; they detect the class and route to a reflection-based write/read against the protected `EmitterState` (`FNiagaraEmitterStateData`) UPROPERTY.
+
+```
+// 1. Create the asset
+niagara_query({ action: "create_stateless_emitter", params: {
+  save_path: "/Game/MyEmitters/NSE_Foo"
+}})
+
+// 2. Configure loop topology — no `emitter` param needed for standalone stateless assets
+niagara_query({ action: "set_emitter_loop_profile", params: {
+  asset_path: "/Game/MyEmitters/NSE_Foo",
+  loop_behavior: "Multiple",
+  loop_duration: 2.5,
+  loop_count: 3,
+  loop_delay: 0.5,
+  loop_delay_enabled: true,
+  loop_duration_mode: "Fixed"
+}})
+// Response includes `stateless: true`
+
+// 3. Round-trip verification
+niagara_query({ action: "get_emitter_timing_summary", params: {
+  asset_path: "/Game/MyEmitters/NSE_Foo"
+}})
+// Response: `stateless: true`, loop topology populated, lifetime fields null, sim_stages: []
+```
+
+`loop_duration_mode` (`"Fixed"` / `"Infinite"` — maps to `ENiagaraLoopDurationMode`) is stateless-only. The stateful `EmitterState` module has no equivalent input; supplying it on a stateful path emits a warning.
 
 ## Working with Particle Materials
 
@@ -312,14 +459,14 @@ When creating fire+light effects, do NOT put the Light Renderer on a GPU emitter
 
 ## Rules
 
-- Use `monolith_discover("niagara")` to see per-action param schemas — there are 96 actions
+- Use `monolith_discover("niagara")` to list action names + one-line descriptions (terse by default) — there are 129 actions. For an action's full param schema call `describe_query action_schema` (or pass `detail=true`)
 - The primary asset param is `asset_path`, NOT `system` or `asset`
 - Module actions require `module_node` (a GUID) — get it from `get_ordered_modules`
 - Module stages: `Emitter Spawn`, `Emitter Update`, `Particle Spawn`, `Particle Update`, `Render`
 - User parameters are the main interface for Blueprint/C++ control of effects
 - Parameter actions now accept the `User.` prefix (e.g. `User.MyParam`) in addition to bare names
 - `di_class` for `set_module_input_di` accepts both `UNiagaraDataInterfaceCurve` and `NiagaraDataInterfaceCurve` — U prefix is optional (auto-resolved)
-- `create_module_from_hlsl` / `create_function_from_hlsl`: use bare input/output names (no dots — `InColor` not `Module.InColor`). Write to particle attributes via `Particles.X` in the HLSL body. Inputs are fully overridable via `set_module_input_value` after adding to a system.
+- **HLSL modules:** before writing custom HLSL, ALWAYS read [`Plugins/Monolith/Docs/NIAGARA_HLSL_GUIDE.md`](../../Docs/NIAGARA_HLSL_GUIDE.md) for the complete rules. **Key CPU/GPU difference:** GPU simulation CAN directly write `Particles.Velocity` / `Particles.Position` etc. (must wrap in `#if GPU_SIMULATION`); CPU simulation does NOT support `Particles.*` — use output parameters instead. Use bare input/output names (`InColor`, not `Module.InColor`); inputs stay overridable via `set_module_input_value`. Read/overwrite existing `CustomHlsl` nodes with `get_custom_hlsl_text` / `set_custom_hlsl_text`.
 - When creating VFX, always dispatch material agent FIRST, then assign materials after they're created
 - Verify materials exist before assigning them to renderers
 

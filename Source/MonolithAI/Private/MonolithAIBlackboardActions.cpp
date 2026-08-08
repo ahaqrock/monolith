@@ -287,7 +287,7 @@ void FMonolithAIBlackboardActions::RegisterActions(FMonolithToolRegistry& Regist
 		TEXT("Create a new Blackboard Data asset"),
 		FMonolithActionHandler::CreateStatic(&HandleCreateBlackboard),
 		FParamSchemaBuilder()
-			.Required(TEXT("save_path"), TEXT("string"), TEXT("Asset save path (e.g. /Game/AI/BB_Enemy)"))
+			.RequiredAssetPath(TEXT("save_path"), TEXT("Asset save path (e.g. /Game/AI/BB_Enemy)"))
 			.Optional(TEXT("name"), TEXT("string"), TEXT("Asset name (derived from save_path if omitted)"))
 			.Optional(TEXT("parent_bb"), TEXT("string"), TEXT("Parent blackboard asset path for key inheritance"))
 			.Build());
@@ -297,7 +297,7 @@ void FMonolithAIBlackboardActions::RegisterActions(FMonolithToolRegistry& Regist
 		TEXT("Full JSON dump of all blackboard keys with types; inherited keys marked"),
 		FMonolithActionHandler::CreateStatic(&HandleGetBlackboard),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blackboard asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blackboard asset path"))
 			.Build());
 
 	// 3. list_blackboards
@@ -305,7 +305,7 @@ void FMonolithAIBlackboardActions::RegisterActions(FMonolithToolRegistry& Regist
 		TEXT("List all UBlackboardData assets in the project"),
 		FMonolithActionHandler::CreateStatic(&HandleListBlackboards),
 		FParamSchemaBuilder()
-			.Optional(TEXT("path_filter"), TEXT("string"), TEXT("Only include assets under this path prefix"))
+			.OptionalAssetPath(TEXT("path_filter"), TEXT("Only include assets under this path prefix"))
 			.Build());
 
 	// 4. delete_blackboard
@@ -313,7 +313,7 @@ void FMonolithAIBlackboardActions::RegisterActions(FMonolithToolRegistry& Regist
 		TEXT("Delete a Blackboard Data asset"),
 		FMonolithActionHandler::CreateStatic(&HandleDeleteBlackboard),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blackboard asset path to delete"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blackboard asset path to delete"))
 			.Build());
 
 	// 5. duplicate_blackboard
@@ -321,8 +321,8 @@ void FMonolithAIBlackboardActions::RegisterActions(FMonolithToolRegistry& Regist
 		TEXT("Deep copy a Blackboard Data asset to a new path"),
 		FMonolithActionHandler::CreateStatic(&HandleDuplicateBlackboard),
 		FParamSchemaBuilder()
-			.Required(TEXT("source_path"), TEXT("string"), TEXT("Source blackboard asset path"))
-			.Required(TEXT("dest_path"), TEXT("string"), TEXT("Destination asset path for the copy"))
+			.RequiredAssetPath(TEXT("source_path"), TEXT("Source blackboard asset path"))
+			.RequiredAssetPath(TEXT("dest_path"), TEXT("Destination asset path for the copy"))
 			.Build());
 
 	// 6. add_bb_key
@@ -330,7 +330,7 @@ void FMonolithAIBlackboardActions::RegisterActions(FMonolithToolRegistry& Regist
 		TEXT("Add a key to a Blackboard (Bool/Int/Float/String/Name/Vector/Rotator/Object/Class/Enum/NativeEnum)"),
 		FMonolithActionHandler::CreateStatic(&HandleAddBBKey),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blackboard asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blackboard asset path"))
 			.Required(TEXT("key_name"), TEXT("string"), TEXT("Name for the new key"))
 			.Required(TEXT("key_type"), TEXT("string"), TEXT("Key type: Bool, Int, Float, String, Name, Vector, Rotator, Object, Class, Enum, NativeEnum"))
 			.Optional(TEXT("description"), TEXT("string"), TEXT("Optional description for the key"))
@@ -344,7 +344,7 @@ void FMonolithAIBlackboardActions::RegisterActions(FMonolithToolRegistry& Regist
 		TEXT("Remove a key from a Blackboard"),
 		FMonolithActionHandler::CreateStatic(&HandleRemoveBBKey),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blackboard asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blackboard asset path"))
 			.Required(TEXT("key_name"), TEXT("string"), TEXT("Key name to remove"))
 			.Build());
 
@@ -353,7 +353,7 @@ void FMonolithAIBlackboardActions::RegisterActions(FMonolithToolRegistry& Regist
 		TEXT("Rename a key in a Blackboard"),
 		FMonolithActionHandler::CreateStatic(&HandleRenameBBKey),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blackboard asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blackboard asset path"))
 			.Required(TEXT("old_name"), TEXT("string"), TEXT("Current key name"))
 			.Required(TEXT("new_name"), TEXT("string"), TEXT("New key name"))
 			.Build());
@@ -363,7 +363,7 @@ void FMonolithAIBlackboardActions::RegisterActions(FMonolithToolRegistry& Regist
 		TEXT("Detailed info for a single blackboard key (type, base class filter, allowed types, etc.)"),
 		FMonolithActionHandler::CreateStatic(&HandleGetBBKeyDetails),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blackboard asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blackboard asset path"))
 			.Required(TEXT("key_name"), TEXT("string"), TEXT("Key name to inspect"))
 			.Build());
 
@@ -372,7 +372,7 @@ void FMonolithAIBlackboardActions::RegisterActions(FMonolithToolRegistry& Regist
 		TEXT("Add multiple keys to a Blackboard at once"),
 		FMonolithActionHandler::CreateStatic(&HandleBatchAddBBKeys),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blackboard asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blackboard asset path"))
 			.Required(TEXT("keys"), TEXT("array"), TEXT("Array of key objects, each with: name (string), type (string), description? (string), base_class? (string), enum_type? (string)"))
 			.Build());
 
@@ -381,8 +381,8 @@ void FMonolithAIBlackboardActions::RegisterActions(FMonolithToolRegistry& Regist
 		TEXT("Set or change the parent Blackboard for key inheritance"),
 		FMonolithActionHandler::CreateStatic(&HandleSetBBParent),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blackboard asset path"))
-			.Required(TEXT("parent_path"), TEXT("string"), TEXT("Parent blackboard path (empty string to clear parent)"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blackboard asset path"))
+			.RequiredAssetPath(TEXT("parent_path"), TEXT("Parent blackboard path (empty string to clear parent)"))
 			.Build());
 
 	// 12. compare_blackboards
@@ -390,8 +390,8 @@ void FMonolithAIBlackboardActions::RegisterActions(FMonolithToolRegistry& Regist
 		TEXT("Diff two Blackboards: added, removed, and changed keys"),
 		FMonolithActionHandler::CreateStatic(&HandleCompareBlackboards),
 		FParamSchemaBuilder()
-			.Required(TEXT("path_a"), TEXT("string"), TEXT("First blackboard asset path"))
-			.Required(TEXT("path_b"), TEXT("string"), TEXT("Second blackboard asset path"))
+			.RequiredAssetPath(TEXT("path_a"), TEXT("First blackboard asset path"))
+			.RequiredAssetPath(TEXT("path_b"), TEXT("Second blackboard asset path"))
 			.Build());
 }
 
@@ -448,7 +448,7 @@ FMonolithActionResult FMonolithAIBlackboardActions::HandleCreateBlackboard(const
 	FString ParentPath = Params->GetStringField(TEXT("parent_bb"));
 	if (!ParentPath.IsEmpty())
 	{
-		UObject* ParentObj = StaticLoadObject(UBlackboardData::StaticClass(), nullptr, *ParentPath);
+		UObject* ParentObj = FMonolithAssetUtils::LoadAssetByPath(UBlackboardData::StaticClass(), ParentPath);
 		UBlackboardData* ParentBB = Cast<UBlackboardData>(ParentObj);
 		if (!ParentBB)
 		{
@@ -586,7 +586,7 @@ FMonolithActionResult FMonolithAIBlackboardActions::HandleDeleteBlackboard(const
 	}
 
 	// Load the asset to delete
-	UObject* Asset = StaticLoadObject(UBlackboardData::StaticClass(), nullptr, *AssetPath);
+	UObject* Asset = FMonolithAssetUtils::LoadAssetByPath(UBlackboardData::StaticClass(), AssetPath);
 	if (!Asset)
 	{
 		return FMonolithActionResult::Error(FString::Printf(TEXT("Asset not found: %s"), *AssetPath));
@@ -624,21 +624,38 @@ FMonolithActionResult FMonolithAIBlackboardActions::HandleDuplicateBlackboard(co
 		return ErrResult;
 	}
 
+	bool bOverwrite = false;
+	Params->TryGetBoolField(TEXT("overwrite"), bOverwrite);
+
 	// Load source
-	UBlackboardData* SourceBB = Cast<UBlackboardData>(StaticLoadObject(UBlackboardData::StaticClass(), nullptr, *SourcePath));
+	UBlackboardData* SourceBB = Cast<UBlackboardData>(FMonolithAssetUtils::LoadAssetByPath(UBlackboardData::StaticClass(), SourcePath));
 	if (!SourceBB)
 	{
 		return FMonolithActionResult::Error(FString::Printf(TEXT("Source blackboard not found: %s"), *SourcePath));
 	}
 
-	// Create dest package
+	// Refuse silent overwrite. EnsureAssetPathFree returns false when the asset already exists.
 	FString DestAssetName = FPackageName::GetShortName(DestPath);
+	FString PathError;
+	const bool bDestFree = MonolithAI::EnsureAssetPathFree(DestPath, DestAssetName, PathError);
+	if (!bDestFree && !bOverwrite)
+	{
+		const FString FullObjectPath = DestPath + TEXT(".") + DestAssetName;
+		return FMonolithActionResult::Error(FString::Printf(
+			TEXT("Destination already exists at '%s'. Pass overwrite=true to replace, or choose a different dest_path. (existing asset: %s)"),
+			*DestPath, *FullObjectPath));
+	}
+
+	// Create dest package
 	FString PkgError;
 	UPackage* DestPackage = MonolithAI::GetOrCreatePackage(DestPath, PkgError);
 	if (!DestPackage)
 	{
 		return FMonolithActionResult::Error(PkgError);
 	}
+
+	// Snapshot source key names for post-copy diagnostic.
+	const int32 SourceKeyCount = SourceBB->Keys.Num();
 
 	// Deep duplicate
 	UBlackboardData* NewBB = Cast<UBlackboardData>(
@@ -652,12 +669,41 @@ FMonolithActionResult FMonolithAIBlackboardActions::HandleDuplicateBlackboard(co
 	FAssetRegistryModule::AssetCreated(NewBB);
 	NewBB->MarkPackageDirty();
 
+	// Best-effort skipped_keys diagnostic: any source key not present on the destination
+	// (e.g. KeyType class unloaded or invalid). StaticDuplicateObject is atomic, so
+	// individual key drops only happen in pathological cases — we still report them.
+	TArray<TSharedPtr<FJsonValue>> SkippedKeys;
+	{
+		TSet<FName> DestNames;
+		for (const FBlackboardEntry& E : NewBB->Keys)
+		{
+			DestNames.Add(E.EntryName);
+		}
+		for (const FBlackboardEntry& E : SourceBB->Keys)
+		{
+			if (!DestNames.Contains(E.EntryName))
+			{
+				TSharedPtr<FJsonObject> Obj = MakeShared<FJsonObject>();
+				Obj->SetStringField(TEXT("key_name"), E.EntryName.ToString());
+				Obj->SetStringField(TEXT("reason"), TEXT("Key present on source but missing after duplication (KeyType class may be unloaded or invalid)"));
+				SkippedKeys.Add(MakeShared<FJsonValueObject>(Obj));
+			}
+		}
+	}
+
 	TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
 	Result->SetStringField(TEXT("source_path"), SourcePath);
 	Result->SetStringField(TEXT("asset_path"), DestPath);
 	Result->SetStringField(TEXT("name"), NewBB->GetName());
 	Result->SetNumberField(TEXT("key_count"), NewBB->Keys.Num());
-	Result->SetStringField(TEXT("message"), TEXT("Blackboard duplicated"));
+	Result->SetNumberField(TEXT("source_key_count"), SourceKeyCount);
+	Result->SetBoolField(TEXT("overwrite"), bOverwrite);
+	Result->SetBoolField(TEXT("destination_existed"), !bDestFree);
+	Result->SetArrayField(TEXT("skipped_keys"), SkippedKeys);
+	Result->SetStringField(TEXT("message"),
+		(!bDestFree && bOverwrite)
+			? TEXT("Blackboard duplicated (overwrote existing destination)")
+			: TEXT("Blackboard duplicated"));
 	return FMonolithActionResult::Success(Result);
 }
 
@@ -1040,7 +1086,7 @@ FMonolithActionResult FMonolithAIBlackboardActions::HandleSetBBParent(const TSha
 	}
 
 	// Load parent
-	UObject* ParentObj = StaticLoadObject(UBlackboardData::StaticClass(), nullptr, *ParentPath);
+	UObject* ParentObj = FMonolithAssetUtils::LoadAssetByPath(UBlackboardData::StaticClass(), ParentPath);
 	UBlackboardData* ParentBB = Cast<UBlackboardData>(ParentObj);
 	if (!ParentBB)
 	{
@@ -1091,8 +1137,8 @@ FMonolithActionResult FMonolithAIBlackboardActions::HandleCompareBlackboards(con
 		return ErrResult;
 	}
 
-	UBlackboardData* BBA = Cast<UBlackboardData>(StaticLoadObject(UBlackboardData::StaticClass(), nullptr, *PathA));
-	UBlackboardData* BBB = Cast<UBlackboardData>(StaticLoadObject(UBlackboardData::StaticClass(), nullptr, *PathB));
+	UBlackboardData* BBA = Cast<UBlackboardData>(FMonolithAssetUtils::LoadAssetByPath(UBlackboardData::StaticClass(), PathA));
+	UBlackboardData* BBB = Cast<UBlackboardData>(FMonolithAssetUtils::LoadAssetByPath(UBlackboardData::StaticClass(), PathB));
 
 	if (!BBA) return FMonolithActionResult::Error(FString::Printf(TEXT("Blackboard A not found: %s"), *PathA));
 	if (!BBB) return FMonolithActionResult::Error(FString::Printf(TEXT("Blackboard B not found: %s"), *PathB));

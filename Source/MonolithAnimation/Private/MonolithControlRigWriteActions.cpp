@@ -1,6 +1,7 @@
 #include "MonolithControlRigWriteActions.h"
 #include "MonolithAssetUtils.h"
 #include "MonolithParamSchema.h"
+#include "MonolithJsonUtils.h"
 
 #include "ControlRigBlueprintLegacy.h"
 #include "RigVMModel/RigVMGraph.h"
@@ -9,7 +10,12 @@
 #include "RigVMModel/RigVMLink.h"
 #include "RigVMModel/RigVMController.h"
 #include "RigVMModel/RigVMClient.h"
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 8
+// UE 5.8 relocated IRigVMAssetInterface (now an alias of IRigVMEditorAssetInterface).
+#include "RigVMEditorAsset.h"
+#else
 #include "RigVMAsset.h"
+#endif
 #include "RigVMModel/Nodes/RigVMUnitNode.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
@@ -26,7 +32,7 @@ void FMonolithControlRigWriteActions::RegisterActions(FMonolithToolRegistry& Reg
 		TEXT("Read the full RigVM node graph from a Control Rig Blueprint: nodes, pins, connections"),
 		FMonolithActionHandler::CreateStatic(&HandleGetControlRigGraph),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("ControlRigBlueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("ControlRigBlueprint asset path"))
 			.Optional(TEXT("graph_name"), TEXT("string"), TEXT("Graph name (default: root graph)"))
 			.Build());
 
@@ -35,7 +41,7 @@ void FMonolithControlRigWriteActions::RegisterActions(FMonolithToolRegistry& Reg
 		TEXT("Add a rig unit node to a Control Rig graph from a struct path (e.g. RigUnit_SetTransform)"),
 		FMonolithActionHandler::CreateStatic(&HandleAddControlRigNode),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("ControlRigBlueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("ControlRigBlueprint asset path"))
 			.Required(TEXT("struct_path"), TEXT("string"), TEXT("Script struct path, e.g. /Script/ControlRig.RigUnit_SetTransform"))
 			.Optional(TEXT("position_x"), TEXT("number"), TEXT("Node X position (default 0)"))
 			.Optional(TEXT("position_y"), TEXT("number"), TEXT("Node Y position (default 0)"))
@@ -49,7 +55,7 @@ void FMonolithControlRigWriteActions::RegisterActions(FMonolithToolRegistry& Reg
 		TEXT("Connect two pins in a Control Rig graph using dot-notation paths (e.g. NodeName.PinName)"),
 		FMonolithActionHandler::CreateStatic(&HandleConnectControlRigPins),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("ControlRigBlueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("ControlRigBlueprint asset path"))
 			.Required(TEXT("source_pin"), TEXT("string"), TEXT("Output pin path, dot-notation: NodeName.PinName"))
 			.Required(TEXT("target_pin"), TEXT("string"), TEXT("Input pin path, dot-notation: NodeName.PinName"))
 			.Build());
@@ -346,7 +352,7 @@ FMonolithActionResult FMonolithControlRigWriteActions::HandleAddControlRigNode(c
 				// For objects/arrays, serialize to string
 				FString JsonStr;
 				TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&JsonStr);
-				FJsonSerializer::Serialize(KV.Value, KV.Key, Writer);
+				FJsonSerializer::Serialize(KV.Value, MonolithKeyToString(KV.Key), Writer);
 				Value = JsonStr;
 			}
 

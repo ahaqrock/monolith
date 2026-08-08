@@ -1,6 +1,7 @@
 #include "MonolithMaterialActions.h"
 #include "MonolithToolRegistry.h"
 #include "MonolithParamSchema.h"
+#include "MonolithPackagePathValidator.h"
 
 #include "Materials/Material.h"
 #include "Materials/MaterialExpression.h"
@@ -29,6 +30,7 @@
 #include "MaterialEditingLibrary.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Editor.h"
+#include "MonolithJsonUtils.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 #include "Serialization/JsonSerializer.h"
@@ -46,6 +48,8 @@
 #include "AssetToolsModule.h"
 #include "AssetImportTask.h"
 #include "Engine/Texture2D.h"
+#include "Engine/TextureCube.h"
+#include "Engine/TextureRenderTarget2D.h"
 #include "Engine/EngineTypes.h"
 #include "Engine/TextureCollection.h"
 #include "Engine/Font.h"
@@ -104,14 +108,14 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Get all expression nodes in a base material"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::GetAllExpressions),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Material asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Material asset path"))
 			.Build());
 
 	Registry.RegisterAction(TEXT("material"), TEXT("get_expression_details"),
 		TEXT("Get full property reflection, inputs, and outputs for a single expression"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::GetExpressionDetails),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Material asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Material asset path"))
 			.Required(TEXT("expression_name"), TEXT("string"), TEXT("Name of the expression node"))
 			.Build());
 
@@ -119,14 +123,14 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Get the complete connection graph (all wires) of a material"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::GetFullConnectionGraph),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Material asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Material asset path"))
 			.Build());
 
 	Registry.RegisterAction(TEXT("material"), TEXT("disconnect_expression"),
 		TEXT("Disconnect inputs or outputs on a named expression"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::DisconnectExpression),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Material asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Material asset path"))
 			.Required(TEXT("expression_name"), TEXT("string"), TEXT("Name of the expression to disconnect"))
 			.Optional(TEXT("input_name"), TEXT("string"), TEXT("Specific input to disconnect"))
 			.Optional(TEXT("disconnect_outputs"), TEXT("bool"), TEXT("Also disconnect outputs"), TEXT("false"))
@@ -138,9 +142,9 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Build entire material graph from JSON spec in a single undo transaction"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::BuildMaterialGraph),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Material asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Material asset path"))
 			.Required(TEXT("graph_spec"), TEXT("object"), TEXT("JSON specification of the material graph"))
-			.Optional(TEXT("clear_existing"), TEXT("bool"), TEXT("Clear existing expressions before building"), TEXT("false"))
+			.Optional(TEXT("clear_existing"), TEXT("bool"), TEXT("Clear existing expressions before building (default: true)"), TEXT("true"))
 			.Build());
 
 	Registry.RegisterAction(TEXT("material"), TEXT("begin_transaction"),
@@ -159,7 +163,7 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Export complete material graph to JSON (round-trippable with build_material_graph)"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::ExportMaterialGraph),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Material asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Material asset path"))
 			.Optional(TEXT("include_properties"), TEXT("bool"), TEXT("Include full property data"), TEXT("true"))
 			.Optional(TEXT("include_positions"), TEXT("bool"), TEXT("Include node positions"), TEXT("true"))
 			.Build());
@@ -168,7 +172,7 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Import material graph from JSON string. Mode: overwrite or merge"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::ImportMaterialGraph),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Material asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Material asset path"))
 			.Required(TEXT("graph_json"), TEXT("string"), TEXT("JSON string of the material graph"))
 			.Optional(TEXT("mode"), TEXT("string"), TEXT("Import mode: overwrite or merge"), TEXT("overwrite"))
 			.Build());
@@ -177,23 +181,25 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Validate material graph health and optionally auto-fix issues"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::ValidateMaterial),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Material asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Material asset path"))
 			.Optional(TEXT("fix_issues"), TEXT("bool"), TEXT("Auto-fix detected issues"), TEXT("false"))
 			.Build());
 
 	Registry.RegisterAction(TEXT("material"), TEXT("render_preview"),
-		TEXT("Render material preview to PNG file"),
+		TEXT("Render material preview to PNG file. Supports UV tiling to check repetition at scale."),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::RenderPreview),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Material asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Material asset path"))
 			.Optional(TEXT("resolution"), TEXT("integer"), TEXT("Preview resolution in pixels"), TEXT("256"))
+			.Optional(TEXT("uv_tiling"), TEXT("number"), TEXT("UV tiling multiplier (e.g. 3.0 to preview at 3x3 tiling)"), TEXT("1.0"))
+			.Optional(TEXT("preview_mesh"), TEXT("string"), TEXT("Preview mesh shape: plane, sphere, cube (default: sphere)"), TEXT("sphere"))
 			.Build());
 
 	Registry.RegisterAction(TEXT("material"), TEXT("get_thumbnail"),
 		TEXT("Get material thumbnail as base64-encoded PNG"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::GetThumbnail),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Material asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Material asset path"))
 			.Optional(TEXT("resolution"), TEXT("integer"), TEXT("Thumbnail resolution"), TEXT("256"))
 			.Optional(TEXT("save_to_file"), TEXT("string"), TEXT("Optional file path to save PNG to disk"))
 			.Build());
@@ -202,7 +208,7 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Create a Custom HLSL expression node with inputs, outputs, and code"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::CreateCustomHLSLNode),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Material asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Material asset path"))
 			.Required(TEXT("code"), TEXT("string"), TEXT("HLSL code for the custom node"))
 			.Optional(TEXT("description"), TEXT("string"), TEXT("Node description"))
 			.Optional(TEXT("output_type"), TEXT("string"), TEXT("Output type (float, float2, float3, float4)"))
@@ -216,7 +222,7 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Get Material Layer or Material Layer Blend info"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::GetLayerInfo),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Material Layer or Layer Blend asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Material Layer or Layer Blend asset path"))
 			.Build());
 
 	// --- Wave 2: Asset creation & properties ---
@@ -225,7 +231,7 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Create a new empty material asset at the specified path"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::CreateMaterial),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Asset path e.g. /Game/Materials/M_MyMaterial"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Asset path e.g. /Game/Materials/M_MyMaterial"))
 			.Optional(TEXT("blend_mode"), TEXT("string"), TEXT("Opaque, Masked, Translucent, Additive, Modulate, AlphaComposite"), TEXT("Opaque"))
 			.Optional(TEXT("shading_model"), TEXT("string"), TEXT("DefaultLit, Unlit, Subsurface, SubsurfaceProfile, ClearCoat, TwoSidedFoliage"), TEXT("DefaultLit"))
 			.Optional(TEXT("material_domain"), TEXT("string"), TEXT("Surface, DeferredDecal, PostProcess, LightFunction, UI"), TEXT("Surface"))
@@ -236,7 +242,7 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Create a material instance constant from a parent material"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::CreateMaterialInstance),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Path for the new instance e.g. /Game/Materials/MI_MyInstance"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Path for the new instance e.g. /Game/Materials/MI_MyInstance"))
 			.Required(TEXT("parent_material"), TEXT("string"), TEXT("Path to parent material or material instance"))
 			.Optional(TEXT("scalar_parameters"), TEXT("object"), TEXT("Map of scalar param name to float value"))
 			.Optional(TEXT("vector_parameters"), TEXT("object"), TEXT("Map of vector param name to {R,G,B,A} object"))
@@ -248,7 +254,7 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Set top-level material properties (blend mode, shading model, domain, two-sided, opacity mask clip, usage flags, etc.)"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::SetMaterialProperty),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Material asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Material asset path"))
 			.Optional(TEXT("blend_mode"), TEXT("string"), TEXT("Opaque, Masked, Translucent, Additive, Modulate, AlphaComposite"))
 			.Optional(TEXT("shading_model"), TEXT("string"), TEXT("DefaultLit, Unlit, Subsurface, SubsurfaceProfile, ClearCoat, TwoSidedFoliage"))
 			.Optional(TEXT("material_domain"), TEXT("string"), TEXT("Surface, DeferredDecal, PostProcess, LightFunction, UI"))
@@ -274,7 +280,7 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Delete a material expression node by name, cleaning up all connections"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::DeleteExpression),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Material asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Material asset path"))
 			.Required(TEXT("expression_name"), TEXT("string"), TEXT("Name of the expression to delete"))
 			.Build());
 
@@ -284,14 +290,14 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("List all parameters in a material or material instance with types, defaults, and groups"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::GetMaterialParameters),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Material or material instance asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Material or material instance asset path"))
 			.Build());
 
 	Registry.RegisterAction(TEXT("material"), TEXT("set_instance_parameter"),
 		TEXT("Set a parameter override on an existing material instance"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::SetInstanceParameter),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Material instance asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Material instance asset path"))
 			.Required(TEXT("parameter_name"), TEXT("string"), TEXT("Parameter name to set"))
 			.Optional(TEXT("scalar_value"), TEXT("number"), TEXT("Float value for scalar parameters"))
 			.Optional(TEXT("vector_value"), TEXT("object"), TEXT("{R,G,B,A} object for vector parameters"))
@@ -303,7 +309,7 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Force recompile a material and return success/failure"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::RecompileMaterial),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Material asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Material asset path"))
 			.Optional(TEXT("include_stats"), TEXT("bool"), TEXT("If true, wait for compilation and return errors/instruction counts (default: false)"))
 			.Build());
 
@@ -311,8 +317,8 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Duplicate an existing material or material instance to a new path"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::DuplicateMaterial),
 		FParamSchemaBuilder()
-			.Required(TEXT("source_path"), TEXT("string"), TEXT("Path of the material to duplicate"))
-			.Required(TEXT("dest_path"), TEXT("string"), TEXT("Destination path for the copy"))
+			.RequiredAssetPath(TEXT("source_path"), TEXT("Path of the material to duplicate"))
+			.RequiredAssetPath(TEXT("dest_path"), TEXT("Destination path for the copy"))
 			.Build());
 
 	// --- Wave 2C: Advanced utilities ---
@@ -321,14 +327,14 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Get shader compilation statistics: instruction count, texture samplers, errors"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::GetCompilationStats),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Material asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Material asset path"))
 			.Build());
 
 	Registry.RegisterAction(TEXT("material"), TEXT("set_expression_property"),
 		TEXT("Set a property value on an existing material expression node"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::SetExpressionProperty),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Material asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Material asset path"))
 			.Required(TEXT("expression_name"), TEXT("string"), TEXT("Name of the expression node"))
 			.Required(TEXT("property_name"), TEXT("string"), TEXT("Property to set (e.g. R, ParameterName, SamplerType, Texture)"))
 			.Required(TEXT("value"), TEXT("string"), TEXT("Value as string (parsed via ImportText for complex types) or number"))
@@ -338,11 +344,11 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Connect an expression output to another expression input or a material output property"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::ConnectExpressions),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Material asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Material asset path"))
 			.Required(TEXT("from_expression"), TEXT("string"), TEXT("Source expression name"))
-			.Optional(TEXT("from_output"), TEXT("string"), TEXT("Source output pin name (empty = default)"))
+			.Optional(TEXT("from_output"), TEXT("string"), TEXT("Source output pin name (empty = default). Alias: from_pin"))
 			.Optional(TEXT("to_expression"), TEXT("string"), TEXT("Target expression name (for expr-to-expr)"))
-			.Optional(TEXT("to_input"), TEXT("string"), TEXT("Target input pin name (empty = default)"))
+			.Optional(TEXT("to_input"), TEXT("string"), TEXT("Target input pin name (empty = default). Alias: to_pin"))
 			.Optional(TEXT("to_property"), TEXT("string"), TEXT("Material property name: BaseColor, Roughness, etc. (for expr-to-material)"))
 			.Build());
 
@@ -352,7 +358,7 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Auto-layout all expression nodes in a material or material function graph"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::AutoLayout),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Material or material function asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Material or material function asset path"))
 			.Optional(TEXT("formatter"), TEXT("string"),
 				TEXT("Formatter: 'auto' (default, prefers Blueprint Assist if available), "
 					 "'blueprint_assist' (requires asset open in editor), or 'monolith' (UE built-in layout)"),
@@ -363,7 +369,7 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Duplicate an expression node within the same material. Output connections are NOT duplicated (input connections are preserved)"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::DuplicateExpression),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Material asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Material asset path"))
 			.Required(TEXT("expression_name"), TEXT("string"), TEXT("Name of the expression to duplicate"))
 			.Optional(TEXT("offset_x"), TEXT("integer"), TEXT("X offset from original position"), TEXT("50"))
 			.Optional(TEXT("offset_y"), TEXT("integer"), TEXT("Y offset from original position"), TEXT("50"))
@@ -381,7 +387,7 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Get all input connections and output consumers for a single expression"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::GetExpressionConnections),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Material asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Material asset path"))
 			.Required(TEXT("expression_name"), TEXT("string"), TEXT("Name of the expression"))
 			.Build());
 
@@ -389,7 +395,7 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Move one or more expression nodes to new positions"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::MoveExpression),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Material asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Material asset path"))
 			.Optional(TEXT("expression_name"), TEXT("string"), TEXT("Single expression to move"))
 			.Optional(TEXT("pos_x"), TEXT("integer"), TEXT("X position (or offset if relative=true)"))
 			.Optional(TEXT("pos_y"), TEXT("integer"), TEXT("Y position (or offset if relative=true)"))
@@ -401,7 +407,7 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Get top-level material properties: blend mode, shading model, domain, usage flags, etc."),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::GetMaterialProperties),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Material or material instance asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Material or material instance asset path"))
 			.Build());
 
 	// --- Wave 4: Instance & property improvements ---
@@ -410,14 +416,14 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Read all parameter overrides from a material instance, with override detection vs parent"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::GetInstanceParameters),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Material instance asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Material instance asset path"))
 			.Build());
 
 	Registry.RegisterAction(TEXT("material"), TEXT("set_instance_parameters"),
 		TEXT("Set multiple parameter overrides on a material instance in one call (batch)"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::SetInstanceParameters),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Material instance asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Material instance asset path"))
 			.Required(TEXT("parameters"), TEXT("array"), TEXT("Array of {name, type (scalar/vector/texture/switch), value}"))
 			.Build());
 
@@ -425,7 +431,7 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Reparent a material instance to a new parent material, reporting lost/kept parameters"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::SetInstanceParent),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Material instance asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Material instance asset path"))
 			.Required(TEXT("new_parent"), TEXT("string"), TEXT("Path to new parent material or material instance"))
 			.Build());
 
@@ -433,7 +439,7 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Remove a single parameter override (or all overrides) from a material instance"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::ClearInstanceParameter),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Material instance asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Material instance asset path"))
 			.Optional(TEXT("parameter_name"), TEXT("string"), TEXT("Specific parameter to clear (omit for all)"))
 			.Optional(TEXT("parameter_type"), TEXT("string"), TEXT("scalar, vector, texture, switch, or all (default: all)"), TEXT("all"))
 			.Build());
@@ -442,7 +448,7 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Save a material or material instance asset to disk"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::SaveMaterial),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Material asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Material asset path"))
 			.Optional(TEXT("only_if_dirty"), TEXT("bool"), TEXT("Only save if the asset has unsaved changes"), TEXT("true"))
 			.Build());
 
@@ -452,7 +458,7 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Update fields on an existing Custom HLSL expression node (code, inputs, outputs, etc.)"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::UpdateCustomHlslNode),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Material asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Material asset path"))
 			.Required(TEXT("expression_name"), TEXT("string"), TEXT("Name of the UMaterialExpressionCustom node"))
 			.Optional(TEXT("code"), TEXT("string"), TEXT("New HLSL code"))
 			.Optional(TEXT("description"), TEXT("string"), TEXT("New description/label"))
@@ -467,7 +473,7 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Replace an expression with a new one, preserving connections by pin name (index fallback with warnings)"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::ReplaceExpression),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Material asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Material asset path"))
 			.Required(TEXT("expression_name"), TEXT("string"), TEXT("Name of the expression to replace"))
 			.Required(TEXT("new_class"), TEXT("string"), TEXT("Class name for the new expression (e.g. VectorParameter, Multiply)"))
 			.Optional(TEXT("new_properties"), TEXT("object"), TEXT("Properties to set on the new expression via reflection"))
@@ -485,7 +491,7 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Set the user-visible description/label on an expression node in the graph editor"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::RenameExpression),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Material asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Material asset path"))
 			.Required(TEXT("expression_name"), TEXT("string"), TEXT("Name of the expression node"))
 			.Required(TEXT("new_desc"), TEXT("string"), TEXT("New description text (visible label in graph editor)"))
 			.Build());
@@ -494,7 +500,7 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Find all material instances that reference a parent material (recursively walks the instance tree)"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::ListMaterialInstances),
 		FParamSchemaBuilder()
-			.Required(TEXT("parent_path"), TEXT("string"), TEXT("Path to the parent material or material instance"))
+			.RequiredAssetPath(TEXT("parent_path"), TEXT("Path to the parent material or material instance"))
 			.Optional(TEXT("recursive"), TEXT("bool"), TEXT("Recursively find instances of instances"), TEXT("true"))
 			.Build());
 
@@ -504,7 +510,7 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Create a new UMaterialFunction asset"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::CreateMaterialFunction),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Content path for the new function (e.g. /Game/Materials/Functions/MF_MyFunc)"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Content path for the new function (e.g. /Game/Materials/Functions/MF_MyFunc)"))
 			.Optional(TEXT("description"), TEXT("string"), TEXT("Description shown in the material editor"))
 			.Optional(TEXT("expose_to_library"), TEXT("bool"), TEXT("Expose to the material function library"), TEXT("true"))
 			.Optional(TEXT("library_categories"), TEXT("array"), TEXT("Array of category strings for library organization"))
@@ -515,7 +521,7 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Build a material function graph from JSON spec — same schema as build_material_graph but with function inputs[] and outputs[] definitions"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::BuildFunctionGraph),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Material function asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Material function asset path"))
 			.Required(TEXT("graph_spec"), TEXT("object"), TEXT("JSON specification: { inputs: [{name, type, sort_priority?, preview_value?}], outputs: [{name, sort_priority?}], nodes: [...], custom_hlsl_nodes: [...], connections: [...] }"))
 			.Optional(TEXT("clear_existing"), TEXT("bool"), TEXT("Clear existing expressions before building"), TEXT("false"))
 			.Build());
@@ -524,14 +530,14 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Get detailed info about a material function — inputs, outputs, description, categories, expressions"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::GetFunctionInfo),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Material function asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Material function asset path"))
 			.Build());
 
 	Registry.RegisterAction(TEXT("material"), TEXT("export_function_graph"),
 		TEXT("Export complete material function graph to JSON (expressions, connections, inputs, outputs, properties)"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::ExportFunctionGraph),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("MaterialFunction asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("MaterialFunction asset path"))
 			.Optional(TEXT("include_properties"), TEXT("bool"), TEXT("Include full property reflection data per expression"), TEXT("true"))
 			.Optional(TEXT("include_positions"), TEXT("bool"), TEXT("Include editor node positions"), TEXT("true"))
 			.Build());
@@ -540,7 +546,7 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Update material function metadata (description, categories, library exposure)"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::SetFunctionMetadata),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("MaterialFunction asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("MaterialFunction asset path"))
 			.Optional(TEXT("description"), TEXT("string"), TEXT("Function description text"))
 			.Optional(TEXT("expose_to_library"), TEXT("bool"), TEXT("Expose in material function library"))
 			.Optional(TEXT("library_categories"), TEXT("array"), TEXT("Library category strings"))
@@ -550,14 +556,14 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Recompile material function and cascade changes to all referencing materials/instances"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::UpdateMaterialFunction),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("MaterialFunction or MaterialFunctionInstance asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("MaterialFunction or MaterialFunctionInstance asset path"))
 			.Build());
 
 	Registry.RegisterAction(TEXT("material"), TEXT("delete_function_expression"),
 		TEXT("Delete expression(s) from a material function"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::DeleteFunctionExpression),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("MaterialFunction asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("MaterialFunction asset path"))
 			.Required(TEXT("expression_name"), TEXT("string"), TEXT("Expression name or comma-separated names to delete"))
 			.Build());
 
@@ -599,8 +605,8 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Import a texture from disk into the project content"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::ImportTexture),
 		FParamSchemaBuilder()
-			.Required(TEXT("source_file"), TEXT("string"), TEXT("Absolute path to the image file on disk (e.g. D:/Textures/diffuse.png)"))
-			.Required(TEXT("dest_path"), TEXT("string"), TEXT("Content path for the imported texture (e.g. /Game/Textures/MyTexture)"))
+			.RequiredDiskPath(TEXT("source_file"), TEXT("Absolute path to the image file on disk (e.g. D:/Textures/diffuse.png)"))
+			.RequiredAssetPath(TEXT("dest_path"), TEXT("Content path for the imported texture (e.g. /Game/Textures/MyTexture)"))
 			.Optional(TEXT("dest_name"), TEXT("string"), TEXT("Override asset name (default: derived from dest_path)"))
 			.Optional(TEXT("compression"), TEXT("string"), TEXT("Compression setting: Default, Normalmap, NormalmapBC5, NormalmapLA, Grayscale, Alpha, Masks, HDR, etc. (default: Default)"), TEXT("Default"))
 			.Optional(TEXT("srgb"), TEXT("bool"), TEXT("sRGB color space"), TEXT("true"))
@@ -613,8 +619,8 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Import PBR textures from disk, create material, build graph, and compile in one action. Handles decals via opacity_from_alpha"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::CreatePbrMaterialFromDisk),
 		FParamSchemaBuilder()
-			.Required(TEXT("material_path"), TEXT("string"), TEXT("UE asset path for the new material (e.g. /Game/Materials/M_MyMaterial)"))
-			.Required(TEXT("texture_folder"), TEXT("string"), TEXT("UE content folder for imported textures (e.g. /Game/Textures/MyMaterial)"))
+			.RequiredAssetPath(TEXT("material_path"), TEXT("UE asset path for the new material (e.g. /Game/Materials/M_MyMaterial)"))
+			.RequiredAssetPath(TEXT("texture_folder"), TEXT("UE content folder for imported textures (e.g. /Game/Textures/MyMaterial)"))
 			.Required(TEXT("maps"), TEXT("object"), TEXT("Map of PBR type to disk path. Keys: basecolor, albedo, normal, roughness, metallic, metalness, ao, height, emissive, opacity"))
 			.Optional(TEXT("blend_mode"), TEXT("string"), TEXT("Material blend mode"), TEXT("Opaque"))
 			.Optional(TEXT("shading_model"), TEXT("string"), TEXT("Shading model"), TEXT("DefaultLit"))
@@ -631,7 +637,7 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Create a material function instance with parent and optional parameter overrides"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::CreateFunctionInstance),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Asset path for new MFI"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Asset path for new MFI"))
 			.Required(TEXT("parent"), TEXT("string"), TEXT("Parent material function or instance asset path"))
 			.Optional(TEXT("scalar_overrides"), TEXT("object"), TEXT("Scalar param overrides {name: value}"))
 			.Optional(TEXT("vector_overrides"), TEXT("object"), TEXT("Vector param overrides {name: {r,g,b,a}}"))
@@ -643,7 +649,7 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Set or update a parameter override on a material function instance"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::SetFunctionInstanceParameter),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("MFI asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("MFI asset path"))
 			.Required(TEXT("parameter_name"), TEXT("string"), TEXT("Parameter name to override"))
 			.Optional(TEXT("scalar_value"), TEXT("number"), TEXT("Scalar parameter value"))
 			.Optional(TEXT("vector_value"), TEXT("object"), TEXT("Vector value {r,g,b,a}"))
@@ -655,7 +661,7 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Get material function instance info including parent chain and parameter overrides"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::GetFunctionInstanceInfo),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("MFI asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("MFI asset path"))
 			.Build());
 
 	// --- Wave 10: Function utilities ---
@@ -664,16 +670,66 @@ void FMonolithMaterialActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Auto-arrange expression layout in a material function"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::LayoutFunctionExpressions),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("MaterialFunction asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("MaterialFunction asset path"))
 			.Build());
 
 	Registry.RegisterAction(TEXT("material"), TEXT("rename_function_parameter_group"),
 		TEXT("Rename a parameter group across all parameters in a material function"),
 		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::RenameFunctionParameterGroup),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("MaterialFunction asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("MaterialFunction asset path"))
 			.Required(TEXT("old_group"), TEXT("string"), TEXT("Current group name"))
 			.Required(TEXT("new_group"), TEXT("string"), TEXT("New group name"))
+			.Build());
+
+	// --- Wave 11: Material expansion ---
+
+	Registry.RegisterAction(TEXT("material"), TEXT("clear_graph"),
+		TEXT("Remove all expressions from a material graph, optionally preserving parameter nodes"),
+		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::ClearGraph),
+		FParamSchemaBuilder()
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Material asset path"))
+			.Optional(TEXT("preserve_parameters"), TEXT("bool"), TEXT("Keep parameter expressions (ScalarParameter, VectorParameter, etc.)"), TEXT("false"))
+			.Build());
+
+	Registry.RegisterAction(TEXT("material"), TEXT("delete_expressions"),
+		TEXT("Delete multiple expression nodes by name in a single transaction"),
+		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::DeleteExpressions),
+		FParamSchemaBuilder()
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Material asset path"))
+			.Required(TEXT("expression_names"), TEXT("array"), TEXT("Array of expression name strings to delete"))
+			.Build());
+
+	Registry.RegisterAction(TEXT("material"), TEXT("get_texture_properties"),
+		TEXT("Get comprehensive texture properties including recommended sampler type for material use"),
+		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::GetTextureProperties),
+		FParamSchemaBuilder()
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Texture asset path"))
+			.Build());
+
+	Registry.RegisterAction(TEXT("material"), TEXT("preview_texture"),
+		TEXT("Render texture preview to PNG and return texture metadata in one call"),
+		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::PreviewTexture),
+		FParamSchemaBuilder()
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Texture asset path"))
+			.Optional(TEXT("resolution"), TEXT("integer"), TEXT("Preview resolution in pixels"), TEXT("256"))
+			.OptionalDiskPath(TEXT("output_path"), TEXT("Custom output file path (default: Saved/Monolith/previews/)"))
+			.Build());
+
+	Registry.RegisterAction(TEXT("material"), TEXT("preview_textures"),
+		TEXT("Render a contact sheet of multiple textures with metadata"),
+		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::PreviewTextures),
+		FParamSchemaBuilder()
+			.Required(TEXT("asset_paths"), TEXT("array"), TEXT("Array of texture asset path strings"))
+			.Optional(TEXT("per_texture_size"), TEXT("integer"), TEXT("Size of each texture tile in pixels"), TEXT("128"))
+			.OptionalDiskPath(TEXT("output_path"), TEXT("Custom output file path (default: Saved/Monolith/previews/)"))
+			.Build());
+
+	Registry.RegisterAction(TEXT("material"), TEXT("check_tiling_quality"),
+		TEXT("Analyze material for tiling issues: missing anti-tiling, no macro variation, direct UV usage"),
+		FMonolithActionHandler::CreateStatic(&FMonolithMaterialActions::CheckTilingQuality),
+		FParamSchemaBuilder()
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Material asset path"))
 			.Build());
 
 	Registry.RegisterAction(TEXT("material"), TEXT("add_expression"),
@@ -1318,13 +1374,13 @@ FMonolithActionResult FMonolithMaterialActions::EndTransaction(const TSharedPtr<
 
 // ============================================================================
 // Action: build_material_graph
-// Params: { "asset_path": "...", "graph_spec": { nodes, custom_hlsl_nodes, connections, outputs }, "clear_existing": false }
+// Params: { "asset_path": "...", "graph_spec": { nodes, custom_hlsl_nodes, connections, outputs }, "clear_existing": true }
 // ============================================================================
 
 FMonolithActionResult FMonolithMaterialActions::BuildMaterialGraph(const TSharedPtr<FJsonObject>& Params)
 {
 	FString AssetPath = Params->GetStringField(TEXT("asset_path"));
-	bool bClearExisting = Params->HasField(TEXT("clear_existing")) ? Params->GetBoolField(TEXT("clear_existing")) : false;
+	bool bClearExisting = Params->HasField(TEXT("clear_existing")) ? Params->GetBoolField(TEXT("clear_existing")) : true;
 
 	UMaterial* Mat = LoadBaseMaterial(AssetPath);
 	if (!Mat)
@@ -1460,7 +1516,9 @@ FMonolithActionResult FMonolithMaterialActions::BuildMaterialGraph(const TShared
 			// Blend mode validation warnings
 			{
 				EBlendMode BM = Mat->BlendMode;
-				if (MatProp == MP_Opacity && (BM == BLEND_Opaque || BM == BLEND_Masked))
+				if (MatProp == MP_Opacity && (BM == BLEND_Opaque || BM == BLEND_Masked)
+					&& !IsSubsurfaceShadingModel(Mat->GetShadingModels())
+					&& !Mat->GetShadingModels().HasShadingModel(MSM_SingleLayerWater))
 				{
 					auto WJ = MakeShared<FJsonObject>();
 					WJ->SetStringField(TEXT("output"), ToProp);
@@ -2044,9 +2102,12 @@ FMonolithActionResult FMonolithMaterialActions::ValidateMaterial(const TSharedPt
 		}
 
 		// Opaque with Opacity or Refraction connected (wasted work)
+		// NOTE: Subsurface/SingleLayerWater models legitimately use Opacity for scattering even in Opaque mode
 		if (BM == BLEND_Opaque)
 		{
-			if (bHasOpacity)
+			if (bHasOpacity
+				&& !IsSubsurfaceShadingModel(Mat->GetShadingModels())
+				&& !Mat->GetShadingModels().HasShadingModel(MSM_SingleLayerWater))
 			{
 				AddBlendWarning(TEXT("opaque_unused_opacity"),
 					TEXT("Opaque blend mode with Opacity connected — Opacity has no effect, consider removing or changing blend mode"));
@@ -2098,7 +2159,7 @@ FMonolithActionResult FMonolithMaterialActions::ValidateMaterial(const TSharedPt
 
 // ============================================================================
 // Action: render_preview
-// Params: { "asset_path": "...", "resolution": 256 }
+// Params: { "asset_path": "...", "resolution": 256, "uv_tiling": 1.0, "preview_mesh": "sphere" }
 // ============================================================================
 
 FMonolithActionResult FMonolithMaterialActions::RenderPreview(const TSharedPtr<FJsonObject>& Params)
@@ -2110,6 +2171,57 @@ FMonolithActionResult FMonolithMaterialActions::RenderPreview(const TSharedPtr<F
 		Resolution = 256;
 	}
 
+	// Read new params
+	double UVTiling = 1.0;
+	Params->TryGetNumberField(TEXT("uv_tiling"), UVTiling);
+	FString PreviewMesh = TEXT("sphere");
+	Params->TryGetStringField(TEXT("preview_mesh"), PreviewMesh);
+
+	// Custom preview pipeline: route through editor capture_scene_preview when
+	// uv_tiling or preview_mesh differ from defaults (avoids MonolithEditor dependency)
+	bool bUseCustomPipeline = !FMath::IsNearlyEqual(UVTiling, 1.0) || PreviewMesh != TEXT("sphere");
+
+	if (bUseCustomPipeline)
+	{
+		auto CaptureParams = MakeShared<FJsonObject>();
+		CaptureParams->SetStringField(TEXT("asset_path"), AssetPath);
+		CaptureParams->SetStringField(TEXT("asset_type"), TEXT("material"));
+		CaptureParams->SetStringField(TEXT("preview_mesh"), PreviewMesh);
+		CaptureParams->SetNumberField(TEXT("uv_tiling"), UVTiling);
+
+		// Resolution as array [W, H] for capture_scene_preview
+		TArray<TSharedPtr<FJsonValue>> ResArr;
+		ResArr.Add(MakeShared<FJsonValueNumber>((double)Resolution));
+		ResArr.Add(MakeShared<FJsonValueNumber>((double)Resolution));
+		CaptureParams->SetArrayField(TEXT("resolution"), ResArr);
+
+		// Pass through background_color if provided
+		if (Params->HasField(TEXT("background_color")))
+		{
+			CaptureParams->SetField(TEXT("background_color"), Params->TryGetField(TEXT("background_color")));
+		}
+
+		FMonolithActionResult CaptureResult = FMonolithToolRegistry::Get().ExecuteAction(
+			TEXT("editor"), TEXT("capture_scene_preview"), CaptureParams);
+
+		if (!CaptureResult.bSuccess)
+		{
+			return CaptureResult;
+		}
+
+		// Augment the result with material-specific fields
+		if (CaptureResult.Result.IsValid())
+		{
+			CaptureResult.Result->SetStringField(TEXT("asset_path"), AssetPath);
+			CaptureResult.Result->SetNumberField(TEXT("uv_tiling"), UVTiling);
+			CaptureResult.Result->SetStringField(TEXT("preview_mesh"), PreviewMesh);
+			CaptureResult.Result->SetStringField(TEXT("pipeline"), TEXT("custom_capture"));
+		}
+
+		return CaptureResult;
+	}
+
+	// Fast path: default 1x sphere via ThumbnailTools
 	UObject* LoadedAsset = UEditorAssetLibrary::LoadAsset(AssetPath);
 	if (!LoadedAsset)
 	{
@@ -2153,6 +2265,9 @@ FMonolithActionResult FMonolithMaterialActions::RenderPreview(const TSharedPtr<F
 	ResultJson->SetStringField(TEXT("file_path"), FilePath);
 	ResultJson->SetNumberField(TEXT("width"), Width);
 	ResultJson->SetNumberField(TEXT("height"), Height);
+	ResultJson->SetNumberField(TEXT("uv_tiling"), UVTiling);
+	ResultJson->SetStringField(TEXT("preview_mesh"), PreviewMesh);
+	ResultJson->SetStringField(TEXT("pipeline"), TEXT("thumbnail"));
 
 	return FMonolithActionResult::Success(ResultJson);
 }
@@ -2482,6 +2597,16 @@ FMonolithActionResult FMonolithMaterialActions::CreateMaterial(const TSharedPtr<
 	FString DomainStr = Params->HasField(TEXT("material_domain")) ? Params->GetStringField(TEXT("material_domain")) : TEXT("Surface");
 	bool bTwoSided = Params->HasField(TEXT("two_sided")) ? Params->GetBoolField(TEXT("two_sided")) : false;
 
+	// Reject unmountable/malformed destinations before any registry lookup or CreatePackage
+	// (CreatePackage asserts on inputs such as "//Game/..."). Runs BEFORE the split
+	// below because it also strips a redundant object-path suffix ("M_Bar.M_Bar"),
+	// which the asset name must be derived from.
+	const FString PathError = MonolithCore::ValidatePackagePath(AssetPath);
+	if (!PathError.IsEmpty())
+	{
+		return FMonolithActionResult::Error(PathError);
+	}
+
 	// Extract package path and asset name from the asset path
 	FString PackagePath, AssetName;
 	int32 LastSlash;
@@ -2501,8 +2626,7 @@ FMonolithActionResult FMonolithMaterialActions::CreateMaterial(const TSharedPtr<
 	}
 
 	// Check if asset already exists
-	UObject* Existing = UEditorAssetLibrary::LoadAsset(AssetPath);
-	if (Existing)
+	if (UEditorAssetLibrary::DoesAssetExist(AssetPath))
 	{
 		return FMonolithActionResult::Error(FString::Printf(TEXT("Asset already exists at '%s'"), *AssetPath));
 	}
@@ -2513,6 +2637,9 @@ FMonolithActionResult FMonolithMaterialActions::CreateMaterial(const TSharedPtr<
 	{
 		return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to create package at '%s'"), *AssetPath));
 	}
+	// DoesAssetExist above is an Asset-Registry query only; FullyLoad is the authoritative
+	// on-disk check (no-op when nothing is on disk) so an unindexed .uasset is merged, not clobbered.
+	Pkg->FullyLoad();
 
 	UMaterial* NewMat = NewObject<UMaterial>(Pkg, FName(*AssetName), RF_Public | RF_Standalone | RF_Transactional);
 	if (!NewMat)
@@ -2576,6 +2703,14 @@ FMonolithActionResult FMonolithMaterialActions::CreateMaterialInstance(const TSh
 	FString AssetPath = Params->GetStringField(TEXT("asset_path"));
 	FString ParentPath = Params->GetStringField(TEXT("parent_material"));
 
+	// Reject unmountable/malformed destinations before any registry lookup or CreatePackage
+	// (CreatePackage asserts on inputs such as "//Game/...").
+	const FString PathError = MonolithCore::ValidatePackagePath(AssetPath);
+	if (!PathError.IsEmpty())
+	{
+		return FMonolithActionResult::Error(PathError);
+	}
+
 	// Load parent material
 	UObject* ParentObj = UEditorAssetLibrary::LoadAsset(ParentPath);
 	UMaterialInterface* ParentMat = ParentObj ? Cast<UMaterialInterface>(ParentObj) : nullptr;
@@ -2585,8 +2720,7 @@ FMonolithActionResult FMonolithMaterialActions::CreateMaterialInstance(const TSh
 	}
 
 	// Check if asset already exists
-	UObject* Existing = UEditorAssetLibrary::LoadAsset(AssetPath);
-	if (Existing)
+	if (UEditorAssetLibrary::DoesAssetExist(AssetPath))
 	{
 		return FMonolithActionResult::Error(FString::Printf(TEXT("Asset already exists at '%s'"), *AssetPath));
 	}
@@ -2606,6 +2740,8 @@ FMonolithActionResult FMonolithMaterialActions::CreateMaterialInstance(const TSh
 	{
 		return FMonolithActionResult::Error(TEXT("Failed to create package"));
 	}
+	// Registry-only DoesAssetExist above; FullyLoad is the authoritative on-disk check.
+	Pkg->FullyLoad();
 
 	UMaterialInstanceConstant* MIC = NewObject<UMaterialInstanceConstant>(Pkg, FName(*AssetName), RF_Public | RF_Standalone | RF_Transactional);
 	if (!MIC)
@@ -3596,9 +3732,11 @@ FMonolithActionResult FMonolithMaterialActions::ConnectExpressions(const TShared
 {
 	FString AssetPath = Params->GetStringField(TEXT("asset_path"));
 	FString FromExprName = Params->GetStringField(TEXT("from_expression"));
-	FString FromOutput = Params->HasField(TEXT("from_output")) ? Params->GetStringField(TEXT("from_output")) : TEXT("");
+	FString FromOutput = Params->HasField(TEXT("from_output")) ? Params->GetStringField(TEXT("from_output"))
+	                   : Params->HasField(TEXT("from_pin")) ? Params->GetStringField(TEXT("from_pin")) : TEXT("");
 	FString ToExprName = Params->HasField(TEXT("to_expression")) ? Params->GetStringField(TEXT("to_expression")) : TEXT("");
-	FString ToInput = Params->HasField(TEXT("to_input")) ? Params->GetStringField(TEXT("to_input")) : TEXT("");
+	FString ToInput = Params->HasField(TEXT("to_input")) ? Params->GetStringField(TEXT("to_input"))
+	                : Params->HasField(TEXT("to_pin")) ? Params->GetStringField(TEXT("to_pin")) : TEXT("");
 	ToInput = NormalizeInputPinName(ToInput);
 	FString ToProperty = Params->HasField(TEXT("to_property")) ? Params->GetStringField(TEXT("to_property")) : TEXT("");
 
@@ -3652,7 +3790,9 @@ FMonolithActionResult FMonolithMaterialActions::ConnectExpressions(const TShared
 		if (MatProp != MP_MAX)
 		{
 			EBlendMode BM = Mat->BlendMode;
-			if (MatProp == MP_Opacity && (BM == BLEND_Opaque || BM == BLEND_Masked))
+			if (MatProp == MP_Opacity && (BM == BLEND_Opaque || BM == BLEND_Masked)
+				&& !IsSubsurfaceShadingModel(Mat->GetShadingModels())
+				&& !Mat->GetShadingModels().HasShadingModel(MSM_SingleLayerWater))
 				Warnings.Add(TEXT("Opacity has no effect on Opaque/Masked materials. Set blend mode to Translucent/Additive first."));
 			if (MatProp == MP_OpacityMask && BM != BLEND_Masked)
 				Warnings.Add(TEXT("OpacityMask only affects Masked blend mode."));
@@ -5853,6 +5993,7 @@ void FMonolithMaterialActions::BuildGraphFromSpec(
 			}
 
 			// Set properties — accept both "props" and "properties" as key names
+			bool bSamplerTypeExplicitlySet = false;
 			const TSharedPtr<FJsonObject>* PropsObjPtr = nullptr;
 			if (!NodeObj->TryGetObjectField(TEXT("props"), PropsObjPtr))
 			{
@@ -5863,6 +6004,10 @@ void FMonolithMaterialActions::BuildGraphFromSpec(
 				const TSharedPtr<FJsonObject>& PropsObj = *PropsObjPtr;
 				for (const auto& Pair : PropsObj->Values)
 				{
+					if (Pair.Key == TEXT("SamplerType"))
+					{
+						bSamplerTypeExplicitlySet = true;
+					}
 					FProperty* Prop = NewExpr->GetClass()->FindPropertyByName(*Pair.Key);
 					if (!Prop)
 					{
@@ -5960,6 +6105,15 @@ void FMonolithMaterialActions::BuildGraphFromSpec(
 					{
 						Prop->ImportText_Direct(*ValueStr, ValuePtr, NewExpr, PPF_None);
 					}
+				}
+			}
+
+			// Auto-detect SamplerType from texture if user didn't set it explicitly
+			if (!bSamplerTypeExplicitlySet)
+			{
+				if (UMaterialExpressionTextureBase* TextureExpr = Cast<UMaterialExpressionTextureBase>(NewExpr))
+				{
+					TextureExpr->AutoSetSampleType();
 				}
 			}
 
@@ -6195,6 +6349,16 @@ FMonolithActionResult FMonolithMaterialActions::CreateMaterialFunction(const TSh
 {
 	FString AssetPath = Params->GetStringField(TEXT("asset_path"));
 
+	// Reject unmountable/malformed destinations before any registry lookup or CreatePackage
+	// (CreatePackage asserts on inputs such as "//Game/..."). Runs BEFORE the split
+	// below because it also strips a redundant object-path suffix ("MF_Foo.MF_Foo"),
+	// which the asset name must be derived from.
+	const FString PathError = MonolithCore::ValidatePackagePath(AssetPath);
+	if (!PathError.IsEmpty())
+	{
+		return FMonolithActionResult::Error(PathError);
+	}
+
 	// Extract package path and asset name
 	FString PackagePath, AssetName;
 	int32 LastSlash;
@@ -6214,8 +6378,7 @@ FMonolithActionResult FMonolithMaterialActions::CreateMaterialFunction(const TSh
 	}
 
 	// Check if asset already exists
-	UObject* Existing = UEditorAssetLibrary::LoadAsset(AssetPath);
-	if (Existing)
+	if (UEditorAssetLibrary::DoesAssetExist(AssetPath))
 	{
 		return FMonolithActionResult::Error(FString::Printf(TEXT("Asset already exists at '%s'"), *AssetPath));
 	}
@@ -6244,6 +6407,8 @@ FMonolithActionResult FMonolithMaterialActions::CreateMaterialFunction(const TSh
 	{
 		return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to create package at '%s'"), *AssetPath));
 	}
+	// Registry-only DoesAssetExist above; FullyLoad is the authoritative on-disk check.
+	Pkg->FullyLoad();
 
 	UMaterialFunction* NewFunc = Cast<UMaterialFunction>(NewObject<UObject>(Pkg, FuncClass, FName(*AssetName), RF_Public | RF_Standalone | RF_Transactional));
 	if (!NewFunc)
@@ -7925,6 +8090,16 @@ FMonolithActionResult FMonolithMaterialActions::CreatePbrMaterialFromDisk(const 
 	bool bOpacityFromAlpha = Params->HasField(TEXT("opacity_from_alpha")) ? Params->GetBoolField(TEXT("opacity_from_alpha")) : false;
 	bool bReplaceExisting = Params->HasField(TEXT("replace_existing")) ? Params->GetBoolField(TEXT("replace_existing")) : false;
 
+	// Reject unmountable/malformed destinations before any registry lookup, texture import
+	// or CreatePackage (CreatePackage asserts on inputs such as "//Game/..."). Runs BEFORE
+	// the split below because it also strips a redundant object-path suffix
+	// ("M_MyMat.M_MyMat"), which the asset name must be derived from.
+	const FString MaterialPathError = MonolithCore::ValidatePackagePath(MaterialPath);
+	if (!MaterialPathError.IsEmpty())
+	{
+		return FMonolithActionResult::Error(FString::Printf(TEXT("material_path: %s"), *MaterialPathError));
+	}
+
 	// Validate material_path format
 	FString MaterialPackagePath, MaterialAssetName;
 	{
@@ -7952,10 +8127,44 @@ FMonolithActionResult FMonolithMaterialActions::CreatePbrMaterialFromDisk(const 
 		TextureBaseName = TextureBaseName.Mid(3);
 	}
 
-	// Ensure texture folder has no trailing slash
+	// Ensure texture folder has no trailing slash.
+	// This normalisation must run BEFORE validation: the trailing slash is a supported
+	// caller convenience, but IsValidLongPackageName rejects any path that ends in '/'.
 	if (TextureFolder.EndsWith(TEXT("/")))
 	{
 		TextureFolder = TextureFolder.LeftChop(1);
+	}
+
+	const FString TextureFolderError = MonolithCore::ValidatePackagePath(TextureFolder);
+	if (!TextureFolderError.IsEmpty())
+	{
+		return FMonolithActionResult::Error(FString::Printf(TEXT("texture_folder: %s"), *TextureFolderError));
+	}
+
+	// Non-destructive collision check runs BEFORE Phase 1 so a doomed create fails without
+	// inspecting or importing any source file. The DESTRUCTIVE delete stays in Phase 2 —
+	// an import failure must never destroy the caller's existing material.
+	if (!bReplaceExisting && UEditorAssetLibrary::DoesAssetExist(MaterialPath))
+	{
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Material already exists at '%s'. Set replace_existing: true to overwrite."), *MaterialPath));
+	}
+
+	// Parse enums up front so a bad option fails before any texture import
+	FString EnumError;
+	EMaterialDomain Domain;
+	if (!ParseEnum<EMaterialDomain>(DomainStr, Domain, EnumError))
+	{
+		return FMonolithActionResult::Error(FString::Printf(TEXT("material_domain: %s"), *EnumError));
+	}
+	EBlendMode BlendMode;
+	if (!ParseEnum<EBlendMode>(BlendModeStr, BlendMode, EnumError))
+	{
+		return FMonolithActionResult::Error(FString::Printf(TEXT("blend_mode: %s"), *EnumError));
+	}
+	EMaterialShadingModel ShadingModel;
+	if (!ParseEnum<EMaterialShadingModel>(ShadingModelStr, ShadingModel, EnumError))
+	{
+		return FMonolithActionResult::Error(FString::Printf(TEXT("shading_model: %s"), *EnumError));
 	}
 
 	const TMap<FString, FPBRMapSettings>& SettingsTable = GetPBRMapSettingsTable();
@@ -7977,7 +8186,7 @@ FMonolithActionResult FMonolithMaterialActions::CreatePbrMaterialFromDisk(const 
 
 	for (const auto& MapEntry : MapsObj->Values)
 	{
-		FString MapType = MapEntry.Key.ToLower();
+		FString MapType = MonolithKeyToString(MapEntry.Key).ToLower();
 		FString DiskPath = MapEntry.Value->AsString();
 
 		if (DiskPath.IsEmpty())
@@ -8040,40 +8249,13 @@ FMonolithActionResult FMonolithMaterialActions::CreatePbrMaterialFromDisk(const 
 	// Phase 2 — Create material
 	// ========================================================================
 
-	// Handle replace_existing for the material
-	if (bReplaceExisting)
+	// Handle replace_existing for the material.
+	// DESTRUCTIVE: deliberately runs AFTER Phase 1 so a failed import cannot destroy the
+	// caller's existing material. The non-destructive !bReplaceExisting case already
+	// early-returned before Phase 1.
+	if (bReplaceExisting && UEditorAssetLibrary::DoesAssetExist(MaterialPath))
 	{
-		UObject* ExistingMat = UEditorAssetLibrary::LoadAsset(MaterialPath);
-		if (ExistingMat)
-		{
-			UEditorAssetLibrary::DeleteAsset(MaterialPath);
-		}
-	}
-	else
-	{
-		UObject* ExistingMat = UEditorAssetLibrary::LoadAsset(MaterialPath);
-		if (ExistingMat)
-		{
-			return FMonolithActionResult::Error(FString::Printf(TEXT("Material already exists at '%s'. Set replace_existing: true to overwrite."), *MaterialPath));
-		}
-	}
-
-	// Parse enums
-	FString EnumError;
-	EMaterialDomain Domain;
-	if (!ParseEnum<EMaterialDomain>(DomainStr, Domain, EnumError))
-	{
-		return FMonolithActionResult::Error(FString::Printf(TEXT("material_domain: %s"), *EnumError));
-	}
-	EBlendMode BlendMode;
-	if (!ParseEnum<EBlendMode>(BlendModeStr, BlendMode, EnumError))
-	{
-		return FMonolithActionResult::Error(FString::Printf(TEXT("blend_mode: %s"), *EnumError));
-	}
-	EMaterialShadingModel ShadingModel;
-	if (!ParseEnum<EMaterialShadingModel>(ShadingModelStr, ShadingModel, EnumError))
-	{
-		return FMonolithActionResult::Error(FString::Printf(TEXT("shading_model: %s"), *EnumError));
+		UEditorAssetLibrary::DeleteAsset(MaterialPath);
 	}
 
 	// Create package and material
@@ -8082,6 +8264,9 @@ FMonolithActionResult FMonolithMaterialActions::CreatePbrMaterialFromDisk(const 
 	{
 		return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to create package at '%s'"), *MaterialPath));
 	}
+	// The DoesAssetExist probes above are registry-only; FullyLoad is the authoritative
+	// on-disk check. No-op after a successful DeleteAsset, merges an unindexed .uasset otherwise.
+	Pkg->FullyLoad();
 
 	UMaterial* NewMat = NewObject<UMaterial>(Pkg, FName(*MaterialAssetName), RF_Public | RF_Standalone | RF_Transactional);
 	if (!NewMat)
@@ -8242,9 +8427,16 @@ FMonolithActionResult FMonolithMaterialActions::CreateFunctionInstance(const TSh
 	FString AssetPath = Params->GetStringField(TEXT("asset_path"));
 	FString ParentPath = Params->GetStringField(TEXT("parent"));
 
+	// Reject unmountable/malformed destinations before any registry lookup or CreatePackage
+	// (CreatePackage asserts on inputs such as "//Game/...").
+	const FString PathError = MonolithCore::ValidatePackagePath(AssetPath);
+	if (!PathError.IsEmpty())
+	{
+		return FMonolithActionResult::Error(PathError);
+	}
+
 	// Check if asset already exists
-	UObject* Existing = UEditorAssetLibrary::LoadAsset(AssetPath);
-	if (Existing)
+	if (UEditorAssetLibrary::DoesAssetExist(AssetPath))
 	{
 		return FMonolithActionResult::Error(FString::Printf(TEXT("Asset already exists at '%s'"), *AssetPath));
 	}
@@ -8272,6 +8464,8 @@ FMonolithActionResult FMonolithMaterialActions::CreateFunctionInstance(const TSh
 	{
 		return FMonolithActionResult::Error(TEXT("Failed to create package"));
 	}
+	// Registry-only DoesAssetExist above; FullyLoad is the authoritative on-disk check.
+	Pkg->FullyLoad();
 
 	// Determine correct instance class based on parent's usage
 	EMaterialFunctionUsage Usage = ParentFunc->GetMaterialFunctionUsage();
@@ -9012,6 +9206,707 @@ FMonolithActionResult FMonolithMaterialActions::RenameFunctionParameterGroup(con
 	auto ResultJson = MakeShared<FJsonObject>();
 	ResultJson->SetStringField(TEXT("asset_path"), AssetPath);
 	ResultJson->SetBoolField(TEXT("renamed"), bRenamed);
+
+	return FMonolithActionResult::Success(ResultJson);
+}
+
+// ============================================================================
+// Wave 11 — Material expansion
+// ============================================================================
+
+// ============================================================================
+// Action: clear_graph
+// Params: { "asset_path": "...", "preserve_parameters": false }
+// ============================================================================
+
+FMonolithActionResult FMonolithMaterialActions::ClearGraph(const TSharedPtr<FJsonObject>& Params)
+{
+	FString AssetPath = Params->GetStringField(TEXT("asset_path"));
+	bool bPreserveParams = false;
+	Params->TryGetBoolField(TEXT("preserve_parameters"), bPreserveParams);
+
+	UMaterial* Mat = LoadBaseMaterial(AssetPath);
+	if (!Mat)
+	{
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to load base material at '%s'"), *AssetPath));
+	}
+
+	// Save material-level properties — PostEditChange can reset them
+	const EBlendMode SavedBlendMode = Mat->BlendMode;
+	const EMaterialShadingModel SavedShadingModel = Mat->GetShadingModels().GetFirstShadingModel();
+	const bool bSavedTwoSided = Mat->TwoSided;
+	const float SavedOpacityMaskClipValue = Mat->OpacityMaskClipValue;
+
+	GEditor->BeginTransaction(FText::FromString(TEXT("ClearMaterialGraph")));
+	Mat->Modify();
+
+	// Collect expressions to delete (copy first to avoid iterator invalidation)
+	TArray<UMaterialExpression*> ToDelete;
+	TArray<TSharedPtr<FJsonValue>> PreservedArray;
+	for (const TObjectPtr<UMaterialExpression>& Expr : Mat->GetExpressions())
+	{
+		if (!Expr) continue;
+
+		if (bPreserveParams && Expr->bIsParameterExpression)
+		{
+			auto PJ = MakeShared<FJsonObject>();
+			PJ->SetStringField(TEXT("name"), Expr->GetName());
+			PJ->SetStringField(TEXT("class"), Expr->GetClass()->GetName());
+			PreservedArray.Add(MakeShared<FJsonValueObject>(PJ));
+			continue;
+		}
+		ToDelete.Add(Expr);
+	}
+
+	int32 DeletedCount = 0;
+	for (UMaterialExpression* Expr : ToDelete)
+	{
+		UMaterialEditingLibrary::DeleteMaterialExpression(Mat, Expr);
+		DeletedCount++;
+	}
+
+	// Restore material-level properties
+	Mat->BlendMode = SavedBlendMode;
+	Mat->SetShadingModel(SavedShadingModel);
+	Mat->TwoSided = bSavedTwoSided;
+	Mat->OpacityMaskClipValue = SavedOpacityMaskClipValue;
+
+	Mat->PreEditChange(nullptr);
+	Mat->PostEditChange();
+	GEditor->EndTransaction();
+
+	int32 RemainingCount = Mat->GetExpressions().Num();
+
+	auto ResultJson = MakeShared<FJsonObject>();
+	ResultJson->SetStringField(TEXT("asset_path"), AssetPath);
+	ResultJson->SetNumberField(TEXT("deleted_count"), DeletedCount);
+	ResultJson->SetNumberField(TEXT("remaining_count"), RemainingCount);
+	if (PreservedArray.Num() > 0)
+	{
+		ResultJson->SetArrayField(TEXT("preserved_parameters"), PreservedArray);
+	}
+
+	return FMonolithActionResult::Success(ResultJson);
+}
+
+// ============================================================================
+// Action: delete_expressions
+// Params: { "asset_path": "...", "expression_names": ["Name1", "Name2"] }
+// ============================================================================
+
+FMonolithActionResult FMonolithMaterialActions::DeleteExpressions(const TSharedPtr<FJsonObject>& Params)
+{
+	FString AssetPath = Params->GetStringField(TEXT("asset_path"));
+
+	const TArray<TSharedPtr<FJsonValue>>* NamesArray = nullptr;
+	if (!Params->TryGetArrayField(TEXT("expression_names"), NamesArray) || !NamesArray)
+	{
+		return FMonolithActionResult::Error(TEXT("Missing required 'expression_names' array"));
+	}
+
+	TSet<FString> RequestedNames;
+	for (const TSharedPtr<FJsonValue>& Val : *NamesArray)
+	{
+		FString Name = Val->AsString();
+		if (!Name.IsEmpty())
+		{
+			RequestedNames.Add(Name);
+		}
+	}
+
+	if (RequestedNames.Num() == 0)
+	{
+		return FMonolithActionResult::Error(TEXT("expression_names array is empty"));
+	}
+
+	UMaterial* Mat = LoadBaseMaterial(AssetPath);
+	if (!Mat)
+	{
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to load base material at '%s'"), *AssetPath));
+	}
+
+	// Collect matching expressions into local array first (avoid iterator invalidation)
+	TArray<UMaterialExpression*> ToDelete;
+	TArray<TSharedPtr<FJsonValue>> DeletedArray;
+	TSet<FString> FoundNames;
+	for (const TObjectPtr<UMaterialExpression>& Expr : Mat->GetExpressions())
+	{
+		if (Expr && RequestedNames.Contains(Expr->GetName()))
+		{
+			ToDelete.Add(Expr);
+			FoundNames.Add(Expr->GetName());
+
+			auto DJ = MakeShared<FJsonObject>();
+			DJ->SetStringField(TEXT("name"), Expr->GetName());
+			DJ->SetStringField(TEXT("class"), Expr->GetClass()->GetName());
+			DeletedArray.Add(MakeShared<FJsonValueObject>(DJ));
+		}
+	}
+
+	// Find names that weren't matched
+	TArray<TSharedPtr<FJsonValue>> NotFoundArray;
+	for (const FString& Requested : RequestedNames)
+	{
+		if (!FoundNames.Contains(Requested))
+		{
+			NotFoundArray.Add(MakeShared<FJsonValueString>(Requested));
+		}
+	}
+
+	GEditor->BeginTransaction(FText::FromString(TEXT("DeleteExpressions")));
+	Mat->Modify();
+
+	for (UMaterialExpression* Expr : ToDelete)
+	{
+		UMaterialEditingLibrary::DeleteMaterialExpression(Mat, Expr);
+	}
+
+	Mat->PreEditChange(nullptr);
+	Mat->PostEditChange();
+	GEditor->EndTransaction();
+
+	auto ResultJson = MakeShared<FJsonObject>();
+	ResultJson->SetStringField(TEXT("asset_path"), AssetPath);
+	ResultJson->SetArrayField(TEXT("deleted"), DeletedArray);
+	ResultJson->SetNumberField(TEXT("deleted_count"), DeletedArray.Num());
+	ResultJson->SetNumberField(TEXT("remaining_count"), Mat->GetExpressions().Num());
+	if (NotFoundArray.Num() > 0)
+	{
+		ResultJson->SetArrayField(TEXT("not_found"), NotFoundArray);
+	}
+
+	return FMonolithActionResult::Success(ResultJson);
+}
+
+// ============================================================================
+// Helper: Populate texture metadata JSON
+// ============================================================================
+
+static void PopulateTextureMetadata(UTexture* Tex, const TSharedPtr<FJsonObject>& OutJson)
+{
+	OutJson->SetBoolField(TEXT("srgb"), Tex->SRGB != 0);
+	OutJson->SetStringField(TEXT("compression_settings"), UEnum::GetValueAsString(Tex->CompressionSettings));
+	OutJson->SetStringField(TEXT("filter"), UEnum::GetValueAsString(Tex->Filter));
+	OutJson->SetStringField(TEXT("lod_group"), UEnum::GetValueAsString(Tex->LODGroup));
+	OutJson->SetStringField(TEXT("address_x"), UEnum::GetValueAsString(Tex->GetTextureAddressX()));
+	OutJson->SetStringField(TEXT("address_y"), UEnum::GetValueAsString(Tex->GetTextureAddressY()));
+#if WITH_EDITORONLY_DATA
+	OutJson->SetBoolField(TEXT("compression_no_alpha"), Tex->CompressionNoAlpha != 0);
+	OutJson->SetBoolField(TEXT("virtual_texture_streaming"), Tex->VirtualTextureStreaming != 0);
+#endif
+
+	// Recommended sampler type for material usage
+	EMaterialSamplerType SamplerType = UMaterialExpressionTextureBase::GetSamplerTypeForTexture(Tex);
+	UEnum* SamplerEnum = StaticEnum<EMaterialSamplerType>();
+	if (SamplerEnum)
+	{
+		OutJson->SetStringField(TEXT("recommended_sampler_type"), SamplerEnum->GetNameStringByValue(static_cast<int64>(SamplerType)));
+	}
+
+	// Texture2D-specific properties
+	if (UTexture2D* Tex2D = Cast<UTexture2D>(Tex))
+	{
+		OutJson->SetNumberField(TEXT("width"), Tex2D->GetSizeX());
+		OutJson->SetNumberField(TEXT("height"), Tex2D->GetSizeY());
+		OutJson->SetNumberField(TEXT("mip_count"), Tex2D->GetNumMips());
+		OutJson->SetBoolField(TEXT("has_alpha"), Tex2D->HasAlphaChannel());
+		OutJson->SetStringField(TEXT("pixel_format"), GPixelFormats[Tex2D->GetPixelFormat()].Name);
+	}
+	else if (UTextureCube* TexCube = Cast<UTextureCube>(Tex))
+	{
+		OutJson->SetNumberField(TEXT("width"), TexCube->GetSizeX());
+		OutJson->SetNumberField(TEXT("height"), TexCube->GetSizeX()); // cube faces are square
+		OutJson->SetStringField(TEXT("texture_type"), TEXT("TextureCube"));
+	}
+	else if (UTextureRenderTarget2D* RT = Cast<UTextureRenderTarget2D>(Tex))
+	{
+		OutJson->SetNumberField(TEXT("width"), RT->SizeX);
+		OutJson->SetNumberField(TEXT("height"), RT->SizeY);
+		OutJson->SetStringField(TEXT("texture_type"), TEXT("RenderTarget2D"));
+	}
+}
+
+// ============================================================================
+// Action: get_texture_properties
+// Params: { "asset_path": "..." }
+// ============================================================================
+
+FMonolithActionResult FMonolithMaterialActions::GetTextureProperties(const TSharedPtr<FJsonObject>& Params)
+{
+	FString AssetPath = Params->GetStringField(TEXT("asset_path"));
+
+	UObject* LoadedAsset = UEditorAssetLibrary::LoadAsset(AssetPath);
+	if (!LoadedAsset)
+	{
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to load asset at '%s'"), *AssetPath));
+	}
+
+	UTexture* Tex = Cast<UTexture>(LoadedAsset);
+	if (!Tex)
+	{
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Asset '%s' is not a UTexture (type: %s)"), *AssetPath, *LoadedAsset->GetClass()->GetName()));
+	}
+
+	auto ResultJson = MakeShared<FJsonObject>();
+	ResultJson->SetStringField(TEXT("asset_path"), AssetPath);
+	ResultJson->SetStringField(TEXT("class"), Tex->GetClass()->GetName());
+	PopulateTextureMetadata(Tex, ResultJson);
+
+	return FMonolithActionResult::Success(ResultJson);
+}
+
+// ============================================================================
+// Action: preview_texture
+// Params: { "asset_path": "...", "resolution": 256, "output_path": "..." }
+// ============================================================================
+
+FMonolithActionResult FMonolithMaterialActions::PreviewTexture(const TSharedPtr<FJsonObject>& Params)
+{
+	FString AssetPath = Params->GetStringField(TEXT("asset_path"));
+	int32 Resolution = 256;
+	{
+		double Tmp = 0;
+		if (Params->TryGetNumberField(TEXT("resolution"), Tmp) && Tmp > 0) Resolution = static_cast<int32>(Tmp);
+	}
+	FString OutputPath;
+	Params->TryGetStringField(TEXT("output_path"), OutputPath);
+
+	UObject* LoadedAsset = UEditorAssetLibrary::LoadAsset(AssetPath);
+	if (!LoadedAsset)
+	{
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to load asset at '%s'"), *AssetPath));
+	}
+
+	UTexture* Tex = Cast<UTexture>(LoadedAsset);
+	if (!Tex)
+	{
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Asset '%s' is not a UTexture (type: %s)"), *AssetPath, *LoadedAsset->GetClass()->GetName()));
+	}
+
+	// Render thumbnail
+	FObjectThumbnail Thumbnail;
+	ThumbnailTools::RenderThumbnail(LoadedAsset, Resolution, Resolution,
+		ThumbnailTools::EThumbnailTextureFlushMode::NeverFlush, nullptr, &Thumbnail);
+
+	if (Thumbnail.GetImageWidth() == 0 || Thumbnail.GetImageHeight() == 0)
+	{
+		return FMonolithActionResult::Error(TEXT("Thumbnail rendering produced an empty image"));
+	}
+
+	TArray<uint8>& ThumbData = Thumbnail.AccessImageData();
+	int32 Width = Thumbnail.GetImageWidth();
+	int32 Height = Thumbnail.GetImageHeight();
+
+	TArray64<uint8> PngData;
+	FImageView ImageView((void*)ThumbData.GetData(), Width, Height, ERawImageFormat::BGRA8);
+	FImageUtils::CompressImage(PngData, TEXT(".png"), ImageView);
+
+	if (PngData.Num() == 0)
+	{
+		return FMonolithActionResult::Error(TEXT("Failed to compress thumbnail to PNG"));
+	}
+
+	// Save to file
+	if (OutputPath.IsEmpty())
+	{
+		FString AssetName = FPaths::GetBaseFilename(AssetPath);
+		FString SaveDir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Monolith"), TEXT("previews"));
+		IFileManager::Get().MakeDirectory(*SaveDir, true);
+		OutputPath = FPaths::Combine(SaveDir, FString::Printf(TEXT("%s_%d.png"), *AssetName, Resolution));
+	}
+
+	if (!FFileHelper::SaveArrayToFile(PngData, *OutputPath))
+	{
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to save PNG to '%s'"), *OutputPath));
+	}
+
+	auto ResultJson = MakeShared<FJsonObject>();
+	ResultJson->SetStringField(TEXT("asset_path"), AssetPath);
+	ResultJson->SetStringField(TEXT("file_path"), OutputPath);
+	ResultJson->SetNumberField(TEXT("preview_width"), Width);
+	ResultJson->SetNumberField(TEXT("preview_height"), Height);
+	ResultJson->SetStringField(TEXT("class"), Tex->GetClass()->GetName());
+	PopulateTextureMetadata(Tex, ResultJson);
+
+	return FMonolithActionResult::Success(ResultJson);
+}
+
+// ============================================================================
+// Action: preview_textures (contact sheet)
+// Params: { "asset_paths": [...], "per_texture_size": 128, "output_path": "..." }
+// ============================================================================
+
+FMonolithActionResult FMonolithMaterialActions::PreviewTextures(const TSharedPtr<FJsonObject>& Params)
+{
+	const TArray<TSharedPtr<FJsonValue>>* PathsArray = nullptr;
+	if (!Params->TryGetArrayField(TEXT("asset_paths"), PathsArray) || !PathsArray || PathsArray->Num() == 0)
+	{
+		return FMonolithActionResult::Error(TEXT("Missing or empty 'asset_paths' array"));
+	}
+
+	int32 TileSize = 128;
+	{
+		double Tmp = 0;
+		if (Params->TryGetNumberField(TEXT("per_texture_size"), Tmp) && Tmp > 0) TileSize = static_cast<int32>(Tmp);
+	}
+	FString OutputPath;
+	Params->TryGetStringField(TEXT("output_path"), OutputPath);
+
+	int32 Count = PathsArray->Num();
+	int32 Cols = FMath::CeilToInt(FMath::Sqrt(static_cast<float>(Count)));
+	int32 Rows = FMath::CeilToInt(static_cast<float>(Count) / static_cast<float>(Cols));
+	int32 SheetWidth = Cols * TileSize;
+	int32 SheetHeight = Rows * TileSize;
+
+	// Allocate contact sheet buffer (BGRA8)
+	TArray<uint8> SheetData;
+	SheetData.SetNumZeroed(SheetWidth * SheetHeight * 4);
+
+	TArray<TSharedPtr<FJsonValue>> TextureInfoArray;
+	int32 SuccessCount = 0;
+
+	for (int32 i = 0; i < Count; ++i)
+	{
+		FString AssetPath = (*PathsArray)[i]->AsString();
+		int32 Col = i % Cols;
+		int32 Row = i / Cols;
+
+		auto TexInfo = MakeShared<FJsonObject>();
+		TexInfo->SetStringField(TEXT("asset_path"), AssetPath);
+		TexInfo->SetNumberField(TEXT("index"), i);
+
+		UObject* LoadedAsset = UEditorAssetLibrary::LoadAsset(AssetPath);
+		UTexture* Tex = LoadedAsset ? Cast<UTexture>(LoadedAsset) : nullptr;
+		if (!Tex)
+		{
+			TexInfo->SetStringField(TEXT("error"), TEXT("Failed to load as UTexture"));
+			TextureInfoArray.Add(MakeShared<FJsonValueObject>(TexInfo));
+			continue;
+		}
+
+		// Render thumbnail
+		FObjectThumbnail Thumbnail;
+		ThumbnailTools::RenderThumbnail(LoadedAsset, TileSize, TileSize,
+			ThumbnailTools::EThumbnailTextureFlushMode::NeverFlush, nullptr, &Thumbnail);
+
+		if (Thumbnail.GetImageWidth() > 0 && Thumbnail.GetImageHeight() > 0)
+		{
+			TArray<uint8>& ThumbData = Thumbnail.AccessImageData();
+			int32 ThumbW = Thumbnail.GetImageWidth();
+			int32 ThumbH = Thumbnail.GetImageHeight();
+
+			// Blit thumbnail into contact sheet at (Col*TileSize, Row*TileSize)
+			int32 CopyW = FMath::Min(ThumbW, TileSize);
+			int32 CopyH = FMath::Min(ThumbH, TileSize);
+			for (int32 Y = 0; Y < CopyH; ++Y)
+			{
+				int32 SrcOffset = Y * ThumbW * 4;
+				int32 DstOffset = ((Row * TileSize + Y) * SheetWidth + Col * TileSize) * 4;
+				FMemory::Memcpy(&SheetData[DstOffset], &ThumbData[SrcOffset], CopyW * 4);
+			}
+			SuccessCount++;
+		}
+
+		PopulateTextureMetadata(Tex, TexInfo);
+		TextureInfoArray.Add(MakeShared<FJsonValueObject>(TexInfo));
+	}
+
+	// Compress contact sheet to PNG
+	TArray64<uint8> PngData;
+	FImageView SheetView((void*)SheetData.GetData(), SheetWidth, SheetHeight, ERawImageFormat::BGRA8);
+	FImageUtils::CompressImage(PngData, TEXT(".png"), SheetView);
+
+	if (PngData.Num() == 0)
+	{
+		return FMonolithActionResult::Error(TEXT("Failed to compress contact sheet to PNG"));
+	}
+
+	// Save
+	if (OutputPath.IsEmpty())
+	{
+		FString SaveDir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Monolith"), TEXT("previews"));
+		IFileManager::Get().MakeDirectory(*SaveDir, true);
+		OutputPath = FPaths::Combine(SaveDir, FString::Printf(TEXT("contact_sheet_%dx%d_%d.png"), Cols, Rows, Count));
+	}
+
+	if (!FFileHelper::SaveArrayToFile(PngData, *OutputPath))
+	{
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to save contact sheet to '%s'"), *OutputPath));
+	}
+
+	auto ResultJson = MakeShared<FJsonObject>();
+	ResultJson->SetStringField(TEXT("file_path"), OutputPath);
+	ResultJson->SetNumberField(TEXT("texture_count"), Count);
+	ResultJson->SetNumberField(TEXT("successful_renders"), SuccessCount);
+	ResultJson->SetNumberField(TEXT("sheet_width"), SheetWidth);
+	ResultJson->SetNumberField(TEXT("sheet_height"), SheetHeight);
+	ResultJson->SetNumberField(TEXT("columns"), Cols);
+	ResultJson->SetNumberField(TEXT("rows"), Rows);
+	ResultJson->SetNumberField(TEXT("tile_size"), TileSize);
+	ResultJson->SetArrayField(TEXT("textures"), TextureInfoArray);
+
+	return FMonolithActionResult::Success(ResultJson);
+}
+
+// ============================================================================
+// Action: check_tiling_quality
+// Params: { "asset_path": "..." }
+// ============================================================================
+
+FMonolithActionResult FMonolithMaterialActions::CheckTilingQuality(const TSharedPtr<FJsonObject>& Params)
+{
+	FString AssetPath = Params->GetStringField(TEXT("asset_path"));
+
+	UMaterial* Mat = LoadBaseMaterial(AssetPath);
+	if (!Mat)
+	{
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to load base material at '%s'"), *AssetPath));
+	}
+
+	TArray<TSharedPtr<FJsonValue>> IssuesArray;
+	bool bHasAntiTiling = false;
+	bool bHasMacroVariation = false;
+
+	// Gather all expressions by type for analysis
+	TArray<UMaterialExpressionTextureSample*> TextureSamples;
+	bool bHasWorldPosition = false;
+	bool bHasNoise = false;
+	bool bHasCustomHLSL = false;
+
+	for (const TObjectPtr<UMaterialExpression>& Expr : Mat->GetExpressions())
+	{
+		if (!Expr) continue;
+
+		if (UMaterialExpressionTextureSample* TexSample = Cast<UMaterialExpressionTextureSample>(Expr))
+		{
+			TextureSamples.Add(TexSample);
+		}
+		if (Expr->IsA(UMaterialExpressionCustom::StaticClass()))
+		{
+			bHasCustomHLSL = true;
+			// Check if HLSL code contains noise-related keywords
+			UMaterialExpressionCustom* CustomExpr = Cast<UMaterialExpressionCustom>(Expr);
+			if (CustomExpr)
+			{
+				FString Code = CustomExpr->Code.ToLower();
+				if (Code.Contains(TEXT("noise")) || Code.Contains(TEXT("hash"))
+					|| Code.Contains(TEXT("random")) || Code.Contains(TEXT("fbm"))
+					|| Code.Contains(TEXT("voronoi")) || Code.Contains(TEXT("perlin")))
+				{
+					bHasAntiTiling = true;
+				}
+			}
+		}
+
+		FString ClassName = Expr->GetClass()->GetName();
+		if (ClassName.Contains(TEXT("WorldPosition")))
+		{
+			bHasWorldPosition = true;
+			bHasAntiTiling = true; // World-space UVs break tiling naturally
+		}
+		if (ClassName.Contains(TEXT("Noise")))
+		{
+			bHasNoise = true;
+			bHasAntiTiling = true;
+		}
+		if (ClassName.Contains(TEXT("MaterialFunctionCall")))
+		{
+			// Check if function name suggests anti-tiling
+			UMaterialExpressionMaterialFunctionCall* FuncCall = Cast<UMaterialExpressionMaterialFunctionCall>(Expr);
+			if (FuncCall && FuncCall->MaterialFunction)
+			{
+				FString FuncName = FuncCall->MaterialFunction->GetName().ToLower();
+				if (FuncName.Contains(TEXT("antitile")) || FuncName.Contains(TEXT("anti_tile"))
+					|| FuncName.Contains(TEXT("macro")) || FuncName.Contains(TEXT("variation"))
+					|| FuncName.Contains(TEXT("triplanar"))
+					|| FuncName.Contains(TEXT("worldaligned")) || FuncName.Contains(TEXT("world_aligned")))
+				{
+					bHasAntiTiling = true;
+					if (FuncName.Contains(TEXT("macro")))
+					{
+						bHasMacroVariation = true;
+					}
+				}
+			}
+		}
+	}
+
+	// Analyze each texture sample's UV input
+	for (UMaterialExpressionTextureSample* TexSample : TextureSamples)
+	{
+		// Check UV input (Coordinates)
+		FExpressionInput& CoordInput = TexSample->Coordinates;
+		bool bDirectTexCoord = false;
+		FString UVSource = TEXT("default (TexCoord0)");
+
+		if (!CoordInput.Expression)
+		{
+			// No UV input at all — using default TexCoord0
+			bDirectTexCoord = true;
+		}
+		else
+		{
+			FString InputClassName = CoordInput.Expression->GetClass()->GetName();
+			if (InputClassName.Contains(TEXT("TextureCoordinate")))
+			{
+				bDirectTexCoord = true;
+				UVSource = TEXT("TextureCoordinate (direct)");
+			}
+		}
+
+		if (bDirectTexCoord)
+		{
+			auto IssueJson = MakeShared<FJsonObject>();
+			IssueJson->SetStringField(TEXT("expression"), TexSample->GetName());
+			IssueJson->SetStringField(TEXT("uv_source"), UVSource);
+			IssueJson->SetStringField(TEXT("suggestion"),
+				TEXT("Direct UV tiling — visible repetition likely at distance. Consider adding noise offset, world-position blend, or anti-tiling function."));
+
+			// Get texture name if available
+			if (TexSample->Texture)
+			{
+				IssueJson->SetStringField(TEXT("texture"), TexSample->Texture->GetPathName());
+			}
+			IssuesArray.Add(MakeShared<FJsonValueObject>(IssueJson));
+		}
+	}
+
+	// Check for macro variation (large-scale noise overlaid on BaseColor or Roughness)
+	FExpressionInput* BaseColorInput = Mat->GetExpressionInputForProperty(MP_BaseColor);
+	FExpressionInput* RoughnessInput = Mat->GetExpressionInputForProperty(MP_Roughness);
+
+	auto CheckForMacroVariation = [&](FExpressionInput* Input, const FString& PropName)
+	{
+		if (!Input || !Input->Expression) return;
+
+		// BFS upstream walk — look for noise indicators up to MaxDepth hops
+		TSet<UMaterialExpression*> Visited;
+		TArray<UMaterialExpression*> Stack;
+		Stack.Push(Input->Expression);
+		constexpr int32 MaxDepth = 4;
+
+		for (int32 Depth = 0; Depth < MaxDepth && Stack.Num() > 0; ++Depth)
+		{
+			TArray<UMaterialExpression*> NextLevel;
+			for (UMaterialExpression* Expr : Stack)
+			{
+				if (!Expr || Visited.Contains(Expr)) continue;
+				Visited.Add(Expr);
+
+				FString ClassName = Expr->GetClass()->GetName();
+
+				// Direct noise/worldposition/custom expression
+				if (ClassName.Contains(TEXT("Noise")) || ClassName.Contains(TEXT("WorldPosition"))
+					|| ClassName.Contains(TEXT("Custom")))
+				{
+					bHasMacroVariation = true;
+					return;
+				}
+
+				// TextureSample sampling a noise texture (by texture name heuristic)
+				if (UMaterialExpressionTextureSample* TS = Cast<UMaterialExpressionTextureSample>(Expr))
+				{
+					if (TS->Texture)
+					{
+						FString TexName = TS->Texture->GetName().ToLower();
+						if (TexName.Contains(TEXT("noise")) || TexName.Contains(TEXT("curl"))
+							|| TexName.Contains(TEXT("perlin")) || TexName.Contains(TEXT("simplex"))
+							|| TexName.Contains(TEXT("fbm")) || TexName.Contains(TEXT("voronoi"))
+							|| TexName.Contains(TEXT("grunge")))
+						{
+							bHasMacroVariation = true;
+							return;
+						}
+					}
+				}
+
+				// MaterialFunctionCall with macro/variation/noise in name
+				if (UMaterialExpressionMaterialFunctionCall* FC = Cast<UMaterialExpressionMaterialFunctionCall>(Expr))
+				{
+					if (FC->MaterialFunction)
+					{
+						FString FuncName = FC->MaterialFunction->GetName().ToLower();
+						if (FuncName.Contains(TEXT("noise")) || FuncName.Contains(TEXT("macro"))
+							|| FuncName.Contains(TEXT("variation")))
+						{
+							bHasMacroVariation = true;
+							return;
+						}
+					}
+				}
+
+				// Enqueue upstream inputs for next depth level
+				for (FExpressionInputIterator It(Expr); It; ++It)
+				{
+					if (It.Input && It.Input->Expression)
+					{
+						NextLevel.Add(It.Input->Expression);
+					}
+				}
+			}
+			Stack = MoveTemp(NextLevel);
+		}
+	};
+
+	CheckForMacroVariation(BaseColorInput, TEXT("BaseColor"));
+	CheckForMacroVariation(RoughnessInput, TEXT("Roughness"));
+
+	// Suggest world-aligned UVs for environment materials that don't already use them
+	{
+		FString MatName = Mat->GetName().ToLower();
+		bool bIsEnvironmentMaterial = MatName.Contains(TEXT("floor")) || MatName.Contains(TEXT("wall"))
+			|| MatName.Contains(TEXT("ground")) || MatName.Contains(TEXT("terrain"))
+			|| MatName.Contains(TEXT("rock")) || MatName.Contains(TEXT("ceiling"))
+			|| MatName.Contains(TEXT("concrete")) || MatName.Contains(TEXT("brick"));
+
+		if (bIsEnvironmentMaterial && !bHasWorldPosition)
+		{
+			// Also check if MF_WorldAlignedUV is already in use via function calls
+			bool bHasWorldAlignedFunc = false;
+			for (const TObjectPtr<UMaterialExpression>& Expr : Mat->GetExpressions())
+			{
+				if (!Expr) continue;
+				if (UMaterialExpressionMaterialFunctionCall* FuncCall = Cast<UMaterialExpressionMaterialFunctionCall>(Expr))
+				{
+					if (FuncCall->MaterialFunction)
+					{
+						FString FuncName = FuncCall->MaterialFunction->GetName().ToLower();
+						if (FuncName.Contains(TEXT("worldaligned")) || FuncName.Contains(TEXT("world_aligned")))
+						{
+							bHasWorldAlignedFunc = true;
+							break;
+						}
+					}
+				}
+			}
+
+			if (!bHasWorldAlignedFunc)
+			{
+				auto SuggestionJson = MakeShared<FJsonObject>();
+				SuggestionJson->SetStringField(TEXT("type"), TEXT("world_aligned_uv"));
+				SuggestionJson->SetStringField(TEXT("suggestion"),
+					TEXT("Environment material may benefit from world-aligned UVs (MF_WorldAlignedUV) for consistent texel density across differently-sized meshes"));
+				IssuesArray.Add(MakeShared<FJsonValueObject>(SuggestionJson));
+			}
+		}
+	}
+
+	auto ResultJson = MakeShared<FJsonObject>();
+	ResultJson->SetStringField(TEXT("asset_path"), AssetPath);
+	ResultJson->SetNumberField(TEXT("texture_sample_count"), TextureSamples.Num());
+	ResultJson->SetNumberField(TEXT("tiling_issue_count"), IssuesArray.Num());
+	ResultJson->SetBoolField(TEXT("has_anti_tiling"), bHasAntiTiling);
+	ResultJson->SetBoolField(TEXT("has_macro_variation"), bHasMacroVariation);
+	ResultJson->SetBoolField(TEXT("has_world_position_uvs"), bHasWorldPosition);
+	ResultJson->SetBoolField(TEXT("has_noise_nodes"), bHasNoise);
+	ResultJson->SetBoolField(TEXT("has_custom_hlsl"), bHasCustomHLSL);
+	ResultJson->SetArrayField(TEXT("tiling_issues"), IssuesArray);
+
+	if (!bHasAntiTiling && TextureSamples.Num() > 0)
+	{
+		ResultJson->SetStringField(TEXT("recommendation"),
+			TEXT("No anti-tiling detected. Consider adding MF_AntiTile_IqOffset, world-position noise offset, or macro variation overlay to reduce visible repetition."));
+	}
 
 	return FMonolithActionResult::Success(ResultJson);
 }

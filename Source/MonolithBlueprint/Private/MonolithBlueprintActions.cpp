@@ -1,4 +1,5 @@
 #include "MonolithBlueprintActions.h"
+#include "MonolithBlueprintComponentResolver.h"
 #include "MonolithBlueprintInternal.h"
 #include "MonolithJsonUtils.h"
 #include "MonolithParamSchema.h"
@@ -7,12 +8,19 @@
 #include "Engine/SimpleConstructionScript.h"
 #include "Engine/SCS_Node.h"
 #include "Components/SceneComponent.h"
+#include "Components/SkeletalMeshComponent.h"
+#include "Engine/SkeletalMesh.h"
+#include "GameFramework/Actor.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "UObject/Class.h"
 #include "UObject/UObjectIterator.h"
+#include "UObject/UObjectHash.h"
+#include "K2Node.h"
 #include "K2Node_CustomEvent.h"
 #include "K2Node_FunctionResult.h"
 #include "K2Node_CreateDelegate.h"
+#include "K2Node_VariableGet.h"
+#include "K2Node_VariableSet.h"
 
 // --- Registration ---
 
@@ -24,14 +32,14 @@ void FMonolithBlueprintActions::RegisterActions()
 		TEXT("List all graphs in a Blueprint asset"),
 		FMonolithActionHandler::CreateStatic(&HandleListGraphs),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path"))
 			.Build());
 
 	Registry.RegisterAction(TEXT("blueprint"), TEXT("get_graph_data"),
 		TEXT("Get full graph data with all nodes, pins, and connections. Optional node_class_filter to include only matching node classes."),
 		FMonolithActionHandler::CreateStatic(&HandleGetGraphData),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path"))
 			.Optional(TEXT("graph_name"), TEXT("string"), TEXT("Graph name (defaults to first event graph)"))
 			.Optional(TEXT("node_class_filter"), TEXT("string"), TEXT("Only include nodes whose class contains this substring"))
 			.Build());
@@ -40,45 +48,54 @@ void FMonolithBlueprintActions::RegisterActions()
 		TEXT("Get lightweight graph summary with node id/class/title and exec-only connections. Returns all graphs when graph_name is empty."),
 		FMonolithActionHandler::CreateStatic(&HandleGetGraphSummary),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path"))
 			.Optional(TEXT("graph_name"), TEXT("string"), TEXT("Graph name (returns all graphs when empty)"))
 			.Build());
 
 	Registry.RegisterAction(TEXT("blueprint"), TEXT("get_variables"),
-		TEXT("Get all variables defined in a Blueprint"),
+		TEXT("Get all variables defined in a Blueprint. Set include_bind_widgets=true on a Widget Blueprint to also enumerate, under a 'bind_widgets' array, both C++ BindWidget/BindWidgetOptional references (source=bind_widget_meta) and pure-Blueprint tree widgets exposed as variables (source=tree_variable). Neither kind appears in NewVariables."),
 		FMonolithActionHandler::CreateStatic(&HandleGetVariables),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path"))
+			.Optional(TEXT("include_bind_widgets"), TEXT("boolean"), TEXT("Widget Blueprints only: also list designer-bound widgets in 'bind_widgets' -- C++ BindWidget refs (source=bind_widget_meta) and bIsVariable tree widgets (source=tree_variable) (default false)"))
 			.Build());
 
 	Registry.RegisterAction(TEXT("blueprint"), TEXT("get_execution_flow"),
 		TEXT("Get linearized execution flow from an entry point"),
 		FMonolithActionHandler::CreateStatic(&HandleGetExecutionFlow),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path"))
 			.Required(TEXT("entry_point"), TEXT("string"), TEXT("Event or function entry point name"))
 			.Build());
 
 	Registry.RegisterAction(TEXT("blueprint"), TEXT("search_nodes"),
-		TEXT("Search for nodes in a Blueprint by title or function name"),
+		TEXT("Search for nodes in a Blueprint by title, function name, or input-pin default value (finds string-bound callers like SetTimerByFunctionName targets). Searches ALL graphs recursively, including collapsed-graph composites, macro internals, and interface-implementation graphs."),
 		FMonolithActionHandler::CreateStatic(&HandleSearchNodes),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blueprint asset path"))
-			.Required(TEXT("query"), TEXT("string"), TEXT("Search string to match against node titles and function names"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path"))
+			.Required(TEXT("query"), TEXT("string"), TEXT("Search string matched (case-insensitive contains) against node titles, function names, and input-pin default values"))
 			.Build());
 
 	Registry.RegisterAction(TEXT("blueprint"), TEXT("get_components"),
-		TEXT("Get component hierarchy for a Blueprint — names, classes, parent-child tree, attach sockets"),
+		TEXT("Get component hierarchy for a Blueprint — names, classes, parent-child tree, attach sockets. "
+			 "Also returns inherited_native_components (native subobjects read off THIS Blueprint's own CDO, so "
+			 "they carry this Blueprint's overrides) and inherited_components (components declared on a parent "
+			 "Blueprint's construction script, each flagged has_override)."),
 		FMonolithActionHandler::CreateStatic(&HandleGetComponents),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path"))
 			.Build());
 
 	Registry.RegisterAction(TEXT("blueprint"), TEXT("get_component_details"),
-		TEXT("Get full property dump for a specific component in a Blueprint"),
+		TEXT("Get full property dump for a specific component in a Blueprint. Resolves Blueprint-added (SCS) components, "
+			 "inherited native components declared in the C++ parent class, and components inherited from a parent "
+			 "Blueprint; 'source' reports which (scs | cdo_native | ich_override | inherited_scs | parent_cdo_fallback) "
+			 "and 'note' carries any caveat. Friendly aliases resolve: Mesh/SkeletalMesh, StaticMesh, "
+			 "CharacterMovement/Movement, Capsule/CapsuleComponent, Root/RootComponent. For skeletal-mesh components "
+			 "also surfaces skeletal_mesh, anim_class, and animation_mode defaults explicitly."),
 		FMonolithActionHandler::CreateStatic(&HandleGetComponentDetails),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path"))
 			.Required(TEXT("component_name"), TEXT("string"), TEXT("Component variable name"))
 			.Build());
 
@@ -86,35 +103,35 @@ void FMonolithBlueprintActions::RegisterActions()
 		TEXT("Get all Blueprint-defined functions with inputs, outputs, metadata, and flags"),
 		FMonolithActionHandler::CreateStatic(&HandleGetFunctions),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path"))
 			.Build());
 
 	Registry.RegisterAction(TEXT("blueprint"), TEXT("get_event_dispatchers"),
 		TEXT("Get all event dispatchers (multicast delegates) defined in a Blueprint with their signature pins"),
 		FMonolithActionHandler::CreateStatic(&HandleGetEventDispatchers),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path"))
 			.Build());
 
 	Registry.RegisterAction(TEXT("blueprint"), TEXT("get_parent_class"),
 		TEXT("Get parent class info, Blueprint type, and class flags for a Blueprint"),
 		FMonolithActionHandler::CreateStatic(&HandleGetParentClass),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path"))
 			.Build());
 
 	Registry.RegisterAction(TEXT("blueprint"), TEXT("get_interfaces"),
 		TEXT("Get all interfaces implemented by a Blueprint"),
 		FMonolithActionHandler::CreateStatic(&HandleGetInterfaces),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path"))
 			.Build());
 
 	Registry.RegisterAction(TEXT("blueprint"), TEXT("get_construction_script"),
 		TEXT("Get all nodes in the Construction Script graph"),
 		FMonolithActionHandler::CreateStatic(&HandleGetConstructionScript),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path"))
 			.Build());
 
 	Registry.RegisterAction(TEXT("blueprint"), TEXT("search_functions"),
@@ -132,7 +149,7 @@ void FMonolithBlueprintActions::RegisterActions()
 		TEXT("Get full pin dump for a single node by node_id. Returns same data as get_graph_data for one node, including orphaned pin flag."),
 		FMonolithActionHandler::CreateStatic(&HandleGetNodeDetails),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path"))
 			.Required(TEXT("node_id"),    TEXT("string"), TEXT("Node ID (from get_graph_data or add_node response)"))
 			.Optional(TEXT("graph_name"), TEXT("string"), TEXT("Graph name to narrow search (searches all graphs if omitted)"))
 			.Build());
@@ -150,7 +167,7 @@ void FMonolithBlueprintActions::RegisterActions()
 		TEXT("Get full signature for a single named function: inputs, outputs, flags, local variables, and source (blueprint/native/interface). Use include_inherited to also search parent class native functions."),
 		FMonolithActionHandler::CreateStatic(&HandleGetFunctionSignature),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"),         TEXT("string"),  TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"),         TEXT("Blueprint asset path"))
 			.Required(TEXT("function_name"),       TEXT("string"),  TEXT("Function name to look up"))
 			.Optional(TEXT("include_inherited"),   TEXT("boolean"), TEXT("Also search inherited native functions on the parent class (default: false)"))
 			.Build());
@@ -159,15 +176,28 @@ void FMonolithBlueprintActions::RegisterActions()
 		TEXT("Get full details for a single event dispatcher: signature pins plus all graph nodes that reference it (CreateDelegate, Call, Bind, Unbind)."),
 		FMonolithActionHandler::CreateStatic(&HandleGetEventDispatcherDetails),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"),       TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"),       TEXT("Blueprint asset path"))
 			.Required(TEXT("dispatcher_name"),  TEXT("string"), TEXT("Event dispatcher name (without _Signature suffix)"))
 			.Build());
 
 	Registry.RegisterAction(TEXT("blueprint"), TEXT("get_blueprint_info"),
-		TEXT("Comprehensive Blueprint overview in one call: parent class, graph names, tick/construction script presence, variable/function/component/interface counts, and compile status."),
+		TEXT("Comprehensive Blueprint overview in one call: parent class, graph names, tick/construction script presence, variable/function/component/interface counts, and compile status. component_count is SCS-added components only; native_component_count reports inherited native components from the C++ parent class separately."),
 		FMonolithActionHandler::CreateStatic(&HandleGetBlueprintInfo),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path"))
+			.Build());
+
+	Registry.RegisterAction(TEXT("blueprint"), TEXT("find_variable_references"),
+		TEXT("Find every graph node that reads or writes a Blueprint member variable. Walks all graphs (event graphs, functions, macros, delegate signatures, and interface-implementation graphs) and calls the engine's UK2Node::ReferencesVariable virtual against the Blueprint's generated class. "
+		     "Per match, 'access' is classified as: 'read' (a VariableGet, e.g. a 'Get MyVar' node), 'write' (a VariableSet, e.g. a 'Set MyVar' node), 'read' for a thread-safe Property Access node whose path resolves to the variable, or 'other' for any other referencing node (transition rules, split-struct pins, etc.). "
+		     "Each entry returns graph, graph_type, node_id, node_title, and access; Property Access matches additionally carry a 'property_access' path block. A 'summary' object reports total/reads/writes/other counts. "
+		     "By default only references scoped to this Blueprint's own class match; set include_inherited=true to also match the variable where it is scoped to a parent class. "
+		     "v1 covers member variables only -- local function variables are out of scope."),
+		FMonolithActionHandler::CreateStatic(&HandleFindVariableReferences),
+		FParamSchemaBuilder()
+			.RequiredAssetPath(TEXT("asset_path"),     TEXT("Blueprint asset path"))
+			.Required(TEXT("variable_name"),  TEXT("string"),  TEXT("Name of the member variable to find references to (e.g. 'Health', 'TargetActor')"))
+			.Optional(TEXT("include_inherited"), TEXT("boolean"), TEXT("Also match the variable where it is scoped to a parent class (default: true — a deletion audit must over-report; pass false to restrict to references scoped strictly to this Blueprint's own class)"))
 			.Build());
 }
 
@@ -203,6 +233,55 @@ FMonolithActionResult FMonolithBlueprintActions::HandleListGraphs(const TSharedP
 	MonolithBlueprintInternal::AddGraphArray(GraphsArr, BP->FunctionGraphs, TEXT("function"));
 	MonolithBlueprintInternal::AddGraphArray(GraphsArr, BP->MacroGraphs, TEXT("macro"));
 	MonolithBlueprintInternal::AddGraphArray(GraphsArr, BP->DelegateSignatureGraphs, TEXT("delegate_signature"));
+	// Interface-implementation function graphs live on a separate array (Gap 7).
+	for (const FBPInterfaceDescription& Iface : BP->ImplementedInterfaces)
+	{
+		const FString IfaceName = Iface.Interface ? Iface.Interface->GetName() : FString();
+		MonolithBlueprintInternal::AddGraphArray(GraphsArr, Iface.Graphs, TEXT("interface"), IfaceName);
+	}
+
+	// Nested graphs (collapsed-graph composites, macro-instance internals) live
+	// in SubGraphs, not the top-level arrays. Without them, "graph not listed"
+	// reads as "does not exist" and reference audits go blind to everything
+	// inside a collapsed graph. Append the ones not already listed.
+	{
+		TSet<const UEdGraph*> Listed;
+		auto Collect = [&Listed](const TArray<TObjectPtr<UEdGraph>>& Arr)
+		{
+			for (const auto& G : Arr) { if (G) { Listed.Add(G); } }
+		};
+		Collect(BP->UbergraphPages);
+		Collect(BP->FunctionGraphs);
+		Collect(BP->MacroGraphs);
+		Collect(BP->DelegateSignatureGraphs);
+		for (const FBPInterfaceDescription& Iface : BP->ImplementedInterfaces)
+		{
+			Collect(Iface.Graphs);
+		}
+
+		TArray<UEdGraph*> AllGraphs;
+		BP->GetAllGraphs(AllGraphs);
+		for (UEdGraph* G : AllGraphs)
+		{
+			if (!G || Listed.Contains(G)) continue;
+			Listed.Add(G); // GetAllGraphs can surface a graph more than once
+			TSharedPtr<FJsonObject> GObj = MakeShared<FJsonObject>();
+			GObj->SetStringField(TEXT("name"), G->GetName());
+			GObj->SetStringField(TEXT("type"), TEXT("subgraph"));
+			GObj->SetNumberField(TEXT("node_count"), G->Nodes.Num());
+			// Walk the full outer chain: a composite's BoundGraph is outered to
+			// the K2Node_Composite NODE, not the parent graph directly.
+			for (const UObject* Outer = G->GetOuter(); Outer; Outer = Outer->GetOuter())
+			{
+				if (const UEdGraph* ParentGraph = Cast<UEdGraph>(Outer))
+				{
+					GObj->SetStringField(TEXT("parent_graph"), ParentGraph->GetName());
+					break;
+				}
+			}
+			GraphsArr.Add(MakeShared<FJsonValueObject>(GObj));
+		}
+	}
 	Root->SetArrayField(TEXT("graphs"), GraphsArr);
 
 	return FMonolithActionResult::Success(Root);
@@ -230,12 +309,19 @@ FMonolithActionResult FMonolithBlueprintActions::HandleGetGraphData(const TShare
 	TSharedPtr<FJsonObject> Root = MakeShared<FJsonObject>();
 	Root->SetStringField(TEXT("graph_name"), Graph->GetName());
 
-	FString GraphType = TEXT("unknown");
-	if (BP->UbergraphPages.Contains(Graph)) GraphType = TEXT("event_graph");
-	else if (BP->FunctionGraphs.Contains(Graph)) GraphType = TEXT("function");
-	else if (BP->MacroGraphs.Contains(Graph)) GraphType = TEXT("macro");
-	else if (BP->DelegateSignatureGraphs.Contains(Graph)) GraphType = TEXT("delegate_signature");
+	FString InterfaceName;
+	FString ParentGraph;
+	const FString GraphType = MonolithBlueprintInternal::ClassifyGraphType(
+		BP, Graph, InterfaceName, &ParentGraph);
 	Root->SetStringField(TEXT("graph_type"), GraphType);
+	if (!InterfaceName.IsEmpty())
+	{
+		Root->SetStringField(TEXT("interface"), InterfaceName);
+	}
+	if (!ParentGraph.IsEmpty())
+	{
+		Root->SetStringField(TEXT("parent_graph"), ParentGraph);
+	}
 
 	TArray<TSharedPtr<FJsonValue>> NodesArr;
 	for (UEdGraphNode* Node : Graph->Nodes)
@@ -419,6 +505,112 @@ FMonolithActionResult FMonolithBlueprintActions::HandleGetVariables(const TShare
 		VarsArr.Add(MakeShared<FJsonValueObject>(VObj));
 	}
 
+	// Optional: also surface designer-bound widget-tree references for Widget
+	// Blueprints. These are NOT in BP->NewVariables. Two distinct kinds are
+	// enumerated into a single 'bind_widgets' array, distinguished by 'source':
+	//   - "bind_widget_meta": C++ FObjectProperty fields on the generated class
+	//     carrying BindWidget/BindWidgetOptional metadata (the parent-class case).
+	//   - "tree_variable": pure-Blueprint UWidgets in the WidgetTree marked
+	//     "Is Variable" (UWidget::bIsVariable == true). This is the common case
+	//     for a Widget Blueprint whose parent class declares no BindWidget props.
+	// Both passes are reflection-only (FObjectProperty/FBoolProperty + a
+	// string-resolved UWidget base + GetObjectsWithOuter), so this module needs
+	// no UMG link dependency and references no sibling/marketplace widget type.
+	bool bIncludeBindWidgets = false;
+	Params->TryGetBoolField(TEXT("include_bind_widgets"), bIncludeBindWidgets);
+	if (bIncludeBindWidgets && GenClass)
+	{
+		// Resolve UMG's base widget class by path without compile-time UMG dep.
+		UClass* WidgetBase = FindObject<UClass>(nullptr, TEXT("/Script/UMG.Widget"));
+		if (!WidgetBase)
+		{
+			WidgetBase = FindFirstObject<UClass>(TEXT("Widget"), EFindFirstObjectOptions::NativeFirst);
+		}
+
+		TArray<TSharedPtr<FJsonValue>> BindArr;
+		// Names already emitted as bind_widget_meta, so a tree widget that is also
+		// a C++ BindWidget property is not reported twice.
+		TSet<FString> EmittedNames;
+		if (WidgetBase)
+		{
+			for (TFieldIterator<FObjectProperty> PropIt(GenClass); PropIt; ++PropIt)
+			{
+				FObjectProperty* ObjProp = *PropIt;
+				if (!ObjProp || !ObjProp->PropertyClass || !ObjProp->PropertyClass->IsChildOf(WidgetBase))
+				{
+					continue;
+				}
+
+				// BindWidget (required) or BindWidgetOptional mark designer-bound refs.
+				const bool bHasBindWidget         = ObjProp->HasMetaData(TEXT("BindWidget"));
+				const bool bHasBindWidgetOptional = ObjProp->HasMetaData(TEXT("BindWidgetOptional"));
+				if (!bHasBindWidget && !bHasBindWidgetOptional)
+				{
+					continue;
+				}
+
+				const bool bOptional =
+					bHasBindWidgetOptional || ObjProp->GetBoolMetaData(TEXT("OptionalWidget"));
+
+				TSharedPtr<FJsonObject> BObj = MakeShared<FJsonObject>();
+				BObj->SetStringField(TEXT("name"), ObjProp->GetName());
+				BObj->SetStringField(TEXT("widget_class"), ObjProp->PropertyClass->GetName());
+				BObj->SetBoolField(TEXT("optional"), bOptional);
+				BObj->SetStringField(TEXT("category"), ObjProp->GetMetaData(TEXT("Category")));
+				BObj->SetStringField(TEXT("source"), TEXT("bind_widget_meta"));
+				BObj->SetBoolField(TEXT("is_bind_widget"), true);
+				BindArr.Add(MakeShared<FJsonValueObject>(BObj));
+				EmittedNames.Add(ObjProp->GetName());
+			}
+
+			// Second pass: bIsVariable widgets in the authoring WidgetTree. The
+			// tree is a UPROPERTY (UBaseWidgetBlueprint::WidgetTree) reachable by
+			// reflection off the Blueprint asset itself, and every UWidget it owns
+			// is outered to it -- so GetObjectsWithOuter collects them without any
+			// UMG-typed call. bIsVariable is a reflected FBoolProperty on UWidget.
+			if (FObjectProperty* TreeProp = CastField<FObjectProperty>(BP->GetClass()->FindPropertyByName(TEXT("WidgetTree"))))
+			{
+				UObject* WidgetTreeObj = TreeProp->GetObjectPropertyValue_InContainer(BP);
+				if (WidgetTreeObj)
+				{
+					TArray<UObject*> TreeChildren;
+					GetObjectsWithOuter(WidgetTreeObj, TreeChildren, /*bIncludeNestedObjects=*/true);
+					for (UObject* Child : TreeChildren)
+					{
+						if (!Child || !Child->IsA(WidgetBase))
+						{
+							continue;
+						}
+
+						const FBoolProperty* IsVarProp =
+							CastField<FBoolProperty>(Child->GetClass()->FindPropertyByName(TEXT("bIsVariable")));
+						if (!IsVarProp || !IsVarProp->GetPropertyValue_InContainer(Child))
+						{
+							continue;
+						}
+
+						const FString WidgetName = Child->GetName();
+						if (EmittedNames.Contains(WidgetName))
+						{
+							continue;
+						}
+
+						TSharedPtr<FJsonObject> TObj = MakeShared<FJsonObject>();
+						TObj->SetStringField(TEXT("name"), WidgetName);
+						TObj->SetStringField(TEXT("widget_class"), Child->GetClass()->GetName());
+						TObj->SetBoolField(TEXT("optional"), false);
+						TObj->SetStringField(TEXT("category"), FString());
+						TObj->SetStringField(TEXT("source"), TEXT("tree_variable"));
+						TObj->SetBoolField(TEXT("is_bind_widget"), false);
+						BindArr.Add(MakeShared<FJsonValueObject>(TObj));
+						EmittedNames.Add(WidgetName);
+					}
+				}
+			}
+		}
+		Root->SetArrayField(TEXT("bind_widgets"), BindArr);
+	}
+
 	Root->SetArrayField(TEXT("variables"), VarsArr);
 	return FMonolithActionResult::Success(Root);
 }
@@ -502,49 +694,90 @@ FMonolithActionResult FMonolithBlueprintActions::HandleSearchNodes(const TShared
 	TSharedPtr<FJsonObject> Root = MakeShared<FJsonObject>();
 	TArray<TSharedPtr<FJsonValue>> Results;
 
-	auto SearchGraphs = [&](const TArray<TObjectPtr<UEdGraph>>& Graphs, const FString& Type)
+	// Full recursive enumeration (GetAllGraphs) so nodes inside collapsed-graph
+	// composites, macro internals, and interface-implementation graphs are all
+	// searchable — the old top-level walk was blind to composites AND interface
+	// graphs, which turned "no matches" into a false deletion-safety signal.
+	TArray<UEdGraph*> AllGraphs;
+	BP->GetAllGraphs(AllGraphs);
+	TSet<const UEdGraph*> Visited; // GetAllGraphs can surface a graph twice
+
+	for (UEdGraph* Graph : AllGraphs)
 	{
-		for (const auto& Graph : Graphs)
+		if (!Graph || Visited.Contains(Graph)) continue;
+		Visited.Add(Graph);
+
+		FString InterfaceName;
+		FString ParentGraph;
+		const FString Type = MonolithBlueprintInternal::ClassifyGraphType(
+			BP, Graph, InterfaceName, &ParentGraph);
+
+		for (UEdGraphNode* Node : Graph->Nodes)
 		{
-			if (!Graph) continue;
-			for (UEdGraphNode* Node : Graph->Nodes)
+			if (!Node) continue;
+			FString Title = Node->GetNodeTitle(ENodeTitleType::FullTitle).ToString();
+			FString ClassName = Node->GetClass()->GetName();
+			FString FuncName;
+
+			if (UK2Node_CallFunction* CallNode = Cast<UK2Node_CallFunction>(Node))
 			{
-				if (!Node) continue;
-				FString Title = Node->GetNodeTitle(ENodeTitleType::FullTitle).ToString();
-				FString ClassName = Node->GetClass()->GetName();
-				FString FuncName;
+				FuncName = CallNode->FunctionReference.GetMemberName().ToString();
+			}
 
-				if (UK2Node_CallFunction* CallNode = Cast<UK2Node_CallFunction>(Node))
+			// String-typed pin defaults are how timer/delegate targets are bound
+			// (K2_SetTimer FunctionName="UpdateBossBar") — a caller that node
+			// search cannot see reads as "nobody calls this". Match input-pin
+			// defaults too and report which pin hit.
+			FString MatchedPin;
+			FString MatchedDefault;
+			for (UEdGraphPin* Pin : Node->Pins)
+			{
+				if (!Pin || Pin->Direction != EGPD_Input) continue;
+				const FString Default = !Pin->DefaultValue.IsEmpty()
+					? Pin->DefaultValue
+					: Pin->DefaultTextValue.ToString();
+				if (!Default.IsEmpty() && Default.ToLower().Contains(QueryLower))
 				{
-					FuncName = CallNode->FunctionReference.GetMemberName().ToString();
-				}
-
-				bool bMatch = Title.ToLower().Contains(QueryLower) ||
-							  ClassName.ToLower().Contains(QueryLower) ||
-							  FuncName.ToLower().Contains(QueryLower);
-
-				if (bMatch)
-				{
-					TSharedPtr<FJsonObject> RObj = MakeShared<FJsonObject>();
-					RObj->SetStringField(TEXT("graph"), Graph->GetName());
-					RObj->SetStringField(TEXT("graph_type"), Type);
-					RObj->SetStringField(TEXT("node_id"), Node->GetName());
-					RObj->SetStringField(TEXT("class"), ClassName);
-					RObj->SetStringField(TEXT("title"), Title);
-					if (!FuncName.IsEmpty())
-					{
-						RObj->SetStringField(TEXT("function"), FuncName);
-					}
-					Results.Add(MakeShared<FJsonValueObject>(RObj));
+					MatchedPin = Pin->PinName.ToString();
+					MatchedDefault = Default;
+					break;
 				}
 			}
-		}
-	};
 
-	SearchGraphs(BP->UbergraphPages, TEXT("event_graph"));
-	SearchGraphs(BP->FunctionGraphs, TEXT("function"));
-	SearchGraphs(BP->MacroGraphs, TEXT("macro"));
-	SearchGraphs(BP->DelegateSignatureGraphs, TEXT("delegate_signature"));
+			bool bMatch = Title.ToLower().Contains(QueryLower) ||
+						  ClassName.ToLower().Contains(QueryLower) ||
+						  FuncName.ToLower().Contains(QueryLower) ||
+						  !MatchedPin.IsEmpty();
+
+			if (bMatch)
+			{
+				TSharedPtr<FJsonObject> RObj = MakeShared<FJsonObject>();
+				RObj->SetStringField(TEXT("graph"), Graph->GetName());
+				RObj->SetStringField(TEXT("graph_type"), Type);
+				if (!InterfaceName.IsEmpty())
+				{
+					RObj->SetStringField(TEXT("interface"), InterfaceName);
+				}
+				if (!ParentGraph.IsEmpty())
+				{
+					RObj->SetStringField(TEXT("parent_graph"), ParentGraph);
+				}
+				RObj->SetStringField(TEXT("node_id"), Node->GetName());
+				RObj->SetStringField(TEXT("class"), ClassName);
+				RObj->SetStringField(TEXT("title"), Title);
+				if (!FuncName.IsEmpty())
+				{
+					RObj->SetStringField(TEXT("function"), FuncName);
+				}
+				if (!MatchedPin.IsEmpty())
+				{
+					RObj->SetStringField(TEXT("matched_pin"), MatchedPin);
+					RObj->SetStringField(TEXT("matched_pin_default"), MatchedDefault);
+				}
+				Results.Add(MakeShared<FJsonValueObject>(RObj));
+			}
+		}
+	}
 
 	Root->SetStringField(TEXT("query"), Query);
 	Root->SetNumberField(TEXT("match_count"), Results.Num());
@@ -640,35 +873,67 @@ FMonolithActionResult FMonolithBlueprintActions::HandleGetComponents(const TShar
 		ComponentCount = AllNodes.Num();
 	}
 
-	// Also surface inherited native components from the parent class chain
-	TArray<TSharedPtr<FJsonValue>> NativeComponentsArr;
-	if (BP->ParentClass && BP->ParentClass->IsChildOf(AActor::StaticClass()))
-	{
-		AActor* CDO = Cast<AActor>(BP->ParentClass->GetDefaultObject(false));
-		if (CDO)
-		{
-			TArray<UActorComponent*> NativeComps;
-			CDO->GetComponents(NativeComps);
-			for (UActorComponent* Comp : NativeComps)
-			{
-				if (!Comp) continue;
-				TSharedPtr<FJsonObject> NObj = MakeShared<FJsonObject>();
-				NObj->SetStringField(TEXT("name"), Comp->GetName());
-				NObj->SetStringField(TEXT("variable_name"), Comp->GetName());
-				NObj->SetStringField(TEXT("class"), Comp->GetClass()->GetName());
-				NObj->SetBoolField(TEXT("is_scene_component"), Comp->IsA(USceneComponent::StaticClass()));
-				NObj->SetBoolField(TEXT("is_native"), true);
+	// Inherited NATIVE components come off this Blueprint's OWN class-default object, so their
+	// values are this Blueprint's, not the C++ parent's (issue #116 bug 1). When the Blueprint
+	// has no compiled generated class the resolver degrades to the native parent's CDO and says
+	// so — a populated list with a caveat beats an empty array on exactly the broken assets
+	// users ask about.
+	bool bParentCdoFallback = false;
+	AActor* CDO = MonolithBlueprintComponentResolver::ResolveComponentCdo(BP, bParentCdoFallback);
 
-				if (USceneComponent* SceneComp = Cast<USceneComponent>(Comp))
+	TArray<TSharedPtr<FJsonValue>> NativeComponentsArr;
+	if (CDO)
+	{
+		TArray<UActorComponent*> NativeComps;
+		CDO->GetComponents(NativeComps);
+		for (UActorComponent* Comp : NativeComps)
+		{
+			if (!Comp) continue;
+			TSharedPtr<FJsonObject> NObj = MakeShared<FJsonObject>();
+			NObj->SetStringField(TEXT("name"), Comp->GetName());
+			NObj->SetStringField(TEXT("variable_name"), Comp->GetName());
+			NObj->SetStringField(TEXT("class"), Comp->GetClass()->GetName());
+			NObj->SetBoolField(TEXT("is_scene_component"), Comp->IsA(USceneComponent::StaticClass()));
+			NObj->SetBoolField(TEXT("is_native"), true);
+
+			if (USceneComponent* SceneComp = Cast<USceneComponent>(Comp))
+			{
+				if (USceneComponent* AttachParent = SceneComp->GetAttachParent())
 				{
-					if (USceneComponent* AttachParent = SceneComp->GetAttachParent())
-					{
-						NObj->SetStringField(TEXT("parent"), AttachParent->GetName());
-					}
-					NObj->SetBoolField(TEXT("is_root"), SceneComp->GetAttachParent() == nullptr);
+					NObj->SetStringField(TEXT("parent"), AttachParent->GetName());
 				}
-				NativeComponentsArr.Add(MakeShared<FJsonValueObject>(NObj));
+				NObj->SetBoolField(TEXT("is_root"), SceneComp->GetAttachParent() == nullptr);
 			}
+			NativeComponentsArr.Add(MakeShared<FJsonValueObject>(NObj));
+		}
+	}
+
+	// Components declared on a PARENT Blueprint's construction script. They are not on any CDO
+	// (pitfall P6), so without this walk they were invisible to every read action.
+	TArray<TSharedPtr<FJsonValue>> InheritedComponentsArr;
+	{
+		TArray<USCS_Node*> InheritedNodes;
+		MonolithBlueprintComponentResolver::CollectInheritedScsNodes(BP, InheritedNodes);
+		for (USCS_Node* Node : InheritedNodes)
+		{
+			if (!Node) continue;
+			UActorComponent* Override = MonolithBlueprintComponentResolver::FindExistingIchOverride(BP, Node);
+
+			TSharedPtr<FJsonObject> IObj = MakeShared<FJsonObject>();
+			const FString VarName = Node->GetVariableName().ToString();
+			IObj->SetStringField(TEXT("name"), VarName);
+			IObj->SetStringField(TEXT("variable_name"), VarName);
+			IObj->SetStringField(TEXT("class"),
+				Node->ComponentClass ? Node->ComponentClass->GetName() : FString(TEXT("unknown")));
+			IObj->SetBoolField(TEXT("is_scene_component"),
+				Node->ComponentClass && Node->ComponentClass->IsChildOf(USceneComponent::StaticClass()));
+			IObj->SetStringField(TEXT("defining_class"),
+				Node->GetSCS() ? GetNameSafe(Node->GetSCS()->GetOwnerClass()) : FString(TEXT("unknown")));
+			IObj->SetBoolField(TEXT("has_override"), Override != nullptr);
+			IObj->SetStringField(TEXT("source"), MonolithBlueprintComponentResolver::SourceToString(
+				Override ? MonolithBlueprintComponentResolver::ESource::IchOverride
+				         : MonolithBlueprintComponentResolver::ESource::InheritedScs));
+			InheritedComponentsArr.Add(MakeShared<FJsonValueObject>(IObj));
 		}
 	}
 
@@ -677,6 +942,18 @@ FMonolithActionResult FMonolithBlueprintActions::HandleGetComponents(const TShar
 	if (NativeComponentsArr.Num() > 0)
 	{
 		Root->SetArrayField(TEXT("inherited_native_components"), NativeComponentsArr);
+		Root->SetStringField(TEXT("native_components_source"),
+			MonolithBlueprintComponentResolver::SourceToString(bParentCdoFallback
+				? MonolithBlueprintComponentResolver::ESource::ParentCdoFallback
+				: MonolithBlueprintComponentResolver::ESource::CdoNative));
+	}
+	if (InheritedComponentsArr.Num() > 0)
+	{
+		Root->SetArrayField(TEXT("inherited_components"), InheritedComponentsArr);
+	}
+	if (bParentCdoFallback)
+	{
+		Root->SetStringField(TEXT("note"), MonolithBlueprintComponentResolver::ParentCdoFallbackNote());
 	}
 
 	return FMonolithActionResult::Success(Root);
@@ -699,28 +976,40 @@ FMonolithActionResult FMonolithBlueprintActions::HandleGetComponentDetails(const
 		return FMonolithActionResult::Error(TEXT("Missing required parameter: component_name"));
 	}
 
-	USimpleConstructionScript* SCS = BP->SimpleConstructionScript;
-	if (!SCS)
+	// One resolver for the whole module — see MonolithBlueprintComponentResolver.h.
+	// This used to read BP->ParentClass's CDO, i.e. the NATIVE class template, so every
+	// inherited component reported Epic's constructor defaults as if they were this
+	// Blueprint's values (issue #116 bug 1). Read-only intent: bCreateIchOverride=false,
+	// so a read never creates an Inheritable Component Handler override.
+	const MonolithBlueprintComponentResolver::FResult Resolved =
+		MonolithBlueprintComponentResolver::Resolve(
+			BP, ComponentName, UActorComponent::StaticClass(), /*bCreateIchOverride=*/false);
+
+	if (!Resolved.IsValid())
 	{
-		return FMonolithActionResult::Error(TEXT("Blueprint has no SimpleConstructionScript (not an Actor Blueprint?)"));
+		return FMonolithActionResult::Error(Resolved.Error.IsEmpty()
+			? FString::Printf(TEXT("Component not found: %s"), *ComponentName)
+			: Resolved.Error);
 	}
 
-	USCS_Node* Node = SCS->FindSCSNode(FName(*ComponentName));
-	if (!Node)
-	{
-		return FMonolithActionResult::Error(FString::Printf(TEXT("Component not found: %s"), *ComponentName));
-	}
-
-	UActorComponent* Template = Node->ComponentTemplate;
-	if (!Template)
-	{
-		return FMonolithActionResult::Error(FString::Printf(TEXT("Component template is null for: %s"), *ComponentName));
-	}
+	UActorComponent* Template = Resolved.Template;
 
 	TSharedPtr<FJsonObject> Root = MakeShared<FJsonObject>();
 	Root->SetStringField(TEXT("component_name"), ComponentName);
 	Root->SetStringField(TEXT("class"), Template->GetClass()->GetName());
 	Root->SetBoolField(TEXT("is_scene_component"), Template->IsA(USceneComponent::StaticClass()));
+	// Retained for back-compat; `source` is the full answer.
+	Root->SetBoolField(TEXT("is_inherited_native"),
+		Resolved.Source == MonolithBlueprintComponentResolver::ESource::CdoNative);
+	Root->SetStringField(TEXT("source"), MonolithBlueprintComponentResolver::SourceToString(Resolved.Source));
+	if (!Resolved.ResolvedName.IsNone())
+	{
+		Root->SetStringField(TEXT("resolved_component"), Resolved.ResolvedName.ToString());
+	}
+	if (!Resolved.Note.IsEmpty())
+	{
+		Root->SetStringField(TEXT("note"), Resolved.Note);
+	}
 
 	// For USceneComponent, include transform explicitly
 	if (USceneComponent* SceneTemplate = Cast<USceneComponent>(Template))
@@ -749,6 +1038,42 @@ FMonolithActionResult FMonolithBlueprintActions::HandleGetComponentDetails(const
 		TransformObj->SetObjectField(TEXT("relative_scale"), ScaleObj);
 
 		Root->SetObjectField(TEXT("transform"), TransformObj);
+	}
+
+	// Skeletal-mesh-specific defaults surfaced explicitly (over and above the
+	// generic reflected-property dump below) so callers can read mesh/anim
+	// wiring without parsing the flat property list. Uses the canonical getters
+	// verified against UE 5.7: GetSkeletalMeshAsset() -> USkeletalMesh*,
+	// GetAnimationMode() -> EAnimationMode::Type, AnimClass (UClass*).
+	if (USkeletalMeshComponent* SkelTemplate = Cast<USkeletalMeshComponent>(Template))
+	{
+		if (USkeletalMesh* Mesh = SkelTemplate->GetSkeletalMeshAsset())
+		{
+			Root->SetStringField(TEXT("skeletal_mesh"), Mesh->GetPathName());
+		}
+		else
+		{
+			Root->SetField(TEXT("skeletal_mesh"), MakeShared<FJsonValueNull>());
+		}
+
+		if (SkelTemplate->AnimClass)
+		{
+			Root->SetStringField(TEXT("anim_class"), SkelTemplate->AnimClass->GetPathName());
+		}
+		else
+		{
+			Root->SetField(TEXT("anim_class"), MakeShared<FJsonValueNull>());
+		}
+
+		FString AnimModeStr;
+		switch (SkelTemplate->GetAnimationMode())
+		{
+		case EAnimationMode::AnimationBlueprint:  AnimModeStr = TEXT("AnimationBlueprint"); break;
+		case EAnimationMode::AnimationSingleNode: AnimModeStr = TEXT("AnimationSingleNode"); break;
+		case EAnimationMode::AnimationCustomMode: AnimModeStr = TEXT("AnimationCustomMode"); break;
+		default:                                  AnimModeStr = TEXT("Unknown"); break;
+		}
+		Root->SetStringField(TEXT("animation_mode"), AnimModeStr);
 	}
 
 	// Iterate properties via reflection — include CPF_Edit or CPF_BlueprintVisible
@@ -1952,6 +2277,23 @@ FMonolithActionResult FMonolithBlueprintActions::HandleGetBlueprintInfo(const TS
 	}
 	Root->SetNumberField(TEXT("component_count"), ComponentCount);
 
+	// native_component_count — inherited native components declared in the C++
+	// parent class. These never appear in the SCS, so component_count (SCS-only,
+	// semantics preserved) reports 0 for a data-only child of a native Actor.
+	// Surface them separately rather than folding into component_count so the
+	// breakdown is explicit and the existing field stays back-compatible.
+	int32 NativeComponentCount = 0;
+	if (BP->ParentClass && BP->ParentClass->IsChildOf(AActor::StaticClass()))
+	{
+		if (AActor* ParentCDO = Cast<AActor>(BP->ParentClass->GetDefaultObject(false)))
+		{
+			TArray<UActorComponent*> NativeComps;
+			ParentCDO->GetComponents(NativeComps);
+			NativeComponentCount = NativeComps.Num();
+		}
+	}
+	Root->SetNumberField(TEXT("native_component_count"), NativeComponentCount);
+
 	// Generated class
 	if (BP->GeneratedClass)
 	{
@@ -1961,5 +2303,137 @@ FMonolithActionResult FMonolithBlueprintActions::HandleGetBlueprintInfo(const TS
 	Root->SetBoolField(TEXT("is_data_only"),   FBlueprintEditorUtils::IsDataOnlyBlueprint(BP));
 	Root->SetBoolField(TEXT("is_actor_based"),  FBlueprintEditorUtils::IsActorBased(BP));
 
+	return FMonolithActionResult::Success(Root);
+}
+
+// ============================================================
+//  find_variable_references  (Gap 5)
+// ============================================================
+//
+// Walks every graph in the Blueprint and asks each K2 node, via the engine's
+// UK2Node::ReferencesVariable(FName, UStruct* Scope) virtual, whether it
+// references the named member variable. GetAllGraphs already includes
+// interface-implementation graphs (Blueprint.cpp iterates ImplementedInterfaces[].Graphs),
+// so no separate interface-graph append is required here.
+//
+// Scope semantics map the include_inherited flag onto ReferencesVariable's
+// scope check: passing the generated class restricts matches to references
+// scoped to this Blueprint's own class; passing nullptr skips the scope check
+// so the variable matches even where scoped to a parent class.
+
+FMonolithActionResult FMonolithBlueprintActions::HandleFindVariableReferences(const TSharedPtr<FJsonObject>& Params)
+{
+	FString AssetPath;
+	UBlueprint* BP = LoadBlueprint(Params, AssetPath);
+	if (!BP)
+	{
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Blueprint not found: %s"), *AssetPath));
+	}
+
+	FString VarNameStr = Params->GetStringField(TEXT("variable_name"));
+	if (VarNameStr.IsEmpty())
+	{
+		return FMonolithActionResult::Error(TEXT("Missing required parameter: variable_name"));
+	}
+	const FName VarName(*VarNameStr);
+
+	// Default TRUE: a deletion audit must over-report, not under-report. The old
+	// default (false) returned a FALSE ZERO for variables declared on a parent
+	// class with live references in this Blueprint — the single most dangerous
+	// wrong answer this action can give. Pass false explicitly to restrict to
+	// references scoped strictly to this Blueprint's own class.
+	bool bIncludeInherited = true;
+	Params->TryGetBoolField(TEXT("include_inherited"), bIncludeInherited);
+
+	// include_inherited: nullptr scope skips ReferencesVariable's scope check
+	// (name-only match, so parent-class-scoped references qualify). Otherwise
+	// restrict to references scoped to this Blueprint's own generated class.
+	const UStruct* Scope = bIncludeInherited ? nullptr : Cast<UStruct>(BP->GeneratedClass);
+
+	TArray<UEdGraph*> AllGraphs;
+	BP->GetAllGraphs(AllGraphs);
+
+	TArray<TSharedPtr<FJsonValue>> Matches;
+	int32 NumReads = 0;
+	int32 NumWrites = 0;
+	int32 NumOther = 0;
+
+	for (UEdGraph* Graph : AllGraphs)
+	{
+		if (!Graph) continue;
+
+		// GetAllChildrenGraphs can surface a graph more than once across the
+		// parent arrays; classify against the source graph directly each time.
+		FString InterfaceName;
+		FString ParentGraph;
+		const FString GraphType = MonolithBlueprintInternal::ClassifyGraphType(
+			BP, Graph, InterfaceName, &ParentGraph);
+
+		for (UEdGraphNode* Node : Graph->Nodes)
+		{
+			UK2Node* K2Node = Cast<UK2Node>(Node);
+			if (!K2Node) continue;
+			if (!K2Node->ReferencesVariable(VarName, Scope)) continue;
+
+			// Classify access. PropertyAccess is MinimalAPI/unlinkable, so match
+			// it by class-name string (mirrors MonolithPropertyAccessReader).
+			FString Access;
+			if (Cast<UK2Node_VariableGet>(K2Node))
+			{
+				Access = TEXT("read");
+				++NumReads;
+			}
+			else if (Cast<UK2Node_VariableSet>(K2Node))
+			{
+				Access = TEXT("write");
+				++NumWrites;
+			}
+			else if (K2Node->GetClass()->GetName() == TEXT("K2Node_PropertyAccess"))
+			{
+				Access = TEXT("read");
+				++NumReads;
+			}
+			else
+			{
+				Access = TEXT("other");
+				++NumOther;
+			}
+
+			// Lean node stub — SerializeNode conventions (id / title) without the
+			// full pin dump; the property_access block is emitted via the shared
+			// helper for PropertyAccess nodes (no-op for everything else).
+			TSharedPtr<FJsonObject> MObj = MakeShared<FJsonObject>();
+			MObj->SetStringField(TEXT("graph"), Graph->GetName());
+			MObj->SetStringField(TEXT("graph_type"), GraphType);
+			if (!InterfaceName.IsEmpty())
+			{
+				MObj->SetStringField(TEXT("interface"), InterfaceName);
+			}
+			if (!ParentGraph.IsEmpty())
+			{
+				MObj->SetStringField(TEXT("parent_graph"), ParentGraph);
+			}
+			MObj->SetStringField(TEXT("node_id"), K2Node->GetName());
+			MObj->SetStringField(TEXT("node_title"),
+				K2Node->GetNodeTitle(ENodeTitleType::FullTitle).ToString());
+			MObj->SetStringField(TEXT("access"), Access);
+			MonolithPropertyAccessReader::SerializePropertyAccessBlock(K2Node, MObj);
+
+			Matches.Add(MakeShared<FJsonValueObject>(MObj));
+		}
+	}
+
+	TSharedPtr<FJsonObject> Summary = MakeShared<FJsonObject>();
+	Summary->SetNumberField(TEXT("total"),  Matches.Num());
+	Summary->SetNumberField(TEXT("reads"),  NumReads);
+	Summary->SetNumberField(TEXT("writes"), NumWrites);
+	Summary->SetNumberField(TEXT("other"),  NumOther);
+
+	TSharedPtr<FJsonObject> Root = MakeShared<FJsonObject>();
+	Root->SetStringField(TEXT("asset_path"), AssetPath);
+	Root->SetStringField(TEXT("variable_name"), VarNameStr);
+	Root->SetBoolField(TEXT("include_inherited"), bIncludeInherited);
+	Root->SetArrayField(TEXT("references"), Matches);
+	Root->SetObjectField(TEXT("summary"), Summary);
 	return FMonolithActionResult::Success(Root);
 }

@@ -87,13 +87,38 @@ int32 GetGEComponentCount(UGameplayEffect* GE)
 	return GetGEComponents(GE).Num();
 }
 
-/** Mark BP as modified after CDO changes. */
-void MarkModified(UBlueprint* BP)
+/**
+ * Mark BP as modified after CDO changes AND persist to disk.
+ *
+ * Prior implementation used MarkBlueprintAsModified only — that flips dirty flags but does
+ * not recompile the BPGC nor flush to .uasset. After editor restart the CDO mutations were
+ * silently lost (same class of bug that hit add_attribute on GBA AttributeSets, 2026-04-25).
+ *
+ * Recipe matches HandleCreateAttributeSet's persistence tail:
+ *   Modify -> MarkBlueprintAsStructurallyModified -> CompileBlueprint -> SavePackage.
+ *
+ * GE component edits qualify as structural (subobject collection changes), so the structural
+ * variant is required; the non-structural call would skip dependent compile passes.
+ */
+void MarkModified_Effect(UBlueprint* BP)
 {
-	if (BP)
+	if (!BP)
 	{
-		BP->Modify();
-		FBlueprintEditorUtils::MarkBlueprintAsModified(BP);
+		return;
+	}
+
+	BP->Modify();
+	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(BP);
+	FKismetEditorUtilities::CompileBlueprint(BP, EBlueprintCompileOptions::SkipGarbageCollection);
+
+	UPackage* OuterPackage = BP->GetOutermost();
+	if (OuterPackage)
+	{
+		const FString PackageFilename = FPackageName::LongPackageNameToFilename(
+			OuterPackage->GetName(), FPackageName::GetAssetPackageExtension());
+		FSavePackageArgs SaveArgs;
+		SaveArgs.TopLevelFlags = RF_Standalone;
+		UPackage::SavePackage(OuterPackage, BP, *PackageFilename, SaveArgs);
 	}
 }
 
@@ -638,7 +663,7 @@ void FMonolithGASEffectActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Create a new GameplayEffect Blueprint asset with the specified duration policy"),
 		FMonolithActionHandler::CreateStatic(&HandleCreateGameplayEffect),
 		FParamSchemaBuilder()
-			.Required(TEXT("save_path"), TEXT("string"), TEXT("Asset path, e.g. /Game/GAS/Effects/GE_Damage"))
+			.RequiredAssetPath(TEXT("save_path"), TEXT("Asset path, e.g. /Game/GAS/Effects/GE_Damage"))
 			.Required(TEXT("duration_policy"), TEXT("string"), TEXT("Duration type: instant, has_duration, infinite"))
 			.Optional(TEXT("parent_class"), TEXT("string"), TEXT("Parent class (default: GameplayEffect)"))
 			.Build());
@@ -648,7 +673,7 @@ void FMonolithGASEffectActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Read all configuration from a GameplayEffect: duration, modifiers, components, stacking, cues, executions"),
 		FMonolithActionHandler::CreateStatic(&HandleGetGameplayEffect),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("GameplayEffect Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("GameplayEffect Blueprint asset path"))
 			.Build());
 
 	// 3. list_gameplay_effects
@@ -656,7 +681,7 @@ void FMonolithGASEffectActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Find GameplayEffect Blueprints matching filters via AssetRegistry"),
 		FMonolithActionHandler::CreateStatic(&HandleListGameplayEffects),
 		FParamSchemaBuilder()
-			.Optional(TEXT("path_filter"), TEXT("string"), TEXT("Content path prefix to search, e.g. /Game/GAS/Effects"))
+			.OptionalAssetPath(TEXT("path_filter"), TEXT("Content path prefix to search, e.g. /Game/GAS/Effects"))
 			.Optional(TEXT("duration_policy"), TEXT("string"), TEXT("Filter by duration: instant, has_duration, infinite"))
 			.Optional(TEXT("tag_filter"), TEXT("string"), TEXT("Filter by asset tag (substring match)"))
 			.Optional(TEXT("attribute_filter"), TEXT("string"), TEXT("Filter by modifier attribute (substring match)"))
@@ -667,7 +692,7 @@ void FMonolithGASEffectActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Add an attribute modifier to a GameplayEffect"),
 		FMonolithActionHandler::CreateStatic(&HandleAddModifier),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("GameplayEffect Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("GameplayEffect Blueprint asset path"))
 			.Required(TEXT("attribute"), TEXT("string"), TEXT("Attribute as ClassName.PropertyName"))
 			.Required(TEXT("operation"), TEXT("string"), TEXT("Modifier op: Add, Multiply, MultiplyCompound, Divide, Override, AddFinal"))
 			.Required(TEXT("magnitude"), TEXT("object"), TEXT("Magnitude config: {type, value?, tag?, source_attribute?, calculation_class?}"))
@@ -678,7 +703,7 @@ void FMonolithGASEffectActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Update an existing modifier by index"),
 		FMonolithActionHandler::CreateStatic(&HandleSetModifier),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("GameplayEffect Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("GameplayEffect Blueprint asset path"))
 			.Required(TEXT("modifier_index"), TEXT("integer"), TEXT("Index of the modifier to update"))
 			.Optional(TEXT("attribute"), TEXT("string"), TEXT("New attribute as ClassName.PropertyName"))
 			.Optional(TEXT("operation"), TEXT("string"), TEXT("New modifier op"))
@@ -690,7 +715,7 @@ void FMonolithGASEffectActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Remove a modifier by index or by attribute name"),
 		FMonolithActionHandler::CreateStatic(&HandleRemoveModifier),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("GameplayEffect Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("GameplayEffect Blueprint asset path"))
 			.Optional(TEXT("modifier_index"), TEXT("integer"), TEXT("Index of the modifier to remove"))
 			.Optional(TEXT("attribute"), TEXT("string"), TEXT("Remove first modifier matching this attribute"))
 			.Build());
@@ -700,7 +725,7 @@ void FMonolithGASEffectActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("List all modifiers on a GameplayEffect with attribute, operation, and magnitude details"),
 		FMonolithActionHandler::CreateStatic(&HandleListModifiers),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("GameplayEffect Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("GameplayEffect Blueprint asset path"))
 			.Build());
 
 	// 8. add_ge_component
@@ -708,7 +733,7 @@ void FMonolithGASEffectActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Add a GE component (asset_tags, target_tags, block_abilities, etc.) to a GameplayEffect"),
 		FMonolithActionHandler::CreateStatic(&HandleAddGEComponent),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("GameplayEffect Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("GameplayEffect Blueprint asset path"))
 			.Required(TEXT("component_type"), TEXT("string"), TEXT("Component type: asset_tags, target_tags, block_abilities, cancel_abilities, target_tag_requirements, additional_effects, immunity, remove_other, chance_to_apply, custom_can_apply, grant_abilities"))
 			.Required(TEXT("config"), TEXT("object"), TEXT("Type-specific configuration (e.g. {tags: [...]} for tag components)"))
 			.Build());
@@ -718,7 +743,7 @@ void FMonolithGASEffectActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Update an existing GE component's configuration"),
 		FMonolithActionHandler::CreateStatic(&HandleSetGEComponent),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("GameplayEffect Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("GameplayEffect Blueprint asset path"))
 			.Required(TEXT("component_type"), TEXT("string"), TEXT("Component type to update"))
 			.Required(TEXT("config"), TEXT("object"), TEXT("New configuration"))
 			.Optional(TEXT("index"), TEXT("integer"), TEXT("Index if multiple of same type (default: 0)"))
@@ -729,7 +754,7 @@ void FMonolithGASEffectActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Configure stacking behavior for a GameplayEffect"),
 		FMonolithActionHandler::CreateStatic(&HandleSetEffectStacking),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("GameplayEffect Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("GameplayEffect Blueprint asset path"))
 			.Required(TEXT("stacking_type"), TEXT("string"), TEXT("none, aggregate_by_source, aggregate_by_target"))
 			.Optional(TEXT("stack_limit"), TEXT("integer"), TEXT("Maximum stack count (0 or -1 for unlimited)"))
 			.Optional(TEXT("stack_duration_refresh_policy"), TEXT("string"), TEXT("RefreshOnSuccessfulApplication or NeverRefresh"))
@@ -742,7 +767,7 @@ void FMonolithGASEffectActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Set the duration policy and optional duration magnitude of a GameplayEffect"),
 		FMonolithActionHandler::CreateStatic(&HandleSetDuration),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("GameplayEffect Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("GameplayEffect Blueprint asset path"))
 			.Required(TEXT("duration_policy"), TEXT("string"), TEXT("instant, has_duration, infinite"))
 			.Optional(TEXT("duration_magnitude"), TEXT("number"), TEXT("Duration in seconds (for has_duration)"))
 			.Build());
@@ -752,7 +777,7 @@ void FMonolithGASEffectActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Set the periodic execution interval for a GameplayEffect"),
 		FMonolithActionHandler::CreateStatic(&HandleSetPeriod),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("GameplayEffect Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("GameplayEffect Blueprint asset path"))
 			.Required(TEXT("period"), TEXT("number"), TEXT("Period in seconds (0 to disable)"))
 			.Optional(TEXT("execute_on_application"), TEXT("boolean"), TEXT("Execute once immediately on application (default: false)"))
 			.Build());
@@ -764,7 +789,7 @@ void FMonolithGASEffectActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Create a GameplayEffect from a named survival horror template with all modifiers, tags, stacking, and components pre-configured."),
 		FMonolithActionHandler::CreateStatic(&HandleCreateEffectFromTemplate),
 		FParamSchemaBuilder()
-			.Required(TEXT("save_path"), TEXT("string"), TEXT("Asset path for the new GE Blueprint"))
+			.RequiredAssetPath(TEXT("save_path"), TEXT("Asset path for the new GE Blueprint"))
 			.Required(TEXT("template"), TEXT("string"), TEXT("Template: instant_damage, dot_damage, heal_instant, heal_over_time, status_burning, status_frozen, status_bleeding, status_poisoned, fear_spike, sanity_drain, cooldown, stamina_cost, difficulty_preset, accessibility_override"))
 			.Optional(TEXT("overrides"), TEXT("object"), TEXT("Override template values: {duration?, period?, magnitude?, stacking?, tags?: {asset_tags?, target_tags?}}"))
 			.Build());
@@ -774,7 +799,7 @@ void FMonolithGASEffectActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Create a fully-configured GameplayEffect from a declarative specification in one call."),
 		FMonolithActionHandler::CreateStatic(&HandleBuildEffectFromSpec),
 		FParamSchemaBuilder()
-			.Required(TEXT("save_path"), TEXT("string"), TEXT("Asset path for the new GE Blueprint"))
+			.RequiredAssetPath(TEXT("save_path"), TEXT("Asset path for the new GE Blueprint"))
 			.Required(TEXT("spec"), TEXT("object"), TEXT("Full GE spec: {duration_policy, duration_magnitude?, period?, execute_on_application?, modifiers: [{attribute, operation, magnitude}], stacking?: {type, limit?, ...}, components?: [{type, config}]}"))
 			.Build());
 
@@ -791,7 +816,7 @@ void FMonolithGASEffectActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Add a UGameplayEffectExecutionCalculation to a GameplayEffect with optional scoped modifiers."),
 		FMonolithActionHandler::CreateStatic(&HandleAddExecution),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("GameplayEffect Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("GameplayEffect Blueprint asset path"))
 			.Required(TEXT("calculation_class"), TEXT("string"), TEXT("Execution calculation class name or path"))
 			.Optional(TEXT("scoped_modifiers"), TEXT("array"), TEXT("Array of {attribute, operation, magnitude} captured for the execution calc"))
 			.Build());
@@ -801,8 +826,8 @@ void FMonolithGASEffectActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Clone an existing GameplayEffect Blueprint with optional modifications."),
 		FMonolithActionHandler::CreateStatic(&HandleDuplicateGameplayEffect),
 		FParamSchemaBuilder()
-			.Required(TEXT("source_path"), TEXT("string"), TEXT("Source GE Blueprint asset path"))
-			.Required(TEXT("dest_path"), TEXT("string"), TEXT("Destination asset path for the clone"))
+			.RequiredAssetPath(TEXT("source_path"), TEXT("Source GE Blueprint asset path"))
+			.RequiredAssetPath(TEXT("dest_path"), TEXT("Destination asset path for the clone"))
 			.Optional(TEXT("overrides"), TEXT("object"), TEXT("Override fields: {duration_policy?, modifiers?: [{attribute, operation, magnitude}]}"))
 			.Build());
 
@@ -811,7 +836,7 @@ void FMonolithGASEffectActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Delete a GameplayEffect Blueprint asset after checking for references."),
 		FMonolithActionHandler::CreateStatic(&HandleDeleteGameplayEffect),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("GameplayEffect Blueprint asset path to delete"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("GameplayEffect Blueprint asset path to delete"))
 			.Optional(TEXT("force"), TEXT("boolean"), TEXT("Force delete even if references exist (default: false)"))
 			.Build());
 
@@ -821,7 +846,7 @@ void FMonolithGASEffectActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Validate a GameplayEffect for common issues: period on instant, stacking on instant, missing attributes, missing SetByCaller tags, deprecated flat tag properties."),
 		FMonolithActionHandler::CreateStatic(&HandleValidateEffect),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("GameplayEffect Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("GameplayEffect Blueprint asset path"))
 			.Build());
 
 	Registry.RegisterAction(TEXT("gas"), TEXT("get_effect_interaction_matrix"),
@@ -835,7 +860,7 @@ void FMonolithGASEffectActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Remove a GE component by type and optional index."),
 		FMonolithActionHandler::CreateStatic(&HandleRemoveGEComponent),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("GameplayEffect Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("GameplayEffect Blueprint asset path"))
 			.Required(TEXT("component_type"), TEXT("string"), TEXT("Component type: asset_tags, target_tags, block_abilities, etc."))
 			.Optional(TEXT("index"), TEXT("integer"), TEXT("Index if multiple of same type exist (default: 0)"))
 			.Build());
@@ -1291,7 +1316,7 @@ FMonolithActionResult FMonolithGASEffectActions::HandleAddModifier(const TShared
 	NewMod.ModifierMagnitude = Magnitude;
 
 	GE->Modifiers.Add(NewMod);
-	MarkModified(BP);
+	MarkModified_Effect(BP);
 
 	int32 NewIndex = GE->Modifiers.Num() - 1;
 
@@ -1367,7 +1392,7 @@ FMonolithActionResult FMonolithGASEffectActions::HandleSetModifier(const TShared
 		Mod.ModifierMagnitude = NewMag;
 	}
 
-	MarkModified(BP);
+	MarkModified_Effect(BP);
 
 	TSharedPtr<FJsonObject> Result = MonolithGAS::MakeAssetResult(AssetPath,
 		FString::Printf(TEXT("Updated modifier at index %d"), Index));
@@ -1435,7 +1460,7 @@ FMonolithActionResult FMonolithGASEffectActions::HandleRemoveModifier(const TSha
 
 	FString RemovedAttr = AttributeToString(GE->Modifiers[RemoveIndex].Attribute);
 	GE->Modifiers.RemoveAt(RemoveIndex);
-	MarkModified(BP);
+	MarkModified_Effect(BP);
 
 	TSharedPtr<FJsonObject> Result = MonolithGAS::MakeAssetResult(AssetPath,
 		FString::Printf(TEXT("Removed modifier at index %d (%s)"), RemoveIndex, *RemovedAttr));
@@ -1496,6 +1521,12 @@ FMonolithActionResult FMonolithGASEffectActions::HandleAddGEComponent(const TSha
 	{
 		return FMonolithActionResult::Error(ClassError);
 	}
+
+	// F.7b — accumulate per-field skipped tag strings across the if/else chain so we can surface
+	// "warnings" on the response below. Declared up here so all component-type branches can use them.
+	TArray<FString> SkippedAppRequire, SkippedAppIgnore;
+	TArray<FString> SkippedOngoingRequire, SkippedOngoingIgnore;
+	TArray<FString> SkippedRemovalRequire, SkippedRemovalIgnore;
 
 	// Create the component as a subobject of the GE CDO using the same pattern as UGameplayEffect::AddComponent<T>()
 	UGameplayEffectComponent* NewComp = NewObject<UGameplayEffectComponent>(GE, CompClass, NAME_None,
@@ -1558,17 +1589,18 @@ FMonolithActionResult FMonolithGASEffectActions::HandleAddGEComponent(const TSha
 	{
 		UTargetTagRequirementsGameplayEffectComponent* Comp = CastChecked<UTargetTagRequirementsGameplayEffectComponent>(NewComp);
 
+		// F.7b — collect dropped tags per field, surface as warnings on the response.
 		// Application requirements
-		Comp->ApplicationTagRequirements.RequireTags = MonolithGAS::ParseTagContainer(Config, TEXT("application_require_tags"));
-		Comp->ApplicationTagRequirements.IgnoreTags = MonolithGAS::ParseTagContainer(Config, TEXT("application_ignore_tags"));
+		Comp->ApplicationTagRequirements.RequireTags = MonolithGAS::ParseTagContainer(Config, TEXT("application_require_tags"), SkippedAppRequire);
+		Comp->ApplicationTagRequirements.IgnoreTags  = MonolithGAS::ParseTagContainer(Config, TEXT("application_ignore_tags"),  SkippedAppIgnore);
 
 		// Ongoing requirements
-		Comp->OngoingTagRequirements.RequireTags = MonolithGAS::ParseTagContainer(Config, TEXT("ongoing_require_tags"));
-		Comp->OngoingTagRequirements.IgnoreTags = MonolithGAS::ParseTagContainer(Config, TEXT("ongoing_ignore_tags"));
+		Comp->OngoingTagRequirements.RequireTags     = MonolithGAS::ParseTagContainer(Config, TEXT("ongoing_require_tags"),     SkippedOngoingRequire);
+		Comp->OngoingTagRequirements.IgnoreTags      = MonolithGAS::ParseTagContainer(Config, TEXT("ongoing_ignore_tags"),      SkippedOngoingIgnore);
 
 		// Removal requirements
-		Comp->RemovalTagRequirements.RequireTags = MonolithGAS::ParseTagContainer(Config, TEXT("removal_require_tags"));
-		Comp->RemovalTagRequirements.IgnoreTags = MonolithGAS::ParseTagContainer(Config, TEXT("removal_ignore_tags"));
+		Comp->RemovalTagRequirements.RequireTags     = MonolithGAS::ParseTagContainer(Config, TEXT("removal_require_tags"),     SkippedRemovalRequire);
+		Comp->RemovalTagRequirements.IgnoreTags      = MonolithGAS::ParseTagContainer(Config, TEXT("removal_ignore_tags"),      SkippedRemovalIgnore);
 	}
 	else if (ComponentType == TEXT("chance_to_apply"))
 	{
@@ -1598,12 +1630,36 @@ FMonolithActionResult FMonolithGASEffectActions::HandleAddGEComponent(const TSha
 	}
 	// immunity, remove_other, custom_can_apply: skeleton creation is enough, detailed config via BP
 
-	MarkModified(BP);
+	MarkModified_Effect(BP);
 
 	TSharedPtr<FJsonObject> Result = MonolithGAS::MakeAssetResult(AssetPath,
 		FString::Printf(TEXT("Added %s component"), *ComponentType));
 	Result->SetStringField(TEXT("component_type"), ComponentType);
 	Result->SetNumberField(TEXT("component_count"), GetGEComponentCount(GE));
+
+	// F.7b — surface dropped tag strings as a "warnings" array on the response.
+	{
+		TArray<TSharedPtr<FJsonValue>> Warnings;
+		auto AppendSkipped = [&](const TCHAR* FieldName, const TArray<FString>& Skipped)
+		{
+			for (const FString& T : Skipped)
+			{
+				Warnings.Add(MakeShared<FJsonValueString>(FString::Printf(
+					TEXT("%s '%s' is not a registered GameplayTag — dropped"), FieldName, *T)));
+			}
+		};
+		AppendSkipped(TEXT("application_require_tags"), SkippedAppRequire);
+		AppendSkipped(TEXT("application_ignore_tags"),  SkippedAppIgnore);
+		AppendSkipped(TEXT("ongoing_require_tags"),     SkippedOngoingRequire);
+		AppendSkipped(TEXT("ongoing_ignore_tags"),      SkippedOngoingIgnore);
+		AppendSkipped(TEXT("removal_require_tags"),     SkippedRemovalRequire);
+		AppendSkipped(TEXT("removal_ignore_tags"),      SkippedRemovalIgnore);
+		if (Warnings.Num() > 0)
+		{
+			Result->SetArrayField(TEXT("warnings"), Warnings);
+		}
+	}
+
 	return FMonolithActionResult::Success(Result);
 }
 
@@ -1635,6 +1691,11 @@ FMonolithActionResult FMonolithGASEffectActions::HandleSetGEComponent(const TSha
 	{
 		return FMonolithActionResult::Error(ClassError);
 	}
+
+	// F.7b — accumulate per-field skipped tag strings across the target_tag_requirements branch.
+	TArray<FString> SkippedAppRequire, SkippedAppIgnore;
+	TArray<FString> SkippedOngoingRequire, SkippedOngoingIgnore;
+	TArray<FString> SkippedRemovalRequire, SkippedRemovalIgnore;
 
 	// Find existing component of this type
 	int32 TargetIndex = 0;
@@ -1702,18 +1763,19 @@ FMonolithActionResult FMonolithGASEffectActions::HandleSetGEComponent(const TSha
 	else if (ComponentType == TEXT("target_tag_requirements"))
 	{
 		UTargetTagRequirementsGameplayEffectComponent* Comp = CastChecked<UTargetTagRequirementsGameplayEffectComponent>(FoundComp);
+		// F.7b — collect dropped tags per field, surface as warnings on the response.
 		if (Config->HasField(TEXT("application_require_tags")))
-			Comp->ApplicationTagRequirements.RequireTags = MonolithGAS::ParseTagContainer(Config, TEXT("application_require_tags"));
+			Comp->ApplicationTagRequirements.RequireTags = MonolithGAS::ParseTagContainer(Config, TEXT("application_require_tags"), SkippedAppRequire);
 		if (Config->HasField(TEXT("application_ignore_tags")))
-			Comp->ApplicationTagRequirements.IgnoreTags = MonolithGAS::ParseTagContainer(Config, TEXT("application_ignore_tags"));
+			Comp->ApplicationTagRequirements.IgnoreTags  = MonolithGAS::ParseTagContainer(Config, TEXT("application_ignore_tags"),  SkippedAppIgnore);
 		if (Config->HasField(TEXT("ongoing_require_tags")))
-			Comp->OngoingTagRequirements.RequireTags = MonolithGAS::ParseTagContainer(Config, TEXT("ongoing_require_tags"));
+			Comp->OngoingTagRequirements.RequireTags     = MonolithGAS::ParseTagContainer(Config, TEXT("ongoing_require_tags"),     SkippedOngoingRequire);
 		if (Config->HasField(TEXT("ongoing_ignore_tags")))
-			Comp->OngoingTagRequirements.IgnoreTags = MonolithGAS::ParseTagContainer(Config, TEXT("ongoing_ignore_tags"));
+			Comp->OngoingTagRequirements.IgnoreTags      = MonolithGAS::ParseTagContainer(Config, TEXT("ongoing_ignore_tags"),      SkippedOngoingIgnore);
 		if (Config->HasField(TEXT("removal_require_tags")))
-			Comp->RemovalTagRequirements.RequireTags = MonolithGAS::ParseTagContainer(Config, TEXT("removal_require_tags"));
+			Comp->RemovalTagRequirements.RequireTags     = MonolithGAS::ParseTagContainer(Config, TEXT("removal_require_tags"),     SkippedRemovalRequire);
 		if (Config->HasField(TEXT("removal_ignore_tags")))
-			Comp->RemovalTagRequirements.IgnoreTags = MonolithGAS::ParseTagContainer(Config, TEXT("removal_ignore_tags"));
+			Comp->RemovalTagRequirements.IgnoreTags      = MonolithGAS::ParseTagContainer(Config, TEXT("removal_ignore_tags"),      SkippedRemovalIgnore);
 	}
 	else if (ComponentType == TEXT("chance_to_apply"))
 	{
@@ -1732,10 +1794,34 @@ FMonolithActionResult FMonolithGASEffectActions::HandleSetGEComponent(const TSha
 		}
 	}
 
-	MarkModified(BP);
+	MarkModified_Effect(BP);
 
 	TSharedPtr<FJsonObject> Result = MonolithGAS::MakeAssetResult(AssetPath,
 		FString::Printf(TEXT("Updated %s component at index %d"), *ComponentType, TargetIndex));
+
+	// F.7b — surface dropped tag strings as a "warnings" array on the response.
+	{
+		TArray<TSharedPtr<FJsonValue>> Warnings;
+		auto AppendSkipped = [&](const TCHAR* FieldName, const TArray<FString>& Skipped)
+		{
+			for (const FString& T : Skipped)
+			{
+				Warnings.Add(MakeShared<FJsonValueString>(FString::Printf(
+					TEXT("%s '%s' is not a registered GameplayTag — dropped"), FieldName, *T)));
+			}
+		};
+		AppendSkipped(TEXT("application_require_tags"), SkippedAppRequire);
+		AppendSkipped(TEXT("application_ignore_tags"),  SkippedAppIgnore);
+		AppendSkipped(TEXT("ongoing_require_tags"),     SkippedOngoingRequire);
+		AppendSkipped(TEXT("ongoing_ignore_tags"),      SkippedOngoingIgnore);
+		AppendSkipped(TEXT("removal_require_tags"),     SkippedRemovalRequire);
+		AppendSkipped(TEXT("removal_ignore_tags"),      SkippedRemovalIgnore);
+		if (Warnings.Num() > 0)
+		{
+			Result->SetArrayField(TEXT("warnings"), Warnings);
+		}
+	}
+
 	return FMonolithActionResult::Success(Result);
 }
 
@@ -1827,7 +1913,7 @@ FMonolithActionResult FMonolithGASEffectActions::HandleSetEffectStacking(const T
 		}
 	}
 
-	MarkModified(BP);
+	MarkModified_Effect(BP);
 
 	TSharedPtr<FJsonObject> Result = MonolithGAS::MakeAssetResult(AssetPath, TEXT("Stacking configuration updated"));
 	Result->SetStringField(TEXT("stacking_type"), StackTypeStr);
@@ -1869,7 +1955,7 @@ FMonolithActionResult FMonolithGASEffectActions::HandleSetDuration(const TShared
 		GE->DurationMagnitude = FGameplayEffectModifierMagnitude(FScalableFloat(DurationValue));
 	}
 
-	MarkModified(BP);
+	MarkModified_Effect(BP);
 
 	TSharedPtr<FJsonObject> Result = MonolithGAS::MakeAssetResult(AssetPath, TEXT("Duration updated"));
 	Result->SetStringField(TEXT("duration_policy"), DurationPolicyToString(DurationPolicy));
@@ -1905,7 +1991,7 @@ FMonolithActionResult FMonolithGASEffectActions::HandleSetPeriod(const TSharedPt
 		GE->bExecutePeriodicEffectOnApplication = Params->GetBoolField(TEXT("execute_on_application"));
 	}
 
-	MarkModified(BP);
+	MarkModified_Effect(BP);
 
 	TSharedPtr<FJsonObject> Result = MonolithGAS::MakeAssetResult(AssetPath, TEXT("Period updated"));
 	Result->SetNumberField(TEXT("period"), PeriodValue);
@@ -2440,7 +2526,7 @@ FMonolithActionResult FMonolithGASEffectActions::HandleCreateEffectFromTemplate(
 	// Configure stacking
 	ConfigureStacking(GE, Def.StackingType, Def.StackLimit);
 
-	MarkModified(NewBP);
+	MarkModified_Effect(NewBP);
 	bool bSaved = SaveGEPackage(NewBP, SavePath);
 
 	TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
@@ -2659,7 +2745,7 @@ FMonolithActionResult FMonolithGASEffectActions::HandleBuildEffectFromSpec(const
 	TArray<FString> TargetTags = MonolithGAS::ParseStringArray(Spec, TEXT("target_tags"));
 	if (TargetTags.Num() > 0) AddTargetTagsComponent(GE, TargetTags);
 
-	MarkModified(NewBP);
+	MarkModified_Effect(NewBP);
 	bool bSaved = SaveGEPackage(NewBP, SavePath);
 
 	TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
@@ -2855,7 +2941,7 @@ FMonolithActionResult FMonolithGASEffectActions::HandleAddExecution(const TShare
 	}
 
 	GE->Executions.Add(ExecDef);
-	MarkModified(BP);
+	MarkModified_Effect(BP);
 
 	TSharedPtr<FJsonObject> Result = MonolithGAS::MakeAssetResult(AssetPath,
 		FString::Printf(TEXT("Added execution calculation: %s"), *CalcClass->GetName()));
@@ -2975,7 +3061,7 @@ FMonolithActionResult FMonolithGASEffectActions::HandleDuplicateGameplayEffect(c
 		}
 	}
 
-	MarkModified(DestBP);
+	MarkModified_Effect(DestBP);
 	bool bSaved = SaveGEPackage(DestBP, DestPath);
 
 	TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
@@ -3461,7 +3547,7 @@ FMonolithActionResult FMonolithGASEffectActions::HandleRemoveGEComponent(const T
 
 	CompToRemove->MarkAsGarbage();
 
-	MarkModified(BP);
+	MarkModified_Effect(BP);
 
 	TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
 	Result->SetStringField(TEXT("asset_path"), AssetPath);

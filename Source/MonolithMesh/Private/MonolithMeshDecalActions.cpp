@@ -250,7 +250,7 @@ void FMonolithMeshDecalActions::RegisterActions(FMonolithToolRegistry& Registry)
 			.Optional(TEXT("random_rotation"), TEXT("boolean"), TEXT("Randomize decal roll/spin"), TEXT("true"))
 			.Optional(TEXT("min_spacing"), TEXT("number"), TEXT("Minimum distance between Poisson-scattered decals (cm)"), TEXT("60"))
 			.Optional(TEXT("seed"), TEXT("number"), TEXT("Random seed for reproducible placement (0 = random)"), TEXT("0"))
-			.Optional(TEXT("folder"), TEXT("string"), TEXT("Outliner folder for spawned decals"), TEXT("Decals"))
+			.OptionalAssetPathWithDefault(TEXT("folder"), TEXT("Outliner folder for spawned decals"), TEXT("Decals"))
 			.Build());
 
 	Registry.RegisterAction(TEXT("mesh"), TEXT("place_along_path"),
@@ -263,7 +263,7 @@ void FMonolithMeshDecalActions::RegisterActions(FMonolithToolRegistry& Registry)
 			.Optional(TEXT("pattern"), TEXT("string"), TEXT("Built-in pattern: blood_drips, footprints, drag_marks"))
 			.Optional(TEXT("size"), TEXT("array"), TEXT("Decal size [depth, width, height] or prop scale [x,y,z]"))
 			.Optional(TEXT("seed"), TEXT("number"), TEXT("Random seed (0 = random)"), TEXT("0"))
-			.Optional(TEXT("folder"), TEXT("string"), TEXT("Outliner folder"), TEXT("PathDecals"))
+			.OptionalAssetPathWithDefault(TEXT("folder"), TEXT("Outliner folder"), TEXT("PathDecals"))
 			.Build());
 
 	Registry.RegisterAction(TEXT("mesh"), TEXT("analyze_prop_density"),
@@ -285,7 +285,7 @@ void FMonolithMeshDecalActions::RegisterActions(FMonolithToolRegistry& Registry)
 			.Optional(TEXT("intensity"), TEXT("number"), TEXT("Scene intensity 0.0-1.0 (scales count, radius)"), TEXT("0.5"))
 			.Optional(TEXT("direction"), TEXT("array"), TEXT("Scene direction [x, y, z] for directional patterns like dragged (default: +X)"))
 			.Optional(TEXT("seed"), TEXT("number"), TEXT("Random seed (0 = random)"), TEXT("0"))
-			.Optional(TEXT("folder"), TEXT("string"), TEXT("Outliner folder"), TEXT("Storytelling"))
+			.OptionalAssetPathWithDefault(TEXT("folder"), TEXT("Outliner folder"), TEXT("Storytelling"))
 			.Build());
 }
 
@@ -379,7 +379,10 @@ FMonolithActionResult FMonolithMeshDecalActions::PlaceDecals(const TSharedPtr<FJ
 			return FMonolithActionResult::Error(TEXT("Must provide either 'locations' (array of [x,y,z]) or 'region' ({center, extent}) with 'count'"));
 		}
 
-		FVector Center, Extent;
+		// Default-init to silence MSVC C4701 — ParseVector's || short-circuit + early return
+		// makes use-after-unset unreachable, but MSVC's flow analyzer can't prove it.
+		FVector Center = FVector::ZeroVector;
+		FVector Extent = FVector::ZeroVector;
 		if (!MonolithMeshUtils::ParseVector(*RegionObj, TEXT("center"), Center) ||
 			!MonolithMeshUtils::ParseVector(*RegionObj, TEXT("extent"), Extent))
 		{

@@ -3,8 +3,11 @@
 #include "MonolithSettings.h"
 #include "Misc/Paths.h"
 #include "HAL/PlatformFileManager.h"
+#include "HAL/PlatformTime.h"
 #include "Async/Async.h"
 #include "Interfaces/IPluginManager.h"
+#include "UObject/UObjectGlobals.h" // F17: FCoreUObjectDelegates::ReloadCompleteDelegate
+#include "UObject/Object.h"
 
 UMonolithSourceSubsystem::~UMonolithSourceSubsystem()
 {
@@ -15,6 +18,13 @@ UMonolithSourceSubsystem::~UMonolithSourceSubsystem()
 void UMonolithSourceSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
 	Super::Initialize(Collection);
+
+	// Commandlet mode (cook/compile): skip DB open. The running editor holds a WAL lock on
+	// EngineSource.db; a second open surfaces as "disk I/O error" → UAT ExitCode=1.
+	if (IsRunningCommandlet())
+	{
+		return;
+	}
 
 	Database = MakeUnique<FMonolithSourceDatabase>();
 	FString DbPath = GetDatabasePath();
@@ -31,13 +41,37 @@ void UMonolithSourceSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 	{
 		UE_LOG(LogMonolithSource, Log, TEXT("Engine source DB not found at %s — run source.trigger_reindex to create it"), *DbPath);
 	}
+
+	// F17 (2026-04-26): Auto-reindex on hot-reload / Live Coding completion.
+	// Without this, agents see stale source_query results until a manual `source.trigger_project_reindex` call.
+	// `FCoreUObjectDelegates::ReloadCompleteDelegate` fires on both Live Coding patches AND full UBT-restart
+	// hot-reloads (precedent: unreal-code-reviewer agent memory ref_ue57_ui_plan_review_findings.md).
+	// Editor-only by construction: this whole subsystem is a UEditorSubsystem and the commandlet branch
+	// above already short-circuits cook/compile; no extra WITH_EDITOR gate needed here.
+	ReloadCompleteHandle = FCoreUObjectDelegates::ReloadCompleteDelegate.AddUObject(
+		this, &UMonolithSourceSubsystem::OnReloadComplete);
 }
 
 void UMonolithSourceSubsystem::Deinitialize()
 {
-	// Stop any running indexer
+	bIsShuttingDown = true;
+
+	// F17: Unbind the hot-reload hook BEFORE we tear down anything else, so a late-firing
+	// reload signal during shutdown can't re-enter into a half-destroyed subsystem.
+	if (ReloadCompleteHandle.IsValid())
+	{
+		FCoreUObjectDelegates::ReloadCompleteDelegate.Remove(ReloadCompleteHandle);
+		ReloadCompleteHandle.Reset();
+	}
+
+	// Stop any running indexer. Detach our completion callback FIRST: the
+	// indexer's destructor joins the worker, and the worker broadcasts
+	// OnComplete on its way out — a still-attached lambda would run against a
+	// subsystem that is already tearing down.
 	if (Indexer)
 	{
+		Indexer->OnComplete.Clear();
+		Indexer->OnProgress.Clear();
 		Indexer->RequestStop();
 		delete Indexer;
 		Indexer = nullptr;
@@ -51,15 +85,71 @@ void UMonolithSourceSubsystem::Deinitialize()
 }
 
 // ============================================================
+// F17: Hot-reload auto-reindex hook
+// ============================================================
+
+void UMonolithSourceSubsystem::OnReloadComplete(EReloadCompleteReason Reason)
+{
+	// Idempotency guard #1: a reindex is already running. UBT can fire multiple
+	// ReloadCompleteDelegate signals (one per loaded module) in quick succession —
+	// without this, every additional fire would log a "Indexing already in progress"
+	// warning from TriggerProjectReindex(). Cheap early-out.
+	if (bIsIndexing)
+	{
+		UE_LOG(LogMonolithSource, Verbose,
+			TEXT("[F17] OnReloadComplete: indexing already in progress — skipping auto-kick"));
+		return;
+	}
+
+	// Idempotency guard #2: cooldown. Even if indexing isn't currently running, a
+	// freshly-completed reindex within the last 5s almost certainly already covers
+	// the symbols this signal is reporting. 5s is comfortably longer than the
+	// typical multi-module reload burst (~50–200 ms) but short enough that a real
+	// second-edit kicks promptly.
+	const double Now = FPlatformTime::Seconds();
+	const double CooldownSeconds = 5.0;
+	if (LastReindexTimeSeconds > 0.0 && (Now - LastReindexTimeSeconds) < CooldownSeconds)
+	{
+		UE_LOG(LogMonolithSource, Verbose,
+			TEXT("[F17] OnReloadComplete: cooldown active (%.2fs since last) — skipping auto-kick"),
+			Now - LastReindexTimeSeconds);
+		return;
+	}
+
+	// Sanity guard: the project DB must exist (TriggerProjectReindex is incremental and
+	// errors out if the engine symbols aren't already in place). On the very first run
+	// after install there is no DB — fall through silently and let the user run
+	// `source.trigger_reindex` once to bootstrap. Don't surface a noisy warning here.
+	const FString DbPath = GetDatabasePath();
+	IPlatformFile& PlatformFile = FPlatformFileManager::Get().GetPlatformFile();
+	if (!PlatformFile.FileExists(*DbPath))
+	{
+		UE_LOG(LogMonolithSource, Verbose,
+			TEXT("[F17] OnReloadComplete: EngineSource.db not present — bootstrap first via source.trigger_reindex"));
+		return;
+	}
+
+	UE_LOG(LogMonolithSource, Log,
+		TEXT("[F17] Hot-reload detected — kicking incremental project reindex (auto)"));
+
+	// Stamp the cooldown only if a run actually started. Stamping first would
+	// suppress the next 5s of auto-kicks on behalf of a reindex that never ran.
+	if (TriggerProjectReindex()) // Already async via Indexer->StartAsync(); returns immediately.
+	{
+		LastReindexTimeSeconds = Now;
+	}
+}
+
+// ============================================================
 // Full reindex: engine + shaders + project (clean build)
 // ============================================================
 
-void UMonolithSourceSubsystem::TriggerReindex()
+bool UMonolithSourceSubsystem::TriggerReindex()
 {
 	if (bIsIndexing)
 	{
 		UE_LOG(LogMonolithSource, Warning, TEXT("Indexing already in progress"));
-		return;
+		return false;
 	}
 
 	FString DbPath = GetDatabasePath();
@@ -89,30 +179,46 @@ void UMonolithSourceSubsystem::TriggerReindex()
 	Indexer->SetCleanBuild(true);
 	Indexer->SetIndexProjectSource(true);
 
-	Indexer->OnComplete.AddLambda([this, DbPath](int32 Files, int32 Symbols, int32 Errors)
+	// The indexer broadcasts from its worker thread and the game-thread hop that
+	// follows cannot be cancelled, so neither lambda may capture `this` — the
+	// subsystem can be gone by the time either runs.
+	const TWeakObjectPtr<UMonolithSourceSubsystem> WeakThis(this);
+	Indexer->OnComplete.AddLambda([WeakThis, DbPath](int32 Files, int32 Symbols, int32 Errors)
 	{
-		AsyncTask(ENamedThreads::GameThread, [this, DbPath, Files, Symbols, Errors]()
+		AsyncTask(ENamedThreads::GameThread, [WeakThis, DbPath, Files, Symbols, Errors]()
 		{
-			bIsIndexing = false;
+			UMonolithSourceSubsystem* Subsystem = WeakThis.Get();
+			if (!Subsystem || Subsystem->bIsShuttingDown)
+			{
+				return;
+			}
+			Subsystem->bIsIndexing = false;
 			UE_LOG(LogMonolithSource, Log, TEXT("C++ source indexing complete: %d files, %d symbols, %d errors"), Files, Symbols, Errors);
-			ReopenDatabase(DbPath);
+			Subsystem->ReopenDatabase(DbPath);
 		});
 	});
 
 	UE_LOG(LogMonolithSource, Log, TEXT("Starting full source indexing (engine + project) via C++ indexer"));
-	Indexer->StartAsync();
+	if (!Indexer->StartAsync())
+	{
+		UE_LOG(LogMonolithSource, Error, TEXT("Failed to start the source indexing thread — no reindex is running"));
+		bIsIndexing = false;
+		return false;
+	}
+
+	return true;
 }
 
 // ============================================================
 // Incremental project-only reindex
 // ============================================================
 
-void UMonolithSourceSubsystem::TriggerProjectReindex()
+bool UMonolithSourceSubsystem::TriggerProjectReindex()
 {
 	if (bIsIndexing)
 	{
 		UE_LOG(LogMonolithSource, Warning, TEXT("Indexing already in progress"));
-		return;
+		return false;
 	}
 
 	FString DbPath = GetDatabasePath();
@@ -121,7 +227,7 @@ void UMonolithSourceSubsystem::TriggerProjectReindex()
 	if (!PlatformFile.FileExists(*DbPath))
 	{
 		UE_LOG(LogMonolithSource, Error, TEXT("EngineSource.db not found at %s — run full TriggerReindex() first"), *DbPath);
-		return;
+		return false;
 	}
 
 	// Close DB during reindex
@@ -140,18 +246,32 @@ void UMonolithSourceSubsystem::TriggerProjectReindex()
 	Indexer->SetCleanBuild(false);   // Incremental — keep existing engine symbols
 	Indexer->SetIndexProjectSource(true);
 
-	Indexer->OnComplete.AddLambda([this, DbPath](int32 Files, int32 Symbols, int32 Errors)
+	// See TriggerReindex — weak capture, never `this`.
+	const TWeakObjectPtr<UMonolithSourceSubsystem> WeakThis(this);
+	Indexer->OnComplete.AddLambda([WeakThis, DbPath](int32 Files, int32 Symbols, int32 Errors)
 	{
-		AsyncTask(ENamedThreads::GameThread, [this, DbPath, Files, Symbols, Errors]()
+		AsyncTask(ENamedThreads::GameThread, [WeakThis, DbPath, Files, Symbols, Errors]()
 		{
-			bIsIndexing = false;
+			UMonolithSourceSubsystem* Subsystem = WeakThis.Get();
+			if (!Subsystem || Subsystem->bIsShuttingDown)
+			{
+				return;
+			}
+			Subsystem->bIsIndexing = false;
 			UE_LOG(LogMonolithSource, Log, TEXT("Project source indexing complete: %d files, %d symbols, %d errors"), Files, Symbols, Errors);
-			ReopenDatabase(DbPath);
+			Subsystem->ReopenDatabase(DbPath);
 		});
 	});
 
 	UE_LOG(LogMonolithSource, Log, TEXT("Starting project source indexing (incremental) via C++ indexer"));
-	Indexer->StartAsync();
+	if (!Indexer->StartAsync())
+	{
+		UE_LOG(LogMonolithSource, Error, TEXT("Failed to start the source indexing thread — no reindex is running"));
+		bIsIndexing = false;
+		return false;
+	}
+
+	return true;
 }
 
 // ============================================================

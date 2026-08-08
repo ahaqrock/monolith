@@ -19,7 +19,7 @@ void FMonolithBlueprintTemplateActions::RegisterActions(FMonolithToolRegistry& R
 		FMonolithActionHandler::CreateStatic(&HandleApplyTemplate),
 		FParamSchemaBuilder()
 			.Required(TEXT("template_name"), TEXT("string"), TEXT("Template name (use list_templates to see available)"))
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blueprint asset path to apply the template to"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Blueprint asset path to apply the template to"))
 			.Optional(TEXT("params"), TEXT("object"), TEXT("Template-specific parameters as JSON object (e.g. {\"max_health\": \"200.0\"})"))
 			.Build());
 
@@ -69,15 +69,15 @@ namespace
 			{
 				if (Pair.Value->Type == EJson::String)
 				{
-					Result.Add(Pair.Key, Pair.Value->AsString());
+					Result.Add(MonolithKeyToString(Pair.Key), Pair.Value->AsString());
 				}
 				else if (Pair.Value->Type == EJson::Number)
 				{
-					Result.Add(Pair.Key, FString::SanitizeFloat(Pair.Value->AsNumber()));
+					Result.Add(MonolithKeyToString(Pair.Key), FString::SanitizeFloat(Pair.Value->AsNumber()));
 				}
 				else if (Pair.Value->Type == EJson::Boolean)
 				{
-					Result.Add(Pair.Key, Pair.Value->AsBool() ? TEXT("true") : TEXT("false"));
+					Result.Add(MonolithKeyToString(Pair.Key), Pair.Value->AsBool() ? TEXT("true") : TEXT("false"));
 				}
 			}
 		}

@@ -8,8 +8,10 @@ public:
 	static void RegisterActions(FMonolithToolRegistry& Registry);
 
 	static FMonolithActionResult HandleAddFunction(const TSharedPtr<FJsonObject>& Params);
+	static FMonolithActionResult HandleOverrideParentFunction(const TSharedPtr<FJsonObject>& Params);
 	static FMonolithActionResult HandleRemoveFunction(const TSharedPtr<FJsonObject>& Params);
 	static FMonolithActionResult HandleRenameFunction(const TSharedPtr<FJsonObject>& Params);
+	static FMonolithActionResult HandleSetFunctionThreadSafe(const TSharedPtr<FJsonObject>& Params);
 	static FMonolithActionResult HandleAddMacro(const TSharedPtr<FJsonObject>& Params);
 	static FMonolithActionResult HandleRemoveMacro(const TSharedPtr<FJsonObject>& Params);
 	static FMonolithActionResult HandleRenameMacro(const TSharedPtr<FJsonObject>& Params);

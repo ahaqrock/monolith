@@ -24,6 +24,10 @@
 #include "Perception/AIPerceptionComponent.h"
 #include "Engine/Blueprint.h"
 #include "Engine/BlueprintGeneratedClass.h"
+#include "EdGraph/EdGraph.h"
+#include "EdGraph/EdGraphNode.h"
+#include "EdGraph/EdGraphPin.h"
+#include "K2Node_CallFunction.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "UObject/UObjectIterator.h"
@@ -45,7 +49,7 @@ void FMonolithAIDiscoveryActions::RegisterActions(FMonolithToolRegistry& Registr
 		TEXT("Scan project: count BTs, BBs, STs, EQS queries, Smart Objects, AI Controllers"),
 		FMonolithActionHandler::CreateStatic(&HandleGetAIOverview),
 		FParamSchemaBuilder()
-			.Optional(TEXT("path_filter"), TEXT("string"), TEXT("Only scan assets under this path prefix"))
+			.OptionalAssetPath(TEXT("path_filter"), TEXT("Only scan assets under this path prefix"))
 			.Build());
 
 	// 204. list_ai_node_types
@@ -71,7 +75,7 @@ void FMonolithAIDiscoveryActions::RegisterActions(FMonolithToolRegistry& Registr
 		TEXT("Trace full data flow for an AI Controller: BB keys vs BT refs, EQS->BB, Perception config"),
 		FMonolithActionHandler::CreateStatic(&HandleValidateAIDataFlow),
 		FParamSchemaBuilder()
-			.Required(TEXT("controller_path"), TEXT("string"), TEXT("AI Controller Blueprint asset path"))
+			.RequiredAssetPath(TEXT("controller_path"), TEXT("AI Controller Blueprint asset path"))
 			.Build());
 
 	// 214. find_eqs_references
@@ -79,7 +83,7 @@ void FMonolithAIDiscoveryActions::RegisterActions(FMonolithToolRegistry& Registr
 		TEXT("Find which BTs, STs, and Blueprints reference a given EQS query"),
 		FMonolithActionHandler::CreateStatic(&HandleFindEQSReferences),
 		FParamSchemaBuilder()
-			.Required(TEXT("eqs_path"), TEXT("string"), TEXT("EQS query asset path"))
+			.RequiredAssetPath(TEXT("eqs_path"), TEXT("EQS query asset path"))
 			.Build());
 
 	// 215. find_so_references
@@ -87,7 +91,7 @@ void FMonolithAIDiscoveryActions::RegisterActions(FMonolithToolRegistry& Registr
 		TEXT("Find which BTs, STs, and levels reference a given Smart Object definition"),
 		FMonolithActionHandler::CreateStatic(&HandleFindSOReferences),
 		FParamSchemaBuilder()
-			.Required(TEXT("so_path"), TEXT("string"), TEXT("Smart Object definition asset path"))
+			.RequiredAssetPath(TEXT("so_path"), TEXT("Smart Object definition asset path"))
 			.Build());
 
 	// 207. lint_behavior_tree
@@ -95,7 +99,7 @@ void FMonolithAIDiscoveryActions::RegisterActions(FMonolithToolRegistry& Registr
 		TEXT("Style lint a Behavior Tree: unreachable branches, redundant decorators, single-child composites, unnamed nodes"),
 		FMonolithActionHandler::CreateStatic(&HandleLintBehaviorTree),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Behavior Tree asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Behavior Tree asset path"))
 			.Build());
 
 	// 208. lint_state_tree
@@ -103,7 +107,7 @@ void FMonolithAIDiscoveryActions::RegisterActions(FMonolithToolRegistry& Registr
 		TEXT("Style lint a State Tree: no-task states, self-transitions without delay, dead-end states"),
 		FMonolithActionHandler::CreateStatic(&HandleLintStateTree),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("State Tree asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("State Tree asset path"))
 			.Build());
 
 	// 209. detect_ai_circular_references
@@ -111,7 +115,7 @@ void FMonolithAIDiscoveryActions::RegisterActions(FMonolithToolRegistry& Registr
 		TEXT("Check BT RunBehavior chains, ST linked assets, BB parent chains for circular references"),
 		FMonolithActionHandler::CreateStatic(&HandleDetectAICircularReferences),
 		FParamSchemaBuilder()
-			.Optional(TEXT("path_filter"), TEXT("string"), TEXT("Only scan assets under this path prefix"))
+			.OptionalAssetPath(TEXT("path_filter"), TEXT("Only scan assets under this path prefix"))
 			.Build());
 
 	// 210. export_ai_manifest
@@ -119,7 +123,7 @@ void FMonolithAIDiscoveryActions::RegisterActions(FMonolithToolRegistry& Registr
 		TEXT("Full project AI manifest with cross-references — JSON or Markdown table"),
 		FMonolithActionHandler::CreateStatic(&HandleExportAIManifest),
 		FParamSchemaBuilder()
-			.Optional(TEXT("path_filter"), TEXT("string"), TEXT("Only include assets under this path prefix"))
+			.OptionalAssetPath(TEXT("path_filter"), TEXT("Only include assets under this path prefix"))
 			.Optional(TEXT("format"), TEXT("string"), TEXT("Output format: json (default) or markdown"))
 			.Build());
 
@@ -128,7 +132,7 @@ void FMonolithAIDiscoveryActions::RegisterActions(FMonolithToolRegistry& Registr
 		TEXT("Structured JSON summary of a BT or ST: flow paths, decision points, key BB dependencies"),
 		FMonolithActionHandler::CreateStatic(&HandleGetAIBehaviorSummary),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Behavior Tree or State Tree asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Behavior Tree or State Tree asset path"))
 			.Build());
 }
 
@@ -595,8 +599,7 @@ FMonolithActionResult FMonolithAIDiscoveryActions::HandleValidateAIDataFlow(cons
 		return FMonolithActionResult::Error(TEXT("Missing required param: controller_path"));
 	}
 
-	UObject* Obj = StaticLoadObject(UBlueprint::StaticClass(), nullptr, *ControllerPath);
-	UBlueprint* BP = Cast<UBlueprint>(Obj);
+	UBlueprint* BP = Cast<UBlueprint>(MonolithAI::ResolveAsset(UBlueprint::StaticClass(), ControllerPath));
 	if (!BP)
 	{
 		return FMonolithActionResult::Error(FString::Printf(TEXT("Blueprint not found at '%s'"), *ControllerPath));
@@ -611,10 +614,19 @@ FMonolithActionResult FMonolithAIDiscoveryActions::HandleValidateAIDataFlow(cons
 	TArray<FString> Issues;
 	TArray<FString> DataFlowItems;
 
-	// 1. Find BehaviorTree reference on CDO
+	// 1. Find BehaviorTree — three-tier detector.
+	//    Vanilla AAIController has NO UBehaviorTree* UPROPERTY on the CDO; BTs are
+	//    started via RunBehaviorTree() at runtime. The original validator only ran tier 1
+	//    and produced a false-negative on every stock controller (#52).
+	//    Tier 1: standard UPROPERTY check (custom subclasses that own a BT* member).
+	//    Tier 2: scan event-graph K2Node_CallFunction nodes for RunBehaviorTree, read the
+	//            BT pin's default-value literal.
+	//    Tier 3: soft-info fallback — emit bt_assigned=false (informational, not an issue).
 	UBehaviorTree* BT = nullptr;
+	FString BTSource = TEXT("none");
 	if (AIC)
 	{
+		// --- Tier 1: UPROPERTY scan on the BPGC ---
 		for (TFieldIterator<FObjectProperty> It(BPGC); It; ++It)
 		{
 			if (It->PropertyClass && It->PropertyClass->IsChildOf(UBehaviorTree::StaticClass()))
@@ -623,11 +635,104 @@ FMonolithActionResult FMonolithAIDiscoveryActions::HandleValidateAIDataFlow(cons
 				BT = Cast<UBehaviorTree>(It->GetPropertyValue(PropAddr));
 				if (BT)
 				{
-					DataFlowItems.Add(FString::Printf(TEXT("Controller -> BT: %s"), *BT->GetPathName()));
+					BTSource = TEXT("uproperty");
+					DataFlowItems.Add(FString::Printf(TEXT("Controller -> BT (UPROPERTY): %s"), *BT->GetPathName()));
 					break;
 				}
 			}
 		}
+
+		// --- Tier 2: Event-graph scan for RunBehaviorTree call nodes ---
+		if (!BT)
+		{
+			static const FName RunBehaviorTreeName(TEXT("RunBehaviorTree"));
+
+			auto ScanGraphForRunBT = [&BT](UEdGraph* Graph) -> UEdGraph*
+			{
+				if (!Graph)
+				{
+					return nullptr;
+				}
+				for (UEdGraphNode* Node : Graph->Nodes)
+				{
+					UK2Node_CallFunction* CallNode = Cast<UK2Node_CallFunction>(Node);
+					if (!CallNode)
+					{
+						continue;
+					}
+					if (CallNode->FunctionReference.GetMemberName() != RunBehaviorTreeName)
+					{
+						continue;
+					}
+					// Read the BT input pin literal. RunBehaviorTree(BehaviorTreeAsset) — the
+					// BT pin is the only UBehaviorTree* input on the call node.
+					for (UEdGraphPin* Pin : CallNode->Pins)
+					{
+						if (!Pin || Pin->Direction != EGPD_Input)
+						{
+							continue;
+						}
+						// Skip the implicit 'self' input pin (target object) — never carries a BT literal.
+						if (Pin->PinName == TEXT("self"))
+						{
+							continue;
+						}
+						UObject* Obj = Pin->DefaultObject;
+						if (UBehaviorTree* PinBT = Cast<UBehaviorTree>(Obj))
+						{
+							BT = PinBT;
+							return Graph;
+						}
+					}
+					// Pin literal not set (likely a variable wired into the BT pin); we still
+					// know SOMETHING calls RunBehaviorTree even if we can't resolve the asset.
+					return Graph;
+				}
+				return nullptr;
+			};
+
+			UEdGraph* FoundGraph = nullptr;
+			for (UEdGraph* UberGraph : BP->UbergraphPages)
+			{
+				FoundGraph = ScanGraphForRunBT(UberGraph);
+				if (FoundGraph)
+				{
+					break;
+				}
+			}
+			if (!FoundGraph)
+			{
+				for (UEdGraph* FuncGraph : BP->FunctionGraphs)
+				{
+					FoundGraph = ScanGraphForRunBT(FuncGraph);
+					if (FoundGraph)
+					{
+						break;
+					}
+				}
+			}
+
+			if (FoundGraph)
+			{
+				BTSource = TEXT("event_graph");
+				if (BT)
+				{
+					DataFlowItems.Add(FString::Printf(
+						TEXT("Controller -> BT (RunBehaviorTree node in '%s'): %s"),
+						*FoundGraph->GetName(), *BT->GetPathName()));
+				}
+				else
+				{
+					DataFlowItems.Add(FString::Printf(
+						TEXT("Controller -> BT (RunBehaviorTree call in '%s'): asset wired via variable, not a literal"),
+						*FoundGraph->GetName()));
+				}
+			}
+		}
+
+		// --- Tier 3 reporting: surface assignment status as soft info, not an error. ---
+		Result->SetBoolField(TEXT("bt_assigned"), BT != nullptr || BTSource == TEXT("event_graph"));
+		Result->SetStringField(TEXT("bt_source"), BTSource);
 
 		// Check perception
 		bool bHasPerception = (AIC->PerceptionComponent != nullptr);
@@ -719,7 +824,10 @@ FMonolithActionResult FMonolithAIDiscoveryActions::HandleValidateAIDataFlow(cons
 	}
 	else
 	{
-		Issues.Add(TEXT("No BehaviorTree found on AI Controller CDO — may be assigned at runtime"));
+		// Tier 3 fallback: no BT discoverable on the CDO and no RunBehaviorTree call in any
+		// graph. Per #52 design, this is soft info — the controller may assign a BT at
+		// runtime via external code. bt_assigned was already set above.
+		DataFlowItems.Add(TEXT("No BehaviorTree assignment detected (UPROPERTY or RunBehaviorTree node) — assigned at runtime by external code"));
 	}
 
 	TArray<TSharedPtr<FJsonValue>> IssueArr;

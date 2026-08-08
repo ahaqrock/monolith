@@ -349,7 +349,7 @@ void FMonolithAIScaffoldActions::RegisterActions(FMonolithToolRegistry& Registry
 		TEXT("ONE-CALL onboarding: creates Character BP + Controller + BT (patrol 3 waypoints) + BB + Perception (sight+hearing) + team. Returns all paths."),
 		FMonolithActionHandler::CreateStatic(&HandleHelloWorldAI),
 		FParamSchemaBuilder()
-			.Required(TEXT("save_path"), TEXT("string"), TEXT("Base directory for assets (e.g. /Game/AI/HelloWorld)"))
+			.RequiredAssetPath(TEXT("save_path"), TEXT("Base directory for assets (e.g. /Game/AI/HelloWorld)"))
 			.Optional(TEXT("name"), TEXT("string"), TEXT("Name prefix for all assets (default: HelloWorldAI)"))
 			.Optional(TEXT("location"), TEXT("string"), TEXT("Spawn location as 'X,Y,Z' — also places NavMeshBoundsVolume"))
 			.Build());
@@ -359,7 +359,7 @@ void FMonolithAIScaffoldActions::RegisterActions(FMonolithToolRegistry& Registry
 		TEXT("Full AI stack: Character BP + Controller + BT + BB + Perception + Team, all wired together"),
 		FMonolithActionHandler::CreateStatic(&HandleScaffoldCompleteAICharacter),
 		FParamSchemaBuilder()
-			.Required(TEXT("save_path"), TEXT("string"), TEXT("Base directory for assets (e.g. /Game/AI/Enemy)"))
+			.RequiredAssetPath(TEXT("save_path"), TEXT("Base directory for assets (e.g. /Game/AI/Enemy)"))
 			.Required(TEXT("name"), TEXT("string"), TEXT("Name for the AI character (used as prefix)"))
 			.Optional(TEXT("mesh"), TEXT("string"), TEXT("Skeletal mesh asset path for the character"))
 			.Optional(TEXT("bt_template"), TEXT("string"), TEXT("BT template: patrol, chase_attack, flee, search_area, guard_post"))
@@ -372,8 +372,8 @@ void FMonolithAIScaffoldActions::RegisterActions(FMonolithToolRegistry& Registry
 		TEXT("Wire perception events to blackboard keys (creates BB keys if needed). Note: configures perception senses and BB keys for the perception→BB bridge pattern."),
 		FMonolithActionHandler::CreateStatic(&HandleScaffoldPerceptionToBlackboard),
 		FParamSchemaBuilder()
-			.Required(TEXT("controller_path"), TEXT("string"), TEXT("AIController Blueprint asset path"))
-			.Required(TEXT("bb_path"), TEXT("string"), TEXT("Blackboard asset path"))
+			.RequiredAssetPath(TEXT("controller_path"), TEXT("AIController Blueprint asset path"))
+			.RequiredAssetPath(TEXT("bb_path"), TEXT("Blackboard asset path"))
 			.Optional(TEXT("mappings"), TEXT("array"), TEXT("Array of {sense, bb_key} objects, e.g. [{\"sense\":\"Sight\",\"bb_key\":\"TargetActor\"},{\"sense\":\"Hearing\",\"bb_key\":\"HeardLocation\"}]"))
 			.Build());
 
@@ -382,7 +382,7 @@ void FMonolithAIScaffoldActions::RegisterActions(FMonolithToolRegistry& Registry
 		TEXT("Full team setup: create team attitude DataTable with specified teams and attitudes"),
 		FMonolithActionHandler::CreateStatic(&HandleScaffoldTeamSystem),
 		FParamSchemaBuilder()
-			.Required(TEXT("save_path"), TEXT("string"), TEXT("Save path for team DataTable (e.g. /Game/AI/DT_TeamAttitudes)"))
+			.RequiredAssetPath(TEXT("save_path"), TEXT("Save path for team DataTable (e.g. /Game/AI/DT_TeamAttitudes)"))
 			.Required(TEXT("teams"), TEXT("array"), TEXT("Array of team objects: [{\"id\": 0, \"name\": \"Player\"}, {\"id\": 1, \"name\": \"Enemy\"}]"))
 			.Optional(TEXT("attitudes"), TEXT("array"), TEXT("Array of attitude definitions: [{\"from\": 0, \"to\": 1, \"attitude\": \"Hostile\"}, ...]. Default: all teams hostile to each other, friendly to self."))
 			.Build());
@@ -392,7 +392,7 @@ void FMonolithAIScaffoldActions::RegisterActions(FMonolithToolRegistry& Registry
 		TEXT("Guard AI scaffold: patrol→hear→investigate→search→return. Full Character+Controller+BT+BB+Perception stack."),
 		FMonolithActionHandler::CreateStatic(&HandleScaffoldPatrolInvestigateAI),
 		FParamSchemaBuilder()
-			.Required(TEXT("save_path"), TEXT("string"), TEXT("Base directory for assets"))
+			.RequiredAssetPath(TEXT("save_path"), TEXT("Base directory for assets"))
 			.Required(TEXT("name"), TEXT("string"), TEXT("Name prefix for all assets"))
 			.Optional(TEXT("patrol_type"), TEXT("string"), TEXT("Patrol type: loop, pingpong, random (default: loop)"))
 			.Optional(TEXT("investigation_radius"), TEXT("number"), TEXT("Investigation search radius in cm (default: 500)"))
@@ -403,7 +403,7 @@ void FMonolithAIScaffoldActions::RegisterActions(FMonolithToolRegistry& Registry
 		TEXT("Basic enemy scaffold with chase+attack behavior. Archetype determines BT structure."),
 		FMonolithActionHandler::CreateStatic(&HandleScaffoldEnemyAI),
 		FParamSchemaBuilder()
-			.Required(TEXT("save_path"), TEXT("string"), TEXT("Base directory for assets"))
+			.RequiredAssetPath(TEXT("save_path"), TEXT("Base directory for assets"))
 			.Required(TEXT("name"), TEXT("string"), TEXT("Name for the enemy"))
 			.Required(TEXT("archetype"), TEXT("string"), TEXT("Enemy archetype: melee, ranged, charger"))
 			.Optional(TEXT("team_id"), TEXT("number"), TEXT("Team ID (default: 1)"))
@@ -414,9 +414,9 @@ void FMonolithAIScaffoldActions::RegisterActions(FMonolithToolRegistry& Registry
 		TEXT("Convenience: add a RunEQS→store→MoveTo sequence to an existing BT"),
 		FMonolithActionHandler::CreateStatic(&HandleScaffoldEQSMoveSequence),
 		FParamSchemaBuilder()
-			.Required(TEXT("bt_path"), TEXT("string"), TEXT("Behavior Tree asset path"))
+			.RequiredAssetPath(TEXT("bt_path"), TEXT("Behavior Tree asset path"))
 			.Optional(TEXT("parent_id"), TEXT("string"), TEXT("GUID of parent composite node (null = root)"))
-			.Required(TEXT("eqs_path"), TEXT("string"), TEXT("EQS query asset path"))
+			.RequiredAssetPath(TEXT("eqs_path"), TEXT("EQS query asset path"))
 			.Required(TEXT("bb_key"), TEXT("string"), TEXT("Blackboard key for EQS result + MoveTo target"))
 			.Build());
 
@@ -425,7 +425,7 @@ void FMonolithAIScaffoldActions::RegisterActions(FMonolithToolRegistry& Registry
 		TEXT("Create a Behavior Tree from a named template with standard BB keys"),
 		FMonolithActionHandler::CreateStatic(&HandleCreateBTFromTemplate),
 		FParamSchemaBuilder()
-			.Required(TEXT("save_path"), TEXT("string"), TEXT("Asset save path (e.g. /Game/AI/BT_Patrol)"))
+			.RequiredAssetPath(TEXT("save_path"), TEXT("Asset save path (e.g. /Game/AI/BT_Patrol)"))
 			.Required(TEXT("template"), TEXT("string"), TEXT("Template name: patrol, chase_attack, flee, search_area, guard_post"))
 			.Build());
 
@@ -434,16 +434,19 @@ void FMonolithAIScaffoldActions::RegisterActions(FMonolithToolRegistry& Registry
 		TEXT("Create a State Tree from a named template (requires StateTree plugin)"),
 		FMonolithActionHandler::CreateStatic(&HandleCreateSTFromTemplate),
 		FParamSchemaBuilder()
-			.Required(TEXT("save_path"), TEXT("string"), TEXT("Asset save path (e.g. /Game/AI/ST_Patrol)"))
+			.RequiredAssetPath(TEXT("save_path"), TEXT("Asset save path (e.g. /Game/AI/ST_Patrol)"))
 			.Required(TEXT("template"), TEXT("string"), TEXT("Template name: patrol, combat, investigation, ambient"))
 			.Build());
 
 	// 206. batch_validate_ai_assets
 	Registry.RegisterAction(TEXT("ai"), TEXT("batch_validate_ai_assets"),
-		TEXT("Run all validators across all AI assets — BTs, STs, EQS, SOs, controllers. Consolidated report."),
+		TEXT("Run all validators across AI assets — BTs, STs, EQS, SOs, controllers. "
+		     "If 'asset_paths' is provided, validates only those exact paths. "
+		     "Otherwise scans the project (filtered by 'path_filter' if set)."),
 		FMonolithActionHandler::CreateStatic(&HandleBatchValidateAIAssets),
 		FParamSchemaBuilder()
-			.Optional(TEXT("path_filter"), TEXT("string"), TEXT("Only validate assets under this path prefix"))
+			.OptionalAssetPath(TEXT("path_filter"), TEXT("Only validate assets under this path prefix (full-scan mode)"))
+			.Optional(TEXT("asset_paths"), TEXT("array"), TEXT("Optional explicit list of asset paths to validate. When set, full scan is skipped and only these paths are checked."))
 			.Build());
 
 	// 107. validate_ai_controller
@@ -451,7 +454,7 @@ void FMonolithAIScaffoldActions::RegisterActions(FMonolithToolRegistry& Registry
 		TEXT("Validate an AI controller: check BT/BB refs, perception configured, team set"),
 		FMonolithActionHandler::CreateStatic(&HandleValidateAIController),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("AIController Blueprint asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("AIController Blueprint asset path"))
 			.Build());
 
 	// 106. scaffold_ai_controller_blueprint
@@ -459,9 +462,9 @@ void FMonolithAIScaffoldActions::RegisterActions(FMonolithToolRegistry& Registry
 		TEXT("Full AI controller setup in one call: create controller BP + link BT/BB + perception + team"),
 		FMonolithActionHandler::CreateStatic(&HandleScaffoldAIControllerBlueprint),
 		FParamSchemaBuilder()
-			.Required(TEXT("save_path"), TEXT("string"), TEXT("Save path for the AI controller Blueprint"))
-			.Required(TEXT("bt_path"), TEXT("string"), TEXT("Behavior Tree asset path"))
-			.Required(TEXT("bb_path"), TEXT("string"), TEXT("Blackboard asset path"))
+			.RequiredAssetPath(TEXT("save_path"), TEXT("Save path for the AI controller Blueprint"))
+			.RequiredAssetPath(TEXT("bt_path"), TEXT("Behavior Tree asset path"))
+			.RequiredAssetPath(TEXT("bb_path"), TEXT("Blackboard asset path"))
 			.Optional(TEXT("perception_preset"), TEXT("string"), TEXT("Perception preset: sight, hearing, sight_hearing, full"))
 			.Optional(TEXT("team_id"), TEXT("number"), TEXT("Team ID (0-254)"))
 			.Build());
@@ -471,7 +474,7 @@ void FMonolithAIScaffoldActions::RegisterActions(FMonolithToolRegistry& Registry
 		TEXT("Friendly companion AI: follows player, optionally fights alongside. Full Character+Controller+BT+BB+Perception stack."),
 		FMonolithActionHandler::CreateStatic(&HandleScaffoldCompanionAI),
 		FParamSchemaBuilder()
-			.Required(TEXT("save_path"), TEXT("string"), TEXT("Base directory for assets"))
+			.RequiredAssetPath(TEXT("save_path"), TEXT("Base directory for assets"))
 			.Required(TEXT("name"), TEXT("string"), TEXT("Name for the companion"))
 			.Optional(TEXT("follow_distance"), TEXT("number"), TEXT("Follow distance in cm (default: 300)"))
 			.Optional(TEXT("combat_behavior"), TEXT("string"), TEXT("Combat behavior: passive, defensive, aggressive (default: defensive)"))
@@ -482,7 +485,7 @@ void FMonolithAIScaffoldActions::RegisterActions(FMonolithToolRegistry& Registry
 		TEXT("Multi-phase boss AI with health-threshold phase transitions. Full AI stack with phase-aware BT."),
 		FMonolithActionHandler::CreateStatic(&HandleScaffoldBossAI),
 		FParamSchemaBuilder()
-			.Required(TEXT("save_path"), TEXT("string"), TEXT("Base directory for assets"))
+			.RequiredAssetPath(TEXT("save_path"), TEXT("Base directory for assets"))
 			.Required(TEXT("name"), TEXT("string"), TEXT("Boss name"))
 			.Optional(TEXT("phases"), TEXT("array"), TEXT("Array of phase objects: [{\"name\":\"Phase1\",\"health_threshold\":0.75}, ...]. Default: 3 phases at 75/50/25%."))
 			.Build());
@@ -492,7 +495,7 @@ void FMonolithAIScaffoldActions::RegisterActions(FMonolithToolRegistry& Registry
 		TEXT("Ambient civilian NPC with Smart Object interactions and wander behavior."),
 		FMonolithActionHandler::CreateStatic(&HandleScaffoldAmbientNPC),
 		FParamSchemaBuilder()
-			.Required(TEXT("save_path"), TEXT("string"), TEXT("Base directory for assets"))
+			.RequiredAssetPath(TEXT("save_path"), TEXT("Base directory for assets"))
 			.Required(TEXT("name"), TEXT("string"), TEXT("NPC name"))
 			.Optional(TEXT("smart_objects"), TEXT("array"), TEXT("Array of SO activity tag strings (e.g. [\"Activity.Sit\", \"Activity.Read\"])"))
 			.Optional(TEXT("wander_radius"), TEXT("number"), TEXT("Wander radius in cm (default: 1000)"))
@@ -503,7 +506,7 @@ void FMonolithAIScaffoldActions::RegisterActions(FMonolithToolRegistry& Registry
 		TEXT("Horror stalker AI: follows player at distance, closes in during dark/vulnerability. For survival horror."),
 		FMonolithActionHandler::CreateStatic(&HandleScaffoldHorrorStalker),
 		FParamSchemaBuilder()
-			.Required(TEXT("save_path"), TEXT("string"), TEXT("Base directory for assets"))
+			.RequiredAssetPath(TEXT("save_path"), TEXT("Base directory for assets"))
 			.Required(TEXT("name"), TEXT("string"), TEXT("Stalker name"))
 			.Optional(TEXT("stalk_distance"), TEXT("number"), TEXT("Distance to maintain while stalking in cm (default: 1500)"))
 			.Optional(TEXT("attack_conditions"), TEXT("string"), TEXT("When to close in: darkness, low_health, alone (default: darkness)"))
@@ -514,7 +517,7 @@ void FMonolithAIScaffoldActions::RegisterActions(FMonolithToolRegistry& Registry
 		TEXT("Horror ambush AI: dormant until triggered, burst attack, then retreat. Jump-scare archetype."),
 		FMonolithActionHandler::CreateStatic(&HandleScaffoldHorrorAmbush),
 		FParamSchemaBuilder()
-			.Required(TEXT("save_path"), TEXT("string"), TEXT("Base directory for assets"))
+			.RequiredAssetPath(TEXT("save_path"), TEXT("Base directory for assets"))
 			.Required(TEXT("name"), TEXT("string"), TEXT("Ambusher name"))
 			.Optional(TEXT("trigger_type"), TEXT("string"), TEXT("Trigger: proximity, sound, line_of_sight, interact (default: proximity)"))
 			.Optional(TEXT("attack_pattern"), TEXT("string"), TEXT("Attack pattern: lunge, grab, scream_then_attack (default: lunge)"))
@@ -525,7 +528,7 @@ void FMonolithAIScaffoldActions::RegisterActions(FMonolithToolRegistry& Registry
 		TEXT("Invisible horror presence: no physical form, manipulates environment (lights, doors, sounds). Psychological horror."),
 		FMonolithActionHandler::CreateStatic(&HandleScaffoldHorrorPresence),
 		FParamSchemaBuilder()
-			.Required(TEXT("save_path"), TEXT("string"), TEXT("Base directory for assets"))
+			.RequiredAssetPath(TEXT("save_path"), TEXT("Base directory for assets"))
 			.Required(TEXT("name"), TEXT("string"), TEXT("Presence name"))
 			.Optional(TEXT("effects"), TEXT("array"), TEXT("Array of effect strings: flicker_lights, open_doors, whispers, cold_breath, move_objects (default: all)"))
 			.Build());
@@ -535,7 +538,7 @@ void FMonolithAIScaffoldActions::RegisterActions(FMonolithToolRegistry& Registry
 		TEXT("Horror mimic AI: disguises as a static object, attacks when player gets close. Classic mimic."),
 		FMonolithActionHandler::CreateStatic(&HandleScaffoldHorrorMimic),
 		FParamSchemaBuilder()
-			.Required(TEXT("save_path"), TEXT("string"), TEXT("Base directory for assets"))
+			.RequiredAssetPath(TEXT("save_path"), TEXT("Base directory for assets"))
 			.Required(TEXT("name"), TEXT("string"), TEXT("Mimic name"))
 			.Optional(TEXT("disguise_mesh"), TEXT("string"), TEXT("Static mesh path for disguise form"))
 			.Optional(TEXT("reveal_conditions"), TEXT("string"), TEXT("When to reveal: proximity, interact, damage (default: proximity)"))
@@ -546,7 +549,7 @@ void FMonolithAIScaffoldActions::RegisterActions(FMonolithToolRegistry& Registry
 		TEXT("Stealth game AI with detection meter and multi-state alert cascade (unaware→suspicious→searching→alert→combat)."),
 		FMonolithActionHandler::CreateStatic(&HandleScaffoldStealthGameAI),
 		FParamSchemaBuilder()
-			.Required(TEXT("save_path"), TEXT("string"), TEXT("Base directory for assets"))
+			.RequiredAssetPath(TEXT("save_path"), TEXT("Base directory for assets"))
 			.Required(TEXT("name"), TEXT("string"), TEXT("Guard name"))
 			.Optional(TEXT("detection_meter"), TEXT("boolean"), TEXT("Enable gradual detection meter (default: true)"))
 			.Optional(TEXT("alert_states"), TEXT("string"), TEXT("Alert states: simple (unaware/alert), standard (unaware/suspicious/alert), full (unaware/suspicious/searching/alert/combat). Default: standard"))
@@ -557,7 +560,7 @@ void FMonolithAIScaffoldActions::RegisterActions(FMonolithToolRegistry& Registry
 		TEXT("Stationary turret AI with detection cone and engagement range. Does not move."),
 		FMonolithActionHandler::CreateStatic(&HandleScaffoldTurretAI),
 		FParamSchemaBuilder()
-			.Required(TEXT("save_path"), TEXT("string"), TEXT("Base directory for assets"))
+			.RequiredAssetPath(TEXT("save_path"), TEXT("Base directory for assets"))
 			.Required(TEXT("name"), TEXT("string"), TEXT("Turret name"))
 			.Optional(TEXT("detection_cone"), TEXT("number"), TEXT("Detection half-angle in degrees (default: 45)"))
 			.Optional(TEXT("engagement_range"), TEXT("number"), TEXT("Max engagement range in cm (default: 3000)"))
@@ -568,7 +571,7 @@ void FMonolithAIScaffoldActions::RegisterActions(FMonolithToolRegistry& Registry
 		TEXT("Squad coordinator AI that assigns tactical roles (flanker, suppressor, rusher) to group members."),
 		FMonolithActionHandler::CreateStatic(&HandleScaffoldGroupCoordinator),
 		FParamSchemaBuilder()
-			.Required(TEXT("save_path"), TEXT("string"), TEXT("Base directory for assets"))
+			.RequiredAssetPath(TEXT("save_path"), TEXT("Base directory for assets"))
 			.Required(TEXT("name"), TEXT("string"), TEXT("Squad name"))
 			.Optional(TEXT("roles"), TEXT("array"), TEXT("Array of role strings (default: [\"flanker\", \"suppressor\", \"rusher\"])"))
 			.Build());
@@ -578,7 +581,7 @@ void FMonolithAIScaffoldActions::RegisterActions(FMonolithToolRegistry& Registry
 		TEXT("Flying AI with 3D navigation and altitude management. Uses flying movement mode."),
 		FMonolithActionHandler::CreateStatic(&HandleScaffoldFlyingAI),
 		FParamSchemaBuilder()
-			.Required(TEXT("save_path"), TEXT("string"), TEXT("Base directory for assets"))
+			.RequiredAssetPath(TEXT("save_path"), TEXT("Base directory for assets"))
 			.Required(TEXT("name"), TEXT("string"), TEXT("Flying AI name"))
 			.Optional(TEXT("altitude_range"), TEXT("string"), TEXT("Altitude range as 'min,max' in cm (default: 500,2000)"))
 			.Build());
@@ -649,6 +652,16 @@ FMonolithActionResult FMonolithAIScaffoldActions::HandleHelloWorldAI(const TShar
 			return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to create BT: %s"), *R.ErrorMessage));
 		}
 		CreatedAssets.Add(BTPath);
+
+		// Phase D1: belt-and-suspenders BB linkage (Issue #48)
+		TSharedPtr<FJsonObject> SetBBParams = MakeShared<FJsonObject>();
+		SetBBParams->SetStringField(TEXT("bt_path"), BTPath);
+		SetBBParams->SetStringField(TEXT("blackboard_path"), BBPath);
+		FMonolithActionResult LinkResult = Dispatch(TEXT("ai"), TEXT("set_bt_blackboard"), SetBBParams);
+		if (!LinkResult.bSuccess)
+		{
+			return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to link BT to Blackboard: %s"), *LinkResult.ErrorMessage));
+		}
 	}
 
 	// 3. Create AI Controller
@@ -864,6 +877,16 @@ FMonolithActionResult FMonolithAIScaffoldActions::HandleScaffoldCompleteAICharac
 			return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to create BT: %s"), *R.ErrorMessage));
 		}
 		CreatedAssets.Add(BTPath);
+
+		// Phase D1: belt-and-suspenders BB linkage (Issue #48)
+		TSharedPtr<FJsonObject> SetBBParams = MakeShared<FJsonObject>();
+		SetBBParams->SetStringField(TEXT("bt_path"), BTPath);
+		SetBBParams->SetStringField(TEXT("blackboard_path"), BBPath);
+		FMonolithActionResult LinkResult = Dispatch(TEXT("ai"), TEXT("set_bt_blackboard"), SetBBParams);
+		if (!LinkResult.bSuccess)
+		{
+			return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to link BT to Blackboard: %s"), *LinkResult.ErrorMessage));
+		}
 	}
 
 	// 3. Create AI Controller via scaffold
@@ -1406,6 +1429,16 @@ FMonolithActionResult FMonolithAIScaffoldActions::HandleScaffoldPatrolInvestigat
 			return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to create BT: %s"), *R.ErrorMessage));
 		}
 		CreatedAssets.Add(BTPath);
+
+		// Phase D1: belt-and-suspenders BB linkage (Issue #48)
+		TSharedPtr<FJsonObject> SetBBParams = MakeShared<FJsonObject>();
+		SetBBParams->SetStringField(TEXT("bt_path"), BTPath);
+		SetBBParams->SetStringField(TEXT("blackboard_path"), BBPath);
+		FMonolithActionResult LinkResult = Dispatch(TEXT("ai"), TEXT("set_bt_blackboard"), SetBBParams);
+		if (!LinkResult.bSuccess)
+		{
+			return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to link BT to Blackboard: %s"), *LinkResult.ErrorMessage));
+		}
 	}
 
 	// 3. Create controller
@@ -1645,12 +1678,19 @@ FMonolithActionResult FMonolithAIScaffoldActions::HandleScaffoldEQSMoveSequence(
 				// Set the BB key on the MoveTo
 				if (!NodeId.IsEmpty())
 				{
+					// Phase D4: typo fix `property_value` → `value`; promote to hard Dispatch with early-return
+					// (this wiring is critical to the EQS→MoveTo chain working at all).
 					TSharedPtr<FJsonObject> PropP = MakeShared<FJsonObject>();
 					PropP->SetStringField(TEXT("asset_path"), BTPath);
 					PropP->SetStringField(TEXT("node_id"), NodeId);
 					PropP->SetStringField(TEXT("property_name"), TEXT("BlackboardKey.SelectedKeyName"));
-					PropP->SetStringField(TEXT("property_value"), BBKey);
-					DispatchOrWarn(TEXT("ai"), TEXT("set_bt_node_property"), PropP, Warnings, TEXT("Set MoveTo BB key"));
+					PropP->SetStringField(TEXT("value"), BBKey);
+					FMonolithActionResult PropR = Dispatch(TEXT("ai"), TEXT("set_bt_node_property"), PropP);
+					if (!PropR.bSuccess)
+					{
+						return FMonolithActionResult::Error(FString::Printf(
+							TEXT("Failed to set MoveTo BB key (set_bt_node_property): %s"), *PropR.ErrorMessage));
+					}
 				}
 			}
 		}
@@ -1744,6 +1784,18 @@ FMonolithActionResult FMonolithAIScaffoldActions::HandleCreateBTFromTemplate(con
 		return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to build BT: %s"), *R.ErrorMessage));
 	}
 
+	// Phase D1: belt-and-suspenders BB linkage (Issue #48)
+	{
+		TSharedPtr<FJsonObject> SetBBParams = MakeShared<FJsonObject>();
+		SetBBParams->SetStringField(TEXT("bt_path"), SavePath);
+		SetBBParams->SetStringField(TEXT("blackboard_path"), BBPath);
+		FMonolithActionResult LinkResult = Dispatch(TEXT("ai"), TEXT("set_bt_blackboard"), SetBBParams);
+		if (!LinkResult.bSuccess)
+		{
+			return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to link BT to Blackboard: %s"), *LinkResult.ErrorMessage));
+		}
+	}
+
 	// Augment result
 	if (R.Result.IsValid())
 	{
@@ -1796,10 +1848,17 @@ FMonolithActionResult FMonolithAIScaffoldActions::HandleCreateSTFromTemplate(con
 
 	// Step 2: Set schema to AI (standard for AI State Trees)
 	{
+		// Phase D4: typo fix `schema` → `schema_class` (canonical param);
+		// promote to hard Dispatch with early-return — without a schema the State Tree is invalid.
 		TSharedPtr<FJsonObject> P = MakeShared<FJsonObject>();
 		P->SetStringField(TEXT("asset_path"), SavePath);
-		P->SetStringField(TEXT("schema"), TEXT("StateTreeAIComponentSchema"));
-		DispatchOrWarn(TEXT("ai"), TEXT("set_st_schema"), P, Warnings, TEXT("Set schema"));
+		P->SetStringField(TEXT("schema_class"), TEXT("StateTreeAIComponentSchema"));
+		FMonolithActionResult SchemaR = Dispatch(TEXT("ai"), TEXT("set_st_schema"), P);
+		if (!SchemaR.bSuccess)
+		{
+			return FMonolithActionResult::Error(FString::Printf(
+				TEXT("Failed to set State Tree schema (set_st_schema): %s"), *SchemaR.ErrorMessage));
+		}
 	}
 
 	// Step 3: Add template states
@@ -1808,40 +1867,68 @@ FMonolithActionResult FMonolithAIScaffoldActions::HandleCreateSTFromTemplate(con
 		// States: Patrol → Investigate → Chase
 		for (const FString& StateName : { TEXT("Patrol"), TEXT("Investigate"), TEXT("Chase") })
 		{
+			// Phase D4: typo fix `state_name` → `name` (canonical param for add_st_state);
+			// promote to hard Dispatch with early-return — missing template states leave the tree empty.
 			TSharedPtr<FJsonObject> P = MakeShared<FJsonObject>();
 			P->SetStringField(TEXT("asset_path"), SavePath);
-			P->SetStringField(TEXT("state_name"), StateName);
-			DispatchOrWarn(TEXT("ai"), TEXT("add_st_state"), P, Warnings, FString::Printf(TEXT("Add state %s"), *StateName));
+			P->SetStringField(TEXT("name"), StateName);
+			FMonolithActionResult AddR = Dispatch(TEXT("ai"), TEXT("add_st_state"), P);
+			if (!AddR.bSuccess)
+			{
+				return FMonolithActionResult::Error(FString::Printf(
+					TEXT("Failed to add State Tree state '%s' (add_st_state): %s"), *StateName, *AddR.ErrorMessage));
+			}
 		}
 	}
 	else if (TemplateName == TEXT("combat"))
 	{
 		for (const FString& StateName : { TEXT("Engage"), TEXT("Attack"), TEXT("Reposition"), TEXT("Flee") })
 		{
+			// Phase D4: typo fix `state_name` → `name` (canonical param for add_st_state);
+			// promote to hard Dispatch with early-return — missing template states leave the tree empty.
 			TSharedPtr<FJsonObject> P = MakeShared<FJsonObject>();
 			P->SetStringField(TEXT("asset_path"), SavePath);
-			P->SetStringField(TEXT("state_name"), StateName);
-			DispatchOrWarn(TEXT("ai"), TEXT("add_st_state"), P, Warnings, FString::Printf(TEXT("Add state %s"), *StateName));
+			P->SetStringField(TEXT("name"), StateName);
+			FMonolithActionResult AddR = Dispatch(TEXT("ai"), TEXT("add_st_state"), P);
+			if (!AddR.bSuccess)
+			{
+				return FMonolithActionResult::Error(FString::Printf(
+					TEXT("Failed to add State Tree state '%s' (add_st_state): %s"), *StateName, *AddR.ErrorMessage));
+			}
 		}
 	}
 	else if (TemplateName == TEXT("investigation"))
 	{
 		for (const FString& StateName : { TEXT("MoveToLocation"), TEXT("LookAround"), TEXT("SearchArea"), TEXT("ReturnToPost") })
 		{
+			// Phase D4: typo fix `state_name` → `name` (canonical param for add_st_state);
+			// promote to hard Dispatch with early-return — missing template states leave the tree empty.
 			TSharedPtr<FJsonObject> P = MakeShared<FJsonObject>();
 			P->SetStringField(TEXT("asset_path"), SavePath);
-			P->SetStringField(TEXT("state_name"), StateName);
-			DispatchOrWarn(TEXT("ai"), TEXT("add_st_state"), P, Warnings, FString::Printf(TEXT("Add state %s"), *StateName));
+			P->SetStringField(TEXT("name"), StateName);
+			FMonolithActionResult AddR = Dispatch(TEXT("ai"), TEXT("add_st_state"), P);
+			if (!AddR.bSuccess)
+			{
+				return FMonolithActionResult::Error(FString::Printf(
+					TEXT("Failed to add State Tree state '%s' (add_st_state): %s"), *StateName, *AddR.ErrorMessage));
+			}
 		}
 	}
 	else if (TemplateName == TEXT("ambient"))
 	{
 		for (const FString& StateName : { TEXT("Idle"), TEXT("Wander"), TEXT("Interact"), TEXT("Rest") })
 		{
+			// Phase D4: typo fix `state_name` → `name` (canonical param for add_st_state);
+			// promote to hard Dispatch with early-return — missing template states leave the tree empty.
 			TSharedPtr<FJsonObject> P = MakeShared<FJsonObject>();
 			P->SetStringField(TEXT("asset_path"), SavePath);
-			P->SetStringField(TEXT("state_name"), StateName);
-			DispatchOrWarn(TEXT("ai"), TEXT("add_st_state"), P, Warnings, FString::Printf(TEXT("Add state %s"), *StateName));
+			P->SetStringField(TEXT("name"), StateName);
+			FMonolithActionResult AddR = Dispatch(TEXT("ai"), TEXT("add_st_state"), P);
+			if (!AddR.bSuccess)
+			{
+				return FMonolithActionResult::Error(FString::Printf(
+					TEXT("Failed to add State Tree state '%s' (add_st_state): %s"), *StateName, *AddR.ErrorMessage));
+			}
 		}
 	}
 
@@ -1890,6 +1977,152 @@ FMonolithActionResult FMonolithAIScaffoldActions::HandleBatchValidateAIAssets(co
 	int32 TotalAssets = 0;
 	int32 TotalIssues = 0;
 	TArray<TSharedPtr<FJsonValue>> AllResults;
+
+	// Phase F #51: scoped mode — when caller supplies 'asset_paths', validate ONLY those.
+	// Avoids the full-project scan when the caller already knows which assets to check.
+	const TArray<TSharedPtr<FJsonValue>>* AssetPathsArr = nullptr;
+	if (Params->TryGetArrayField(TEXT("asset_paths"), AssetPathsArr) && AssetPathsArr && AssetPathsArr->Num() > 0)
+	{
+		// Resolve each path -> dispatch to the action matching its class.
+		auto DispatchOne = [&](const FString& AssetPath, const FString& TypeName, const FString& ActionName)
+		{
+			TSharedPtr<FJsonObject> P = MakeShared<FJsonObject>();
+			P->SetStringField(TEXT("asset_path"), AssetPath);
+			FMonolithActionResult R = Dispatch(TEXT("ai"), ActionName, P);
+			++TotalAssets;
+
+			if (R.bSuccess && R.Result.IsValid())
+			{
+				int32 IssueCount = FMath::RoundToInt32(R.Result->GetNumberField(TEXT("issue_count")));
+				if (IssueCount > 0)
+				{
+					TotalIssues += IssueCount;
+					TSharedPtr<FJsonObject> Entry = MakeShared<FJsonObject>();
+					Entry->SetStringField(TEXT("asset_path"), AssetPath);
+					Entry->SetStringField(TEXT("type"), TypeName);
+					Entry->SetNumberField(TEXT("issue_count"), IssueCount);
+					if (R.Result->HasField(TEXT("issues")))
+					{
+						Entry->SetArrayField(TEXT("issues"), R.Result->GetArrayField(TEXT("issues")));
+					}
+					AllResults.Add(MakeShared<FJsonValueObject>(Entry));
+				}
+			}
+			else if (!R.bSuccess)
+			{
+				++TotalIssues;
+				TSharedPtr<FJsonObject> Entry = MakeShared<FJsonObject>();
+				Entry->SetStringField(TEXT("asset_path"), AssetPath);
+				Entry->SetStringField(TEXT("type"), TypeName);
+				Entry->SetNumberField(TEXT("issue_count"), 1);
+
+				TArray<TSharedPtr<FJsonValue>> ErrArr;
+				TSharedPtr<FJsonObject> ErrObj = MakeShared<FJsonObject>();
+				ErrObj->SetStringField(TEXT("severity"), TEXT("error"));
+				ErrObj->SetStringField(TEXT("message"), FString::Printf(TEXT("Validation failed: %s"), *R.ErrorMessage));
+				ErrArr.Add(MakeShared<FJsonValueObject>(ErrObj));
+				Entry->SetArrayField(TEXT("issues"), ErrArr);
+				AllResults.Add(MakeShared<FJsonValueObject>(Entry));
+			}
+		};
+
+		TArray<FString> SkippedUnknown;
+		for (const TSharedPtr<FJsonValue>& V : *AssetPathsArr)
+		{
+			FString PathStr;
+			if (!V.IsValid() || !V->TryGetString(PathStr) || PathStr.IsEmpty())
+			{
+				continue;
+			}
+
+			// Try to identify the asset class via AssetRegistry to pick the right validator.
+			FAssetData AD = AR.GetAssetByObjectPath(FSoftObjectPath(PathStr));
+			if (!AD.IsValid())
+			{
+				// Try treating PathStr as a package path (common for the paths returned from validators).
+				const FString PackagePath = PathStr.Contains(TEXT(".")) ? PathStr : (PathStr + TEXT(".") + FPaths::GetBaseFilename(PathStr));
+				AD = AR.GetAssetByObjectPath(FSoftObjectPath(PackagePath));
+			}
+			if (!AD.IsValid())
+			{
+				SkippedUnknown.Add(PathStr);
+				continue;
+			}
+
+			const FTopLevelAssetPath ClassPath = AD.AssetClassPath;
+
+			if (ClassPath == UBehaviorTree::StaticClass()->GetClassPathName())
+			{
+				DispatchOne(PathStr, TEXT("BehaviorTree"), TEXT("validate_behavior_tree"));
+			}
+#if WITH_STATETREE
+			else if (ClassPath == UStateTree::StaticClass()->GetClassPathName())
+			{
+				DispatchOne(PathStr, TEXT("StateTree"), TEXT("validate_state_tree"));
+			}
+#endif
+			else if (ClassPath == UEnvQuery::StaticClass()->GetClassPathName())
+			{
+				DispatchOne(PathStr, TEXT("EQS"), TEXT("validate_eqs_query"));
+			}
+#if WITH_SMARTOBJECTS
+			else
+			{
+				if (UClass* SOClass = FindFirstObject<UClass>(TEXT("SmartObjectDefinition"), EFindFirstObjectOptions::EnsureIfAmbiguous))
+				{
+					if (ClassPath == SOClass->GetClassPathName())
+					{
+						DispatchOne(PathStr, TEXT("SmartObject"), TEXT("validate_smart_object_definition"));
+						continue;
+					}
+				}
+				// Else: maybe an AIController Blueprint
+				if (ClassPath == UBlueprint::StaticClass()->GetClassPathName())
+				{
+					FAssetTagValueRef ParentTag = AD.TagsAndValues.FindTag(FName(TEXT("ParentClass")));
+					if (ParentTag.IsSet() && ParentTag.GetValue().Contains(TEXT("AIController")))
+					{
+						DispatchOne(PathStr, TEXT("AIController"), TEXT("validate_ai_controller"));
+						continue;
+					}
+				}
+				SkippedUnknown.Add(PathStr);
+			}
+#else
+			else if (ClassPath == UBlueprint::StaticClass()->GetClassPathName())
+			{
+				FAssetTagValueRef ParentTag = AD.TagsAndValues.FindTag(FName(TEXT("ParentClass")));
+				if (ParentTag.IsSet() && ParentTag.GetValue().Contains(TEXT("AIController")))
+				{
+					DispatchOne(PathStr, TEXT("AIController"), TEXT("validate_ai_controller"));
+				}
+				else
+				{
+					SkippedUnknown.Add(PathStr);
+				}
+			}
+			else
+			{
+				SkippedUnknown.Add(PathStr);
+			}
+#endif
+		}
+
+		Result->SetStringField(TEXT("message"), FString::Printf(TEXT("Scoped batch validation: %d assets checked, %d issues found"), TotalAssets, TotalIssues));
+		Result->SetNumberField(TEXT("total_assets"), TotalAssets);
+		Result->SetNumberField(TEXT("total_issues"), TotalIssues);
+		Result->SetBoolField(TEXT("all_valid"), TotalIssues == 0);
+		Result->SetArrayField(TEXT("results"), AllResults);
+		Result->SetBoolField(TEXT("scoped"), true);
+		Result->SetNumberField(TEXT("requested_count"), AssetPathsArr->Num());
+		if (SkippedUnknown.Num() > 0)
+		{
+			TArray<TSharedPtr<FJsonValue>> SkippedArr;
+			for (const FString& S : SkippedUnknown) SkippedArr.Add(MakeShared<FJsonValueString>(S));
+			Result->SetArrayField(TEXT("skipped_unknown_class"), SkippedArr);
+		}
+		return FMonolithActionResult::Success(Result);
+	}
 
 	// Helper: validate all assets of a type using a given action
 	auto ValidateAssets = [&](const FTopLevelAssetPath& ClassPath, const FString& TypeName, const FString& ActionName)
@@ -2467,6 +2700,13 @@ FMonolithActionResult FMonolithAIScaffoldActions::HandleScaffoldCompanionAI(cons
 		FMonolithActionResult R = Dispatch(TEXT("ai"), TEXT("build_behavior_tree_from_spec"), P);
 		if (!R.bSuccess) return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to create BT: %s"), *R.ErrorMessage));
 		CreatedAssets.Add(BTPath);
+
+		// Phase D1: belt-and-suspenders BB linkage (Issue #48)
+		TSharedPtr<FJsonObject> SetBBParams = MakeShared<FJsonObject>();
+		SetBBParams->SetStringField(TEXT("bt_path"), BTPath);
+		SetBBParams->SetStringField(TEXT("blackboard_path"), BBPath);
+		FMonolithActionResult LinkResult = Dispatch(TEXT("ai"), TEXT("set_bt_blackboard"), SetBBParams);
+		if (!LinkResult.bSuccess) return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to link BT to Blackboard: %s"), *LinkResult.ErrorMessage));
 	}
 
 	// 3. Create full AI character via dispatch
@@ -2635,6 +2875,13 @@ FMonolithActionResult FMonolithAIScaffoldActions::HandleScaffoldBossAI(const TSh
 		FMonolithActionResult R = Dispatch(TEXT("ai"), TEXT("build_behavior_tree_from_spec"), P);
 		if (!R.bSuccess) return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to create BT: %s"), *R.ErrorMessage));
 		CreatedAssets.Add(BTPath);
+
+		// Phase D1: belt-and-suspenders BB linkage (Issue #48)
+		TSharedPtr<FJsonObject> SetBBParams = MakeShared<FJsonObject>();
+		SetBBParams->SetStringField(TEXT("bt_path"), BTPath);
+		SetBBParams->SetStringField(TEXT("blackboard_path"), BBPath);
+		FMonolithActionResult LinkResult = Dispatch(TEXT("ai"), TEXT("set_bt_blackboard"), SetBBParams);
+		if (!LinkResult.bSuccess) return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to link BT to Blackboard: %s"), *LinkResult.ErrorMessage));
 	}
 
 	// 3. AI Controller
@@ -2795,6 +3042,13 @@ FMonolithActionResult FMonolithAIScaffoldActions::HandleScaffoldAmbientNPC(const
 		FMonolithActionResult R = Dispatch(TEXT("ai"), TEXT("build_behavior_tree_from_spec"), P);
 		if (!R.bSuccess) return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to create BT: %s"), *R.ErrorMessage));
 		CreatedAssets.Add(BTPath);
+
+		// Phase D1: belt-and-suspenders BB linkage (Issue #48)
+		TSharedPtr<FJsonObject> SetBBParams = MakeShared<FJsonObject>();
+		SetBBParams->SetStringField(TEXT("bt_path"), BTPath);
+		SetBBParams->SetStringField(TEXT("blackboard_path"), BBPath);
+		FMonolithActionResult LinkResult = Dispatch(TEXT("ai"), TEXT("set_bt_blackboard"), SetBBParams);
+		if (!LinkResult.bSuccess) return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to link BT to Blackboard: %s"), *LinkResult.ErrorMessage));
 	}
 
 	// 3. Controller
@@ -2956,6 +3210,13 @@ FMonolithActionResult FMonolithAIScaffoldActions::HandleScaffoldHorrorStalker(co
 		FMonolithActionResult R = Dispatch(TEXT("ai"), TEXT("build_behavior_tree_from_spec"), P);
 		if (!R.bSuccess) return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to create BT: %s"), *R.ErrorMessage));
 		CreatedAssets.Add(BTPath);
+
+		// Phase D1: belt-and-suspenders BB linkage (Issue #48)
+		TSharedPtr<FJsonObject> SetBBParams = MakeShared<FJsonObject>();
+		SetBBParams->SetStringField(TEXT("bt_path"), BTPath);
+		SetBBParams->SetStringField(TEXT("blackboard_path"), BBPath);
+		FMonolithActionResult LinkResult = Dispatch(TEXT("ai"), TEXT("set_bt_blackboard"), SetBBParams);
+		if (!LinkResult.bSuccess) return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to link BT to Blackboard: %s"), *LinkResult.ErrorMessage));
 	}
 
 	// 3. Controller
@@ -3085,6 +3346,13 @@ FMonolithActionResult FMonolithAIScaffoldActions::HandleScaffoldHorrorAmbush(con
 		FMonolithActionResult R = Dispatch(TEXT("ai"), TEXT("build_behavior_tree_from_spec"), P);
 		if (!R.bSuccess) return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to create BT: %s"), *R.ErrorMessage));
 		CreatedAssets.Add(BTPath);
+
+		// Phase D1: belt-and-suspenders BB linkage (Issue #48)
+		TSharedPtr<FJsonObject> SetBBParams = MakeShared<FJsonObject>();
+		SetBBParams->SetStringField(TEXT("bt_path"), BTPath);
+		SetBBParams->SetStringField(TEXT("blackboard_path"), BBPath);
+		FMonolithActionResult LinkResult = Dispatch(TEXT("ai"), TEXT("set_bt_blackboard"), SetBBParams);
+		if (!LinkResult.bSuccess) return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to link BT to Blackboard: %s"), *LinkResult.ErrorMessage));
 	}
 
 	// 3. Controller
@@ -3198,6 +3466,13 @@ FMonolithActionResult FMonolithAIScaffoldActions::HandleScaffoldHorrorPresence(c
 		FMonolithActionResult R = Dispatch(TEXT("ai"), TEXT("build_behavior_tree_from_spec"), P);
 		if (!R.bSuccess) return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to create BT: %s"), *R.ErrorMessage));
 		CreatedAssets.Add(BTPath);
+
+		// Phase D1: belt-and-suspenders BB linkage (Issue #48)
+		TSharedPtr<FJsonObject> SetBBParams = MakeShared<FJsonObject>();
+		SetBBParams->SetStringField(TEXT("bt_path"), BTPath);
+		SetBBParams->SetStringField(TEXT("blackboard_path"), BBPath);
+		FMonolithActionResult LinkResult = Dispatch(TEXT("ai"), TEXT("set_bt_blackboard"), SetBBParams);
+		if (!LinkResult.bSuccess) return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to link BT to Blackboard: %s"), *LinkResult.ErrorMessage));
 	}
 
 	// 3. Controller (no perception — invisible entity)
@@ -3307,6 +3582,13 @@ FMonolithActionResult FMonolithAIScaffoldActions::HandleScaffoldHorrorMimic(cons
 		FMonolithActionResult R = Dispatch(TEXT("ai"), TEXT("build_behavior_tree_from_spec"), P);
 		if (!R.bSuccess) return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to create BT: %s"), *R.ErrorMessage));
 		CreatedAssets.Add(BTPath);
+
+		// Phase D1: belt-and-suspenders BB linkage (Issue #48)
+		TSharedPtr<FJsonObject> SetBBParams = MakeShared<FJsonObject>();
+		SetBBParams->SetStringField(TEXT("bt_path"), BTPath);
+		SetBBParams->SetStringField(TEXT("blackboard_path"), BBPath);
+		FMonolithActionResult LinkResult = Dispatch(TEXT("ai"), TEXT("set_bt_blackboard"), SetBBParams);
+		if (!LinkResult.bSuccess) return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to link BT to Blackboard: %s"), *LinkResult.ErrorMessage));
 	}
 
 	// 3. Controller
@@ -3443,6 +3725,13 @@ FMonolithActionResult FMonolithAIScaffoldActions::HandleScaffoldStealthGameAI(co
 		FMonolithActionResult R = Dispatch(TEXT("ai"), TEXT("build_behavior_tree_from_spec"), P);
 		if (!R.bSuccess) return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to create BT: %s"), *R.ErrorMessage));
 		CreatedAssets.Add(BTPath);
+
+		// Phase D1: belt-and-suspenders BB linkage (Issue #48)
+		TSharedPtr<FJsonObject> SetBBParams = MakeShared<FJsonObject>();
+		SetBBParams->SetStringField(TEXT("bt_path"), BTPath);
+		SetBBParams->SetStringField(TEXT("blackboard_path"), BBPath);
+		FMonolithActionResult LinkResult = Dispatch(TEXT("ai"), TEXT("set_bt_blackboard"), SetBBParams);
+		if (!LinkResult.bSuccess) return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to link BT to Blackboard: %s"), *LinkResult.ErrorMessage));
 	}
 
 	// 3. Controller
@@ -3552,6 +3841,13 @@ FMonolithActionResult FMonolithAIScaffoldActions::HandleScaffoldTurretAI(const T
 		FMonolithActionResult R = Dispatch(TEXT("ai"), TEXT("build_behavior_tree_from_spec"), P);
 		if (!R.bSuccess) return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to create BT: %s"), *R.ErrorMessage));
 		CreatedAssets.Add(BTPath);
+
+		// Phase D1: belt-and-suspenders BB linkage (Issue #48)
+		TSharedPtr<FJsonObject> SetBBParams = MakeShared<FJsonObject>();
+		SetBBParams->SetStringField(TEXT("bt_path"), BTPath);
+		SetBBParams->SetStringField(TEXT("blackboard_path"), BBPath);
+		FMonolithActionResult LinkResult = Dispatch(TEXT("ai"), TEXT("set_bt_blackboard"), SetBBParams);
+		if (!LinkResult.bSuccess) return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to link BT to Blackboard: %s"), *LinkResult.ErrorMessage));
 	}
 
 	// 3. Controller
@@ -3666,6 +3962,13 @@ FMonolithActionResult FMonolithAIScaffoldActions::HandleScaffoldGroupCoordinator
 		FMonolithActionResult R = Dispatch(TEXT("ai"), TEXT("build_behavior_tree_from_spec"), P);
 		if (!R.bSuccess) return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to create BT: %s"), *R.ErrorMessage));
 		CreatedAssets.Add(BTPath);
+
+		// Phase D1: belt-and-suspenders BB linkage (Issue #48)
+		TSharedPtr<FJsonObject> SetBBParams = MakeShared<FJsonObject>();
+		SetBBParams->SetStringField(TEXT("bt_path"), BTPath);
+		SetBBParams->SetStringField(TEXT("blackboard_path"), BBPath);
+		FMonolithActionResult LinkResult = Dispatch(TEXT("ai"), TEXT("set_bt_blackboard"), SetBBParams);
+		if (!LinkResult.bSuccess) return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to link BT to Blackboard: %s"), *LinkResult.ErrorMessage));
 	}
 
 	// 3. Controller
@@ -3799,6 +4102,13 @@ FMonolithActionResult FMonolithAIScaffoldActions::HandleScaffoldFlyingAI(const T
 		FMonolithActionResult R = Dispatch(TEXT("ai"), TEXT("build_behavior_tree_from_spec"), P);
 		if (!R.bSuccess) return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to create BT: %s"), *R.ErrorMessage));
 		CreatedAssets.Add(BTPath);
+
+		// Phase D1: belt-and-suspenders BB linkage (Issue #48)
+		TSharedPtr<FJsonObject> SetBBParams = MakeShared<FJsonObject>();
+		SetBBParams->SetStringField(TEXT("bt_path"), BTPath);
+		SetBBParams->SetStringField(TEXT("blackboard_path"), BBPath);
+		FMonolithActionResult LinkResult = Dispatch(TEXT("ai"), TEXT("set_bt_blackboard"), SetBBParams);
+		if (!LinkResult.bSuccess) return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to link BT to Blackboard: %s"), *LinkResult.ErrorMessage));
 	}
 
 	// 3. Controller

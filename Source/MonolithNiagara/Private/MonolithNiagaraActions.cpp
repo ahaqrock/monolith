@@ -2,6 +2,7 @@
 #include "MonolithNiagaraLayoutActions.h"
 #include "MonolithAssetUtils.h"
 #include "MonolithJsonUtils.h"
+#include "MonolithPackagePathValidator.h"
 #include "MonolithParamSchema.h"
 
 #include "NiagaraSystem.h"
@@ -15,12 +16,20 @@
 #include "NiagaraNodeFunctionCall.h"
 #include "NiagaraNodeCustomHlsl.h"
 #include "NiagaraNodeInput.h"
+#include "NiagaraNodeWithDynamicPins.h"
 #include "NiagaraDataInterface.h"
+// Tranche 2 (#64): per-system DI enumeration. Verified UE 5.7 (offline source index):
+// FNiagaraDataInterfaceUtilities::ForEachDataInterface(const UNiagaraSystem*, TFunction<bool(const FDataInterfaceUsageContext&)>)
+// — asset-time overload at NiagaraDataInterfaceUtilities.h:43 (NOT the FNiagaraSystemInstance* runtime overloads at :37/:40).
+#include "NiagaraDataInterfaceUtilities.h"
 #include "NiagaraDataInterfaceCurve.h"
 #include "NiagaraDataInterfaceColorCurve.h"
 #include "NiagaraDataInterfaceVector2DCurve.h"
 #include "NiagaraDataInterfaceVectorCurve.h"
 #include "NiagaraDataInterfaceVector4Curve.h"
+#include "NiagaraDataInterfaceGrid2DCollection.h"
+#include "NiagaraDataInterfaceGrid3DCollection.h"
+#include "NiagaraDataInterfaceNeighborGrid3D.h"
 #include "Curves/RichCurve.h"
 #include "NiagaraConstants.h"
 #include "NiagaraTypes.h"
@@ -34,6 +43,7 @@
 #include "NiagaraDecalRendererProperties.h"
 #include "NiagaraVolumeRendererProperties.h"
 #include "NiagaraEditorModule.h"
+#include "NiagaraScriptFactoryNew.h"
 #include "NiagaraSystemFactoryNew.h"
 #include "NiagaraCommon.h"
 #include "EdGraphSchema_Niagara.h"
@@ -52,7 +62,9 @@
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "AssetToolsModule.h"
 #include "IAssetTools.h"
+#include "Materials/Material.h"
 #include "Materials/MaterialInterface.h"
+#include "Materials/MaterialExpressionDynamicParameter.h"
 #include "Editor.h"
 #include "Misc/PackageName.h"
 #include "UObject/SavePackage.h"
@@ -65,6 +77,29 @@
 
 DEFINE_LOG_CATEGORY_STATIC(LogMonolithNiagara, Log, All);
 
+#if WITH_NIAGARA_WIZARD_PRIVATE
+// Engine-PRIVATE NiagaraEditor node headers — resolvable only when WITH_NIAGARA_WIZARD_PRIVATE=1
+// widens PrivateIncludePaths into NiagaraEditor/Private (see MonolithNiagara.Build.cs). The
+// ParameterMap bridge below instantiates FGraphNodeCreator<> on these concrete types, which needs
+// the complete definition -- a forward declaration is insufficient.
+#include "NiagaraNodeParameterMapGet.h"
+#include "NiagaraNodeParameterMapSet.h"
+
+// Forward-declarations for engine-PRIVATE NiagaraEditor symbols. These are defined only in
+// NiagaraEditor/Private/Widgets/DataChannel/NiagaraDataChannelWizard.cpp — there is NO public
+// header. We reach the definitions by widening PrivateIncludePaths into NiagaraEditor/Private
+// (see MonolithNiagara.Build.cs, gated on WITH_NIAGARA_WIZARD_PRIVATE) and forward-declaring the
+// NIAGARAEDITOR_API-exported signatures here. BREADCRUMB: if a future engine bump moves/renames
+// these symbols, the ParameterMap bridge in CreateScriptFromHLSL is the only consumer; flip
+// WITH_NIAGARA_WIZARD_PRIVATE off (release builds already do via MONOLITH_RELEASE_BUILD) to fall
+// back to the strict typed-pin path.
+namespace UE::Niagara::Wizard::Utilities
+{
+	NIAGARAEDITOR_API UEdGraphPin* AddReadParameterPin(const FNiagaraTypeDefinition& Type, const FName& Name, UNiagaraNodeParameterMapGet* MapGetNode);
+	NIAGARAEDITOR_API UEdGraphPin* AddWriteParameterPin(const FNiagaraTypeDefinition& Type, const FName& Name, UNiagaraNodeParameterMapSet* MapSetNode);
+}
+#endif // WITH_NIAGARA_WIZARD_PRIVATE
+
 // ============================================================================
 // Workarounds for non-exported NiagaraEditor functions
 // These functions exist in NiagaraStackGraphUtilities but lack NIAGARAEDITOR_API
@@ -72,6 +107,150 @@ DEFINE_LOG_CATEGORY_STATIC(LogMonolithNiagara, Log, All);
 
 namespace MonolithNiagaraHelpers
 {
+	UEdGraphPin* GetParameterMapPin(UNiagaraNode& Node, EEdGraphPinDirection Direction);
+
+	UClass* ResolveNiagaraDataInterfaceClass(const FString& DIClassName, FString* OutDiagnostic = nullptr)
+	{
+		if (OutDiagnostic) OutDiagnostic->Reset();
+		if (DIClassName.IsEmpty())
+		{
+			if (OutDiagnostic) *OutDiagnostic = TEXT("Empty DI class name");
+			return nullptr;
+		}
+
+		UClass* DIUClass = nullptr;
+		FString Stripped = DIClassName;
+		if (Stripped.StartsWith(TEXT("U")) && Stripped.Len() > 1 && FChar::IsUpper(Stripped[1]))
+		{
+			Stripped = Stripped.Mid(1);
+		}
+
+		TArray<FString> ExactCandidates;
+		if (!Stripped.StartsWith(TEXT("NiagaraDataInterface")))
+		{
+			ExactCandidates.Add(TEXT("NiagaraDataInterface") + Stripped);
+		}
+		ExactCandidates.AddUnique(Stripped);
+
+		for (const FString& Candidate : ExactCandidates)
+		{
+			UClass* Found = FindFirstObject<UClass>(*Candidate, EFindFirstObjectOptions::NativeFirst);
+			if (Found && Found->IsChildOf<UNiagaraDataInterface>())
+			{
+				DIUClass = Found;
+				break;
+			}
+		}
+
+		if (!DIUClass)
+		{
+			const FString LowerStripped = Stripped.ToLower();
+			TArray<UClass*> DerivedClasses;
+			GetDerivedClasses(UNiagaraDataInterface::StaticClass(), DerivedClasses, true);
+
+			UClass* BestMatch = nullptr;
+			for (UClass* DI : DerivedClasses)
+			{
+				if (!DI || DI->HasAnyClassFlags(CLASS_Abstract))
+				{
+					continue;
+				}
+
+				const FString ClassName = DI->GetName();
+				const FString LowerClass = ClassName.ToLower();
+				if (LowerClass == LowerStripped)
+				{
+					BestMatch = DI;
+					break;
+				}
+
+				if (LowerClass.EndsWith(LowerStripped))
+				{
+					if (!BestMatch || ClassName.Len() < BestMatch->GetName().Len())
+					{
+						BestMatch = DI;
+					}
+				}
+			}
+			DIUClass = BestMatch;
+		}
+
+		if (!DIUClass && OutDiagnostic)
+		{
+			*OutDiagnostic = FString::Printf(
+				TEXT("DI class not found (must be a UNiagaraDataInterface subclass). Tried exact: [%s], then fuzzy suffix scan. Input was: '%s'"),
+				*FString::Join(ExactCandidates, TEXT(", ")), *DIClassName);
+		}
+
+		return DIUClass;
+	}
+
+	UNiagaraNodeOutput* ResetGraphForOutputLocal(UNiagaraGraph& NiagaraGraph, ENiagaraScriptUsage ScriptUsage,
+		FGuid ScriptUsageId, const FGuid& PreferredOutputNodeGuid = FGuid(), const FGuid& PreferredInputNodeGuid = FGuid())
+	{
+		NiagaraGraph.Modify();
+		UNiagaraNodeOutput* OutputNode = nullptr;
+		for (UEdGraphNode* GraphNode : NiagaraGraph.Nodes)
+		{
+			UNiagaraNodeOutput* Candidate = Cast<UNiagaraNodeOutput>(GraphNode);
+			if (!Candidate) continue;
+			if (Candidate->GetUsage() != ScriptUsage) continue;
+			if (Candidate->GetUsageId() != ScriptUsageId) continue;
+			OutputNode = Candidate;
+			break;
+		}
+		UEdGraphPin* OutputNodeInputPin = OutputNode != nullptr ? GetParameterMapPin(*OutputNode, EGPD_Input) : nullptr;
+		if (OutputNode != nullptr && OutputNodeInputPin == nullptr)
+		{
+			NiagaraGraph.RemoveNode(OutputNode);
+			OutputNode = nullptr;
+		}
+
+		if (OutputNode == nullptr)
+		{
+			FGraphNodeCreator<UNiagaraNodeOutput> OutputNodeCreator(NiagaraGraph);
+			OutputNode = OutputNodeCreator.CreateNode();
+			OutputNode->SetUsage(ScriptUsage);
+			OutputNode->SetUsageId(ScriptUsageId);
+			OutputNode->Outputs.Add(FNiagaraVariable(FNiagaraTypeDefinition::GetParameterMapDef(), TEXT("Out")));
+			OutputNodeCreator.Finalize();
+
+			if (PreferredOutputNodeGuid.IsValid())
+			{
+				OutputNode->NodeGuid = PreferredOutputNodeGuid;
+			}
+
+			OutputNodeInputPin = GetParameterMapPin(*OutputNode, EGPD_Input);
+		}
+		else
+		{
+			OutputNode->Modify();
+		}
+
+		FGraphNodeCreator<UNiagaraNodeInput> InputNodeCreator(NiagaraGraph);
+		UNiagaraNodeInput* InputNode = InputNodeCreator.CreateNode();
+		InputNode->Input = FNiagaraVariable(FNiagaraTypeDefinition::GetParameterMapDef(), TEXT("InputMap"));
+		InputNode->Usage = ENiagaraInputNodeUsage::Parameter;
+		InputNodeCreator.Finalize();
+
+		if (PreferredInputNodeGuid.IsValid())
+		{
+			InputNode->NodeGuid = PreferredInputNodeGuid;
+		}
+
+		UEdGraphPin* InputNodeOutputPin = GetParameterMapPin(*InputNode, EGPD_Output);
+		if (OutputNodeInputPin)
+		{
+			OutputNodeInputPin->BreakAllPinLinks();
+			if (InputNodeOutputPin)
+			{
+				OutputNodeInputPin->MakeLinkTo(InputNodeOutputPin);
+			}
+		}
+
+		return OutputNode;
+	}
+
 	// Helper: find the ParameterMap pin on a node (matches engine's GetParameterMapPin logic)
 	UEdGraphPin* GetParameterMapPin(UNiagaraNode& Node, EEdGraphPinDirection Direction)
 	{
@@ -442,6 +621,160 @@ namespace MonolithNiagaraHelpers
 		return false;
 	}
 
+	// Apply Grid2D/Grid3D/NeighborGrid3D configuration from JSON
+	bool ApplyGridConfig(UNiagaraDataInterface* DI, const TSharedPtr<FJsonObject>& Config)
+	{
+		if (!DI || !Config.IsValid()) return false;
+
+		if (UNiagaraDataInterfaceGrid2DCollection* Grid2D = Cast<UNiagaraDataInterfaceGrid2DCollection>(DI))
+		{
+			if (Config->HasField(TEXT("num_cells_x")))
+			{
+				Grid2D->NumCellsX = static_cast<int32>(Config->GetNumberField(TEXT("num_cells_x")));
+			}
+			if (Config->HasField(TEXT("num_cells_y")))
+			{
+				Grid2D->NumCellsY = static_cast<int32>(Config->GetNumberField(TEXT("num_cells_y")));
+			}
+			if (Config->HasField(TEXT("num_cells_max_axis")))
+			{
+				Grid2D->NumCellsMaxAxis = static_cast<int32>(Config->GetNumberField(TEXT("num_cells_max_axis")));
+			}
+			if (Config->HasField(TEXT("num_attributes")))
+			{
+				Grid2D->NumAttributes = static_cast<int32>(Config->GetNumberField(TEXT("num_attributes")));
+			}
+			if (Config->HasField(TEXT("world_bbox_size")))
+			{
+				TSharedPtr<FJsonObject> BBox = Config->GetObjectField(TEXT("world_bbox_size"));
+				if (BBox.IsValid() && BBox->HasField(TEXT("x")) && BBox->HasField(TEXT("y")))
+				{
+					Grid2D->WorldBBoxSize.X = static_cast<float>(BBox->GetNumberField(TEXT("x")));
+					Grid2D->WorldBBoxSize.Y = static_cast<float>(BBox->GetNumberField(TEXT("y")));
+				}
+			}
+			if (Config->HasField(TEXT("set_grid_from_max_axis")))
+			{
+				Grid2D->SetGridFromMaxAxis = Config->GetBoolField(TEXT("set_grid_from_max_axis"));
+			}
+			if (Config->HasField(TEXT("clear_before_non_iteration_stage")))
+			{
+				Grid2D->ClearBeforeNonIterationStage = Config->GetBoolField(TEXT("clear_before_non_iteration_stage"));
+			}
+			return true;
+		}
+		else if (UNiagaraDataInterfaceGrid3DCollection* Grid3D = Cast<UNiagaraDataInterfaceGrid3DCollection>(DI))
+		{
+			// Grid3D uses FIntVector NumCells instead of separate X/Y/Z properties
+			if (Config->HasField(TEXT("num_cells_x")) || Config->HasField(TEXT("num_cells_y")) || Config->HasField(TEXT("num_cells_z")))
+			{
+				int32 X = Config->HasField(TEXT("num_cells_x")) ? static_cast<int32>(Config->GetNumberField(TEXT("num_cells_x"))) : Grid3D->NumCells.X;
+				int32 Y = Config->HasField(TEXT("num_cells_y")) ? static_cast<int32>(Config->GetNumberField(TEXT("num_cells_y"))) : Grid3D->NumCells.Y;
+				int32 Z = Config->HasField(TEXT("num_cells_z")) ? static_cast<int32>(Config->GetNumberField(TEXT("num_cells_z"))) : Grid3D->NumCells.Z;
+				Grid3D->NumCells = FIntVector(X, Y, Z);
+			}
+			if (Config->HasField(TEXT("num_cells_max_axis")))
+			{
+				Grid3D->NumCellsMaxAxis = static_cast<int32>(Config->GetNumberField(TEXT("num_cells_max_axis")));
+			}
+			if (Config->HasField(TEXT("num_attributes")))
+			{
+				Grid3D->NumAttributes = static_cast<int32>(Config->GetNumberField(TEXT("num_attributes")));
+			}
+			if (Config->HasField(TEXT("cell_size")))
+			{
+				Grid3D->CellSize = static_cast<float>(Config->GetNumberField(TEXT("cell_size")));
+			}
+			if (Config->HasField(TEXT("world_bbox_size")))
+			{
+				TSharedPtr<FJsonObject> BBox = Config->GetObjectField(TEXT("world_bbox_size"));
+				if (BBox.IsValid() && BBox->HasField(TEXT("x")) && BBox->HasField(TEXT("y")) && BBox->HasField(TEXT("z")))
+				{
+					Grid3D->WorldBBoxSize.X = static_cast<float>(BBox->GetNumberField(TEXT("x")));
+					Grid3D->WorldBBoxSize.Y = static_cast<float>(BBox->GetNumberField(TEXT("y")));
+					Grid3D->WorldBBoxSize.Z = static_cast<float>(BBox->GetNumberField(TEXT("z")));
+				}
+			}
+			if (Config->HasField(TEXT("set_resolution_method")))
+			{
+				FString Method = Config->GetStringField(TEXT("set_resolution_method"));
+				if (Method.Equals(TEXT("Independent"), ESearchCase::IgnoreCase))
+				{
+					Grid3D->SetResolutionMethod = ESetResolutionMethod::Independent;
+				}
+				else if (Method.Equals(TEXT("MaxAxis"), ESearchCase::IgnoreCase))
+				{
+					Grid3D->SetResolutionMethod = ESetResolutionMethod::MaxAxis;
+				}
+				else if (Method.Equals(TEXT("CellSize"), ESearchCase::IgnoreCase))
+				{
+					Grid3D->SetResolutionMethod = ESetResolutionMethod::CellSize;
+				}
+			}
+			if (Config->HasField(TEXT("clear_before_non_iteration_stage")))
+			{
+				Grid3D->ClearBeforeNonIterationStage = Config->GetBoolField(TEXT("clear_before_non_iteration_stage"));
+			}
+			return true;
+		}
+		else if (UNiagaraDataInterfaceNeighborGrid3D* NeighborGrid = Cast<UNiagaraDataInterfaceNeighborGrid3D>(DI))
+		{
+			// NeighborGrid3D inherits from Grid3D, so it also uses FIntVector NumCells
+			if (Config->HasField(TEXT("num_cells_x")) || Config->HasField(TEXT("num_cells_y")) || Config->HasField(TEXT("num_cells_z")))
+			{
+				int32 X = Config->HasField(TEXT("num_cells_x")) ? static_cast<int32>(Config->GetNumberField(TEXT("num_cells_x"))) : NeighborGrid->NumCells.X;
+				int32 Y = Config->HasField(TEXT("num_cells_y")) ? static_cast<int32>(Config->GetNumberField(TEXT("num_cells_y"))) : NeighborGrid->NumCells.Y;
+				int32 Z = Config->HasField(TEXT("num_cells_z")) ? static_cast<int32>(Config->GetNumberField(TEXT("num_cells_z"))) : NeighborGrid->NumCells.Z;
+				NeighborGrid->NumCells = FIntVector(X, Y, Z);
+			}
+			if (Config->HasField(TEXT("num_cells_max_axis")))
+			{
+				NeighborGrid->NumCellsMaxAxis = static_cast<int32>(Config->GetNumberField(TEXT("num_cells_max_axis")));
+			}
+			if (Config->HasField(TEXT("max_neighbors_per_cell")))
+			{
+				NeighborGrid->MaxNeighborsPerCell = static_cast<uint32>(Config->GetNumberField(TEXT("max_neighbors_per_cell")));
+			}
+			if (Config->HasField(TEXT("cell_size")))
+			{
+				NeighborGrid->CellSize = static_cast<float>(Config->GetNumberField(TEXT("cell_size")));
+			}
+			if (Config->HasField(TEXT("world_bbox_size")))
+			{
+				TSharedPtr<FJsonObject> BBox = Config->GetObjectField(TEXT("world_bbox_size"));
+				if (BBox.IsValid() && BBox->HasField(TEXT("x")) && BBox->HasField(TEXT("y")) && BBox->HasField(TEXT("z")))
+				{
+					NeighborGrid->WorldBBoxSize.X = static_cast<float>(BBox->GetNumberField(TEXT("x")));
+					NeighborGrid->WorldBBoxSize.Y = static_cast<float>(BBox->GetNumberField(TEXT("y")));
+					NeighborGrid->WorldBBoxSize.Z = static_cast<float>(BBox->GetNumberField(TEXT("z")));
+				}
+			}
+			if (Config->HasField(TEXT("set_resolution_method")))
+			{
+				FString Method = Config->GetStringField(TEXT("set_resolution_method"));
+				if (Method.Equals(TEXT("Independent"), ESearchCase::IgnoreCase))
+				{
+					NeighborGrid->SetResolutionMethod = ESetResolutionMethod::Independent;
+				}
+				else if (Method.Equals(TEXT("MaxAxis"), ESearchCase::IgnoreCase))
+				{
+					NeighborGrid->SetResolutionMethod = ESetResolutionMethod::MaxAxis;
+				}
+				else if (Method.Equals(TEXT("CellSize"), ESearchCase::IgnoreCase))
+				{
+					NeighborGrid->SetResolutionMethod = ESetResolutionMethod::CellSize;
+				}
+			}
+			if (Config->HasField(TEXT("clear_before_non_iteration_stage")))
+			{
+				NeighborGrid->ClearBeforeNonIterationStage = Config->GetBoolField(TEXT("clear_before_non_iteration_stage"));
+			}
+			return true;
+		}
+
+		return false;
+	}
+
 	// ========================================================================
 	// Phase 2: Shared helpers for dynamic inputs (Phase 3) and move_module (Phase 4)
 	// ========================================================================
@@ -681,7 +1014,7 @@ namespace MonolithNiagaraHelpers
 } // namespace MonolithNiagaraHelpers
 
 // Helper: wrap a string result in a FJsonObject for FMonolithActionResult::Success
-static FMonolithActionResult SuccessStr(const FString& Msg)
+static FMonolithActionResult NA_SuccessStr(const FString& Msg)
 {
 	TSharedPtr<FJsonObject> R = MakeShared<FJsonObject>();
 	R->SetStringField(TEXT("result"), Msg);
@@ -689,17 +1022,606 @@ static FMonolithActionResult SuccessStr(const FString& Msg)
 }
 
 // Helper: wrap a pre-built JSON object for Success
-static FMonolithActionResult SuccessObj(const TSharedRef<FJsonObject>& Obj)
+static FMonolithActionResult NA_SuccessObj(const TSharedRef<FJsonObject>& Obj)
 {
 	return FMonolithActionResult::Success(Obj);
 }
 
 // Helper: normalize asset path parameter — accepts "asset_path" (preferred) with "system_path" fallback
-static FString GetAssetPath(const TSharedPtr<FJsonObject>& Params)
+static FString NA_GetAssetPath(const TSharedPtr<FJsonObject>& Params)
 {
 	FString Path = Params->GetStringField(TEXT("asset_path"));
 	if (Path.IsEmpty()) Path = Params->GetStringField(TEXT("system_path"));
 	return Path;
+}
+
+namespace
+{
+	enum class EMonolithSemanticDetailLevel
+	{
+		Compact,
+		Full
+	};
+
+	static bool TryParseSemanticDetailLevel(
+		const TSharedPtr<FJsonObject>& Params,
+		EMonolithSemanticDetailLevel& OutDetailLevel,
+		FString& OutError)
+	{
+		const FString DetailLevel = Params->HasField(TEXT("detail_level"))
+			? Params->GetStringField(TEXT("detail_level")).ToLower()
+			: TEXT("compact");
+
+		if (DetailLevel.IsEmpty() || DetailLevel == TEXT("compact"))
+		{
+			OutDetailLevel = EMonolithSemanticDetailLevel::Compact;
+			return true;
+		}
+
+		if (DetailLevel == TEXT("full"))
+		{
+			OutDetailLevel = EMonolithSemanticDetailLevel::Full;
+			return true;
+		}
+
+		OutError = FString::Printf(TEXT("Invalid detail_level '%s'. Valid values: compact, full"), *DetailLevel);
+		return false;
+	}
+
+	struct FMonolithNiagaraStageModule
+	{
+		FString StageName;
+		FString ModuleName;
+		FString ModuleGuid;
+	};
+
+	struct FMonolithNiagaraEventGeneratorInfo
+	{
+		FString EventName;
+		FString ModuleName;
+		FString ModuleGuid;
+		FString StageName;
+	};
+
+	struct FMonolithNiagaraTopologyEdge
+	{
+		FString SourceEmitterId;
+		FString SourceEmitterName;
+		FString TargetEmitterId;
+		FString TargetEmitterName;
+		FString EventName;
+		FString ExecutionMode;
+		int32 SpawnNumber = 0;
+		int32 MaxEventsPerFrame = 0;
+		bool bRandomSpawnNumber = false;
+		int32 MinSpawnNumber = 0;
+		bool bUpdateAttributeInitialValues = false;
+		FString UsageId;
+		bool bSourceEmitterResolved = false;
+	};
+
+	struct FMonolithNiagaraEmitterSemantic
+	{
+		FString Name;
+		FString Guid;
+		int32 Index = INDEX_NONE;
+		bool bEnabled = false;
+		bool bLocalSpace = false;
+		bool bDeterminism = false;
+		bool bRequiresPersistentIDs = false;
+		FString CalculateBoundsMode;
+		bool bHasSpriteRenderer = false;
+		bool bHasRibbonRenderer = false;
+		bool bHasMeshRenderer = false;
+		bool bHasLocalSpawnLocationModule = false;
+		bool bHasAnyLocationModule = false;
+		FString SpawnLocationMode;
+		FString RoleHint;
+		TArray<FMonolithNiagaraStageModule> LocationModules;
+		TArray<FMonolithNiagaraEventGeneratorInfo> EventGenerators;
+		TArray<FMonolithNiagaraTopologyEdge> IncomingEvents;
+		TArray<FMonolithNiagaraTopologyEdge> OutgoingLinks;
+		TArray<FString> SemanticNotes;
+	};
+
+	static void AddUniqueString(TArray<FString>& Values, const FString& Value)
+	{
+		if (!Value.IsEmpty() && !Values.Contains(Value))
+		{
+			Values.Add(Value);
+		}
+	}
+
+	static FString BoundsModeToString(const ENiagaraEmitterCalculateBoundMode Mode)
+	{
+		switch (Mode)
+		{
+		case ENiagaraEmitterCalculateBoundMode::Dynamic: return TEXT("Dynamic");
+		case ENiagaraEmitterCalculateBoundMode::Fixed: return TEXT("Fixed");
+		case ENiagaraEmitterCalculateBoundMode::Programmable: return TEXT("Programmable");
+		default: return TEXT("Unknown");
+		}
+	}
+
+	static FString ExecutionModeToString(const EScriptExecutionMode Mode)
+	{
+		switch (Mode)
+		{
+		case EScriptExecutionMode::EveryParticle: return TEXT("EveryParticle");
+		case EScriptExecutionMode::SpawnedParticles: return TEXT("SpawnedParticles");
+		case EScriptExecutionMode::SingleParticle: return TEXT("SingleParticle");
+		default: return TEXT("Unknown");
+		}
+	}
+
+	static FString CanonicalizeEventName(const FString& EventName)
+	{
+		const FString Lower = EventName.ToLower();
+		if (Lower.Contains(TEXT("death"))) return TEXT("DeathEvent");
+		if (Lower.Contains(TEXT("location"))) return TEXT("LocationEvent");
+		if (Lower.Contains(TEXT("collision"))) return TEXT("CollisionEvent");
+		return EventName;
+	}
+
+	static bool TryGetGeneratedEventName(const FString& ModuleName, FString& OutEventName)
+	{
+		const FString Lower = ModuleName.ToLower();
+		if (Lower.Contains(TEXT("generatedeathevent")))
+		{
+			OutEventName = TEXT("DeathEvent");
+			return true;
+		}
+		if (Lower.Contains(TEXT("generatelocationevent")))
+		{
+			OutEventName = TEXT("LocationEvent");
+			return true;
+		}
+		if (Lower.Contains(TEXT("generatecollisionevent")))
+		{
+			OutEventName = TEXT("CollisionEvent");
+			return true;
+		}
+		return false;
+	}
+
+	static bool IsLocalSpawnLocationModule(const FString& ModuleName)
+	{
+		const FString Lower = ModuleName.ToLower();
+		if (!Lower.Contains(TEXT("location")))
+		{
+			return false;
+		}
+		if (Lower.Contains(TEXT("event")))
+		{
+			return false;
+		}
+		return true;
+	}
+
+	static bool NameSuggestsBurst(const FString& LowerName)
+	{
+		return LowerName.Contains(TEXT("burst"))
+			|| LowerName.Contains(TEXT("explosion"))
+			|| LowerName.Contains(TEXT("explode"))
+			|| LowerName.Contains(TEXT("impact"));
+	}
+
+	static bool NameSuggestsTrail(const FString& LowerName)
+	{
+		return LowerName.Contains(TEXT("trail")) || LowerName.Contains(TEXT("ribbon"));
+	}
+
+	static bool NameSuggestsShell(const FString& LowerName)
+	{
+		return LowerName.Contains(TEXT("shell"))
+			|| LowerName.Contains(TEXT("leader"))
+			|| LowerName.Contains(TEXT("rocket"))
+			|| LowerName.Contains(TEXT("projectile"));
+	}
+
+	// Emitter-stage usages only; system-stage branch dropped as dead code (no caller passes
+	// SystemSpawnScript/SystemUpdateScript — see CollectEmitterModules below).
+	static UNiagaraGraph* GetGraphForHandleUsage(UNiagaraSystem* System, const FNiagaraEmitterHandle& Handle, const ENiagaraScriptUsage /*Usage*/)
+	{
+		if (!System)
+		{
+			return nullptr;
+		}
+
+		FVersionedNiagaraEmitterData* EmitterData = Handle.GetEmitterData();
+		UNiagaraScriptSource* Source = EmitterData ? Cast<UNiagaraScriptSource>(EmitterData->GraphSource) : nullptr;
+		return Source ? Source->NodeGraph : nullptr;
+	}
+
+	static void CollectEmitterModules(UNiagaraSystem* System, const FNiagaraEmitterHandle& Handle, TArray<FMonolithNiagaraStageModule>& OutModules)
+	{
+		OutModules.Reset();
+
+		static const TPair<ENiagaraScriptUsage, const TCHAR*> StageUsages[] = {
+			{ENiagaraScriptUsage::EmitterSpawnScript, TEXT("emitter_spawn")},
+			{ENiagaraScriptUsage::EmitterUpdateScript, TEXT("emitter_update")},
+			{ENiagaraScriptUsage::ParticleSpawnScript, TEXT("particle_spawn")},
+			{ENiagaraScriptUsage::ParticleUpdateScript, TEXT("particle_update")},
+		};
+
+		for (const auto& [Usage, StageName] : StageUsages)
+		{
+			UNiagaraGraph* Graph = GetGraphForHandleUsage(System, Handle, Usage);
+			UNiagaraNodeOutput* OutputNode = Graph ? Graph->FindEquivalentOutputNode(Usage, FGuid()) : nullptr;
+			if (!OutputNode)
+			{
+				continue;
+			}
+
+			TArray<UNiagaraNodeFunctionCall*> Modules;
+			MonolithNiagaraHelpers::GetOrderedModuleNodes(*OutputNode, Modules);
+			for (UNiagaraNodeFunctionCall* ModuleNode : Modules)
+			{
+				if (!ModuleNode)
+				{
+					continue;
+				}
+
+				FMonolithNiagaraStageModule Module;
+				Module.StageName = StageName;
+				Module.ModuleName = ModuleNode->GetFunctionName();
+				Module.ModuleGuid = ModuleNode->NodeGuid.ToString();
+				OutModules.Add(MoveTemp(Module));
+			}
+		}
+	}
+
+	static void CollectTopologyEdges(UNiagaraSystem* System, TArray<FMonolithNiagaraTopologyEdge>& OutEdges)
+	{
+		OutEdges.Reset();
+		if (!System)
+		{
+			return;
+		}
+
+		const TArray<FNiagaraEmitterHandle>& Handles = System->GetEmitterHandles();
+		for (const FNiagaraEmitterHandle& TargetHandle : Handles)
+		{
+			FVersionedNiagaraEmitterData* EmitterData = TargetHandle.GetEmitterData();
+			if (!EmitterData)
+			{
+				continue;
+			}
+
+			for (const FNiagaraEventScriptProperties& EventProps : EmitterData->GetEventHandlers())
+			{
+				FMonolithNiagaraTopologyEdge Edge;
+				Edge.TargetEmitterId = TargetHandle.GetId().ToString();
+				Edge.TargetEmitterName = TargetHandle.GetName().ToString();
+				Edge.SourceEmitterId = EventProps.SourceEmitterID.ToString();
+				Edge.EventName = CanonicalizeEventName(EventProps.SourceEventName.ToString());
+				Edge.ExecutionMode = ExecutionModeToString(EventProps.ExecutionMode);
+				Edge.SpawnNumber = static_cast<int32>(EventProps.SpawnNumber);
+				Edge.MaxEventsPerFrame = static_cast<int32>(EventProps.MaxEventsPerFrame);
+				Edge.bRandomSpawnNumber = EventProps.bRandomSpawnNumber;
+				Edge.MinSpawnNumber = static_cast<int32>(EventProps.MinSpawnNumber);
+				Edge.bUpdateAttributeInitialValues = EventProps.UpdateAttributeInitialValues;
+				if (EventProps.Script)
+				{
+					Edge.UsageId = EventProps.Script->GetUsageId().ToString();
+				}
+
+				if (EventProps.SourceEmitterID.IsValid())
+				{
+					for (const FNiagaraEmitterHandle& SourceHandle : Handles)
+					{
+						if (SourceHandle.GetId() == EventProps.SourceEmitterID)
+						{
+							Edge.SourceEmitterName = SourceHandle.GetName().ToString();
+							Edge.bSourceEmitterResolved = true;
+							break;
+						}
+					}
+				}
+
+				OutEdges.Add(MoveTemp(Edge));
+			}
+		}
+	}
+
+	static FMonolithNiagaraEmitterSemantic AnalyzeEmitterSemantic(
+		UNiagaraSystem* System,
+		const FNiagaraEmitterHandle& Handle,
+		const int32 EmitterIndex,
+		const TArray<FMonolithNiagaraTopologyEdge>& TopologyEdges)
+	{
+		FMonolithNiagaraEmitterSemantic Semantic;
+		Semantic.Name = Handle.GetName().ToString();
+		Semantic.Guid = Handle.GetId().ToString();
+		Semantic.Index = EmitterIndex;
+		Semantic.bEnabled = Handle.GetIsEnabled();
+
+		FVersionedNiagaraEmitterData* EmitterData = Handle.GetEmitterData();
+		if (EmitterData)
+		{
+			Semantic.bLocalSpace = EmitterData->bLocalSpace != 0;
+			Semantic.bDeterminism = EmitterData->bDeterminism != 0;
+			Semantic.bRequiresPersistentIDs = EmitterData->bRequiresPersistentIDs != 0;
+			Semantic.CalculateBoundsMode = BoundsModeToString(EmitterData->CalculateBoundsMode);
+
+			for (UNiagaraRendererProperties* Renderer : EmitterData->GetRenderers())
+			{
+				Semantic.bHasSpriteRenderer |= Renderer && Renderer->IsA<UNiagaraSpriteRendererProperties>();
+				Semantic.bHasRibbonRenderer |= Renderer && Renderer->IsA<UNiagaraRibbonRendererProperties>();
+				Semantic.bHasMeshRenderer |= Renderer && Renderer->IsA<UNiagaraMeshRendererProperties>();
+			}
+		}
+
+		TArray<FMonolithNiagaraStageModule> Modules;
+		CollectEmitterModules(System, Handle, Modules);
+		for (const FMonolithNiagaraStageModule& Module : Modules)
+		{
+			FString EventName;
+			if (TryGetGeneratedEventName(Module.ModuleName, EventName))
+			{
+				FMonolithNiagaraEventGeneratorInfo Generator;
+				Generator.EventName = EventName;
+				Generator.ModuleName = Module.ModuleName;
+				Generator.ModuleGuid = Module.ModuleGuid;
+				Generator.StageName = Module.StageName;
+				Semantic.EventGenerators.Add(MoveTemp(Generator));
+			}
+
+			if (IsLocalSpawnLocationModule(Module.ModuleName))
+			{
+				Semantic.bHasAnyLocationModule = true;
+				if (Module.StageName == TEXT("particle_spawn"))
+				{
+					Semantic.bHasLocalSpawnLocationModule = true;
+				}
+
+				Semantic.LocationModules.Add(Module);
+			}
+		}
+
+		for (const FMonolithNiagaraTopologyEdge& Edge : TopologyEdges)
+		{
+			if (Edge.TargetEmitterId == Semantic.Guid)
+			{
+				Semantic.IncomingEvents.Add(Edge);
+			}
+			if (Edge.SourceEmitterId == Semantic.Guid)
+			{
+				Semantic.OutgoingLinks.Add(Edge);
+			}
+		}
+
+		if (Semantic.IncomingEvents.Num() > 0 && Semantic.bHasLocalSpawnLocationModule)
+		{
+			Semantic.SpawnLocationMode = TEXT("mixed_event_and_local_shape");
+		}
+		else if (Semantic.IncomingEvents.Num() > 0)
+		{
+			Semantic.SpawnLocationMode = TEXT("event_driven");
+		}
+		else if (Semantic.bHasLocalSpawnLocationModule)
+		{
+			Semantic.SpawnLocationMode = TEXT("local_shape");
+		}
+		else if (Semantic.bHasAnyLocationModule)
+		{
+			Semantic.SpawnLocationMode = TEXT("module_location");
+		}
+		else
+		{
+			Semantic.SpawnLocationMode = TEXT("default_or_unknown");
+		}
+
+		const FString LowerName = Semantic.Name.ToLower();
+		if (NameSuggestsTrail(LowerName) && Semantic.IncomingEvents.Num() > 0)
+		{
+			Semantic.RoleHint = TEXT("trail_follower");
+		}
+		else if (NameSuggestsShell(LowerName) && Semantic.EventGenerators.Num() > 0)
+		{
+			Semantic.RoleHint = TEXT("shell_event_source");
+		}
+		else if (NameSuggestsBurst(LowerName) && Semantic.IncomingEvents.Num() > 0)
+		{
+			Semantic.RoleHint = TEXT("burst_receiver");
+		}
+		else if (NameSuggestsBurst(LowerName)
+			&& (Semantic.SpawnLocationMode == TEXT("local_shape")
+				|| Semantic.SpawnLocationMode == TEXT("module_location")
+				|| Semantic.SpawnLocationMode == TEXT("default_or_unknown")))
+		{
+			Semantic.RoleHint = TEXT("independent_burst");
+		}
+		else if (Semantic.IncomingEvents.Num() > 0)
+		{
+			Semantic.RoleHint = TEXT("event_receiver");
+		}
+		else if (Semantic.EventGenerators.Num() > 0)
+		{
+			Semantic.RoleHint = TEXT("event_source");
+		}
+		else if (NameSuggestsTrail(LowerName))
+		{
+			Semantic.RoleHint = TEXT("trail_or_ribbon");
+		}
+		else
+		{
+			Semantic.RoleHint = TEXT("independent_emitter");
+		}
+
+		for (const FMonolithNiagaraTopologyEdge& Edge : Semantic.IncomingEvents)
+		{
+			const FString SourceName = Edge.SourceEmitterName.IsEmpty() ? TEXT("<unresolved>") : Edge.SourceEmitterName;
+			Semantic.SemanticNotes.Add(FString::Printf(TEXT("Consumes %s from %s."), *Edge.EventName, *SourceName));
+		}
+
+		TArray<FString> GeneratedEvents;
+		for (const FMonolithNiagaraEventGeneratorInfo& Generator : Semantic.EventGenerators)
+		{
+			AddUniqueString(GeneratedEvents, Generator.EventName);
+		}
+		for (const FString& EventName : GeneratedEvents)
+		{
+			Semantic.SemanticNotes.Add(FString::Printf(TEXT("Generates %s for downstream emitters."), *EventName));
+		}
+
+		if (Semantic.SpawnLocationMode == TEXT("local_shape"))
+		{
+			Semantic.SemanticNotes.Add(TEXT("Spawns from local shape/location modules, so without an incoming event it appears at its own origin or shape."));
+		}
+		else if (Semantic.SpawnLocationMode == TEXT("event_driven"))
+		{
+			Semantic.SemanticNotes.Add(TEXT("Spawn placement is event-driven rather than local-shape-driven."));
+		}
+		else if (Semantic.SpawnLocationMode == TEXT("mixed_event_and_local_shape"))
+		{
+			Semantic.SemanticNotes.Add(TEXT("Consumes incoming events but also has local location modules; verify whether placement should be event-driven or independent."));
+		}
+
+		if (Semantic.RoleHint == TEXT("independent_burst"))
+		{
+			Semantic.SemanticNotes.Add(TEXT("Name suggests a burst/explosion, but no incoming event handler exists; it behaves as an independent burst."));
+		}
+
+		if ((Semantic.EventGenerators.Num() > 0 || Semantic.IncomingEvents.Num() > 0) && !Semantic.bRequiresPersistentIDs)
+		{
+			Semantic.SemanticNotes.Add(TEXT("Participates in inter-emitter event flow while requires_persistent_ids is false; verify whether stable source particle identity is needed."));
+		}
+
+		return Semantic;
+	}
+
+	static TArray<TSharedPtr<FJsonValue>> BuildStringArray(const TArray<FString>& Values)
+	{
+		TArray<TSharedPtr<FJsonValue>> Result;
+		for (const FString& Value : Values)
+		{
+			Result.Add(MakeShared<FJsonValueString>(Value));
+		}
+		return Result;
+	}
+
+	static TSharedRef<FJsonObject> MakeStageModuleJson(const FMonolithNiagaraStageModule& Module)
+	{
+		TSharedRef<FJsonObject> Obj = MakeShared<FJsonObject>();
+		Obj->SetStringField(TEXT("module_name"), Module.ModuleName);
+		Obj->SetStringField(TEXT("module_guid"), Module.ModuleGuid);
+		Obj->SetStringField(TEXT("stage"), Module.StageName);
+		return Obj;
+	}
+
+	static TSharedRef<FJsonObject> MakeEventGeneratorJson(const FMonolithNiagaraEventGeneratorInfo& Generator)
+	{
+		TSharedRef<FJsonObject> Obj = MakeShared<FJsonObject>();
+		Obj->SetStringField(TEXT("event_name"), Generator.EventName);
+		Obj->SetStringField(TEXT("module_name"), Generator.ModuleName);
+		Obj->SetStringField(TEXT("module_guid"), Generator.ModuleGuid);
+		Obj->SetStringField(TEXT("stage"), Generator.StageName);
+		return Obj;
+	}
+
+	static TSharedRef<FJsonObject> MakeTopologyEdgeJson(
+		const FMonolithNiagaraTopologyEdge& Edge,
+		const EMonolithSemanticDetailLevel DetailLevel)
+	{
+		const bool bFull = DetailLevel == EMonolithSemanticDetailLevel::Full;
+		TSharedRef<FJsonObject> Obj = MakeShared<FJsonObject>();
+		Obj->SetStringField(TEXT("source_emitter_name"), Edge.SourceEmitterName);
+		Obj->SetStringField(TEXT("target_emitter_name"), Edge.TargetEmitterName);
+		Obj->SetStringField(TEXT("event_name"), Edge.EventName);
+		Obj->SetStringField(TEXT("execution_mode"), Edge.ExecutionMode);
+		Obj->SetBoolField(TEXT("source_emitter_resolved"), Edge.bSourceEmitterResolved);
+
+		if (bFull || !Edge.bSourceEmitterResolved)
+		{
+			Obj->SetStringField(TEXT("source_emitter_id"), Edge.SourceEmitterId);
+		}
+
+		if (bFull)
+		{
+			Obj->SetStringField(TEXT("target_emitter_id"), Edge.TargetEmitterId);
+			Obj->SetNumberField(TEXT("spawn_number"), Edge.SpawnNumber);
+			Obj->SetNumberField(TEXT("max_events_per_frame"), Edge.MaxEventsPerFrame);
+			Obj->SetBoolField(TEXT("random_spawn_number"), Edge.bRandomSpawnNumber);
+			Obj->SetNumberField(TEXT("min_spawn_number"), Edge.MinSpawnNumber);
+			Obj->SetBoolField(TEXT("update_attribute_initial_values"), Edge.bUpdateAttributeInitialValues);
+			Obj->SetStringField(TEXT("usage_id"), Edge.UsageId);
+		}
+
+		return Obj;
+	}
+
+	static void AppendEmitterSemanticJson(
+		TSharedRef<FJsonObject> Obj,
+		const FMonolithNiagaraEmitterSemantic& Semantic,
+		const EMonolithSemanticDetailLevel DetailLevel)
+	{
+		const bool bFull = DetailLevel == EMonolithSemanticDetailLevel::Full;
+		Obj->SetStringField(TEXT("guid"), Semantic.Guid);
+		Obj->SetNumberField(TEXT("index"), Semantic.Index);
+		Obj->SetBoolField(TEXT("enabled"), Semantic.bEnabled);
+		Obj->SetBoolField(TEXT("requires_persistent_ids"), Semantic.bRequiresPersistentIDs);
+		Obj->SetStringField(TEXT("calculate_bounds_mode"), Semantic.CalculateBoundsMode);
+		Obj->SetStringField(TEXT("spawn_location_mode"), Semantic.SpawnLocationMode);
+		Obj->SetStringField(TEXT("role_hint"), Semantic.RoleHint);
+		Obj->SetBoolField(TEXT("has_local_spawn_location_module"), Semantic.bHasLocalSpawnLocationModule);
+		Obj->SetBoolField(TEXT("has_any_location_module"), Semantic.bHasAnyLocationModule);
+		Obj->SetBoolField(TEXT("has_sprite_renderer"), Semantic.bHasSpriteRenderer);
+		Obj->SetBoolField(TEXT("has_ribbon_renderer"), Semantic.bHasRibbonRenderer);
+		Obj->SetBoolField(TEXT("has_mesh_renderer"), Semantic.bHasMeshRenderer);
+		Obj->SetNumberField(TEXT("incoming_event_count"), Semantic.IncomingEvents.Num());
+		Obj->SetNumberField(TEXT("outgoing_link_count"), Semantic.OutgoingLinks.Num());
+		Obj->SetNumberField(TEXT("event_generator_count"), Semantic.EventGenerators.Num());
+		Obj->SetNumberField(TEXT("location_module_count"), Semantic.LocationModules.Num());
+
+		TArray<FString> GeneratedEvents;
+		for (const FMonolithNiagaraEventGeneratorInfo& Generator : Semantic.EventGenerators)
+		{
+			AddUniqueString(GeneratedEvents, Generator.EventName);
+		}
+		Obj->SetArrayField(TEXT("generated_events"), BuildStringArray(GeneratedEvents));
+
+		TArray<FString> ConsumedEvents;
+		for (const FMonolithNiagaraTopologyEdge& Incoming : Semantic.IncomingEvents)
+		{
+			AddUniqueString(ConsumedEvents, Incoming.EventName);
+		}
+		Obj->SetArrayField(TEXT("consumed_events"), BuildStringArray(ConsumedEvents));
+
+		if (!bFull)
+		{
+			return;
+		}
+
+		TArray<TSharedPtr<FJsonValue>> EventGeneratorsArr;
+		for (const FMonolithNiagaraEventGeneratorInfo& Generator : Semantic.EventGenerators)
+		{
+			EventGeneratorsArr.Add(MakeShared<FJsonValueObject>(MakeEventGeneratorJson(Generator)));
+		}
+		Obj->SetArrayField(TEXT("event_generators"), EventGeneratorsArr);
+
+		TArray<TSharedPtr<FJsonValue>> IncomingEventsArr;
+		for (const FMonolithNiagaraTopologyEdge& Incoming : Semantic.IncomingEvents)
+		{
+			IncomingEventsArr.Add(MakeShared<FJsonValueObject>(MakeTopologyEdgeJson(Incoming, DetailLevel)));
+		}
+		Obj->SetArrayField(TEXT("incoming_events"), IncomingEventsArr);
+
+		TArray<TSharedPtr<FJsonValue>> OutgoingLinksArr;
+		for (const FMonolithNiagaraTopologyEdge& Outgoing : Semantic.OutgoingLinks)
+		{
+			OutgoingLinksArr.Add(MakeShared<FJsonValueObject>(MakeTopologyEdgeJson(Outgoing, DetailLevel)));
+		}
+		Obj->SetArrayField(TEXT("outgoing_links"), OutgoingLinksArr);
+
+		TArray<TSharedPtr<FJsonValue>> LocationModulesArr;
+		for (const FMonolithNiagaraStageModule& Module : Semantic.LocationModules)
+		{
+			LocationModulesArr.Add(MakeShared<FJsonValueObject>(MakeStageModuleJson(Module)));
+		}
+		Obj->SetArrayField(TEXT("location_modules"), LocationModulesArr);
+		Obj->SetArrayField(TEXT("semantic_notes"), BuildStringArray(Semantic.SemanticNotes));
+	}
 }
 
 // ============================================================================
@@ -743,6 +1665,108 @@ FString FMonolithNiagaraActions::JsonValueToString(const TSharedPtr<FJsonValue>&
 		return R;
 	}
 	return FString();
+}
+
+UEnum* FMonolithNiagaraActions::TryGetStaticSwitchEnum(UEdGraphPin* SwitchPin, UNiagaraNodeFunctionCall* ModuleNode)
+{
+	if (!SwitchPin) return nullptr;
+
+	if (SwitchPin->PinType.PinSubCategoryObject.IsValid())
+	{
+		if (UEnum* Enum = Cast<UEnum>(SwitchPin->PinType.PinSubCategoryObject.Get()))
+		{
+			return Enum;
+		}
+	}
+
+	if (!ModuleNode) return nullptr;
+	UNiagaraGraph* CalledGraph = ModuleNode->GetCalledGraph();
+	if (!CalledGraph) return nullptr;
+
+	for (UEdGraphNode* Node : CalledGraph->Nodes)
+	{
+		UNiagaraNodeInput* InputNode = Cast<UNiagaraNodeInput>(Node);
+		if (!InputNode) continue;
+		if (InputNode->Input.GetName() != SwitchPin->GetFName()) continue;
+
+		if (InputNode->Input.GetType().GetEnum())
+		{
+			return InputNode->Input.GetType().GetEnum();
+		}
+	}
+
+	return nullptr;
+}
+
+bool FMonolithNiagaraActions::ResolveStaticSwitchEnumValue(UEnum* Enum, const FString& RequestedValue, FString& OutRawValue, FString* OutDisplayValue)
+{
+	OutRawValue = RequestedValue;
+	if (OutDisplayValue) OutDisplayValue->Reset();
+	if (!Enum) return false;
+
+	int64 EnumValue = Enum->GetValueByNameString(RequestedValue, EGetByNameFlags::CaseSensitive);
+	if (EnumValue == INDEX_NONE)
+	{
+		EnumValue = Enum->GetValueByNameString(RequestedValue, EGetByNameFlags::None);
+	}
+
+	if (EnumValue == INDEX_NONE)
+	{
+		for (int32 Index = 0; Index < Enum->NumEnums(); ++Index)
+		{
+			const int64 CandidateValue = Enum->GetValueByIndex(Index);
+			if (!Enum->IsValidEnumValue(CandidateValue)) continue;
+			const FString DisplayName = Enum->GetDisplayNameTextByIndex(Index).ToString();
+			if (DisplayName.Equals(RequestedValue, ESearchCase::IgnoreCase))
+			{
+				EnumValue = CandidateValue;
+				break;
+			}
+		}
+	}
+
+	if (EnumValue == INDEX_NONE)
+	{
+		return false;
+	}
+
+	OutRawValue = Enum->GetNameStringByValue(EnumValue);
+	if (OutDisplayValue)
+	{
+		*OutDisplayValue = Enum->GetDisplayNameTextByValue(EnumValue).ToString();
+	}
+	return true;
+}
+
+void FMonolithNiagaraActions::AddStaticSwitchEnumMetadata(TSharedRef<FJsonObject> JsonObj, UEnum* Enum, const FString& RawValue)
+{
+	if (!Enum) return;
+
+	JsonObj->SetStringField(TEXT("enum_name"), Enum->GetName());
+
+	int64 EnumValue = Enum->GetValueByNameString(RawValue, EGetByNameFlags::CaseSensitive);
+	if (EnumValue == INDEX_NONE)
+	{
+		EnumValue = Enum->GetValueByNameString(RawValue, EGetByNameFlags::None);
+	}
+
+	if (EnumValue != INDEX_NONE)
+	{
+		JsonObj->SetStringField(TEXT("display_value"), Enum->GetDisplayNameTextByValue(EnumValue).ToString());
+	}
+
+	TArray<TSharedPtr<FJsonValue>> Options;
+	for (int32 Index = 0; Index < Enum->NumEnums(); ++Index)
+	{
+		const int64 OptionValue = Enum->GetValueByIndex(Index);
+		if (!Enum->IsValidEnumValue(OptionValue)) continue;
+
+		TSharedRef<FJsonObject> OptionObj = MakeShared<FJsonObject>();
+		OptionObj->SetStringField(TEXT("raw_value"), Enum->GetNameStringByValue(OptionValue));
+		OptionObj->SetStringField(TEXT("display_value"), Enum->GetDisplayNameTextByIndex(Index).ToString());
+		Options.Add(MakeShared<FJsonValueObject>(OptionObj));
+	}
+	JsonObj->SetArrayField(TEXT("valid_options"), Options);
 }
 
 // ============================================================================
@@ -816,7 +1840,263 @@ bool FMonolithNiagaraActions::ResolveScriptUsage(const FString& UsageString, ENi
 	if (L == TEXT("emitter_update") || L == TEXT("emitterupdate")) { OutUsage = ENiagaraScriptUsage::EmitterUpdateScript; return true; }
 	if (L == TEXT("particle_spawn") || L == TEXT("particlespawn") || L == TEXT("spawn")) { OutUsage = ENiagaraScriptUsage::ParticleSpawnScript; return true; }
 	if (L == TEXT("particle_update") || L == TEXT("particleupdate") || L == TEXT("update")) { OutUsage = ENiagaraScriptUsage::ParticleUpdateScript; return true; }
+	if (L == TEXT("particle_event") || L == TEXT("particleevent") || L == TEXT("event")) { OutUsage = ENiagaraScriptUsage::ParticleEventScript; return true; }
+	if (L == TEXT("particle_simulation_stage") || L == TEXT("particle_sim_stage") || L == TEXT("simulation_stage")
+		|| L == TEXT("sim_stage") || L == TEXT("stage"))
+	{
+		OutUsage = ENiagaraScriptUsage::ParticleSimulationStageScript;
+		return true;
+	}
 	return false;
+}
+
+bool FMonolithNiagaraActions::IsSimulationStageUsageString(const FString& UsageString)
+{
+	ENiagaraScriptUsage Usage;
+	return ResolveScriptUsage(UsageString, Usage)
+		&& Usage == ENiagaraScriptUsage::ParticleSimulationStageScript;
+}
+
+bool FMonolithNiagaraActions::IsParticleEventUsageString(const FString& UsageString)
+{
+	ENiagaraScriptUsage Usage;
+	return ResolveScriptUsage(UsageString, Usage)
+		&& Usage == ENiagaraScriptUsage::ParticleEventScript;
+}
+
+bool FMonolithNiagaraActions::ResolveSimulationStageSelector(UNiagaraSystem* System, const FString& EmitterHandleId,
+	const TSharedPtr<FJsonObject>& Params, FGuid& OutUsageId, FString* OutStageName, FString* OutError)
+{
+	OutUsageId.Invalidate();
+	if (OutStageName) OutStageName->Reset();
+	if (OutError) OutError->Reset();
+
+	if (!System)
+	{
+		if (OutError) *OutError = TEXT("System is null");
+		return false;
+	}
+
+	const int32 EmitterIdx = FindEmitterHandleIndex(System, EmitterHandleId);
+	if (EmitterIdx == INDEX_NONE)
+	{
+		if (OutError) *OutError = FString::Printf(TEXT("Emitter '%s' not found"), *EmitterHandleId);
+		return false;
+	}
+
+	FVersionedNiagaraEmitterData* ED = System->GetEmitterHandles()[EmitterIdx].GetEmitterData();
+	if (!ED)
+	{
+		if (OutError) *OutError = TEXT("No emitter data");
+		return false;
+	}
+
+	const TArray<UNiagaraSimulationStageBase*>& Stages = ED->GetSimulationStages();
+	if (Stages.Num() == 0)
+	{
+		if (OutError) *OutError = TEXT("Emitter has no simulation stages");
+		return false;
+	}
+
+	const FString UsageIdStr = Params->HasField(TEXT("usage_id")) ? Params->GetStringField(TEXT("usage_id")) : FString();
+	const FString StageName = Params->HasField(TEXT("stage_name")) ? Params->GetStringField(TEXT("stage_name")) : FString();
+	const int32 StageIndex = Params->HasField(TEXT("stage_index")) ? static_cast<int32>(Params->GetNumberField(TEXT("stage_index"))) : INDEX_NONE;
+
+	UNiagaraSimulationStageBase* TargetStage = nullptr;
+	if (!UsageIdStr.IsEmpty())
+	{
+		FGuid UsageId;
+		if (!FGuid::Parse(UsageIdStr, UsageId))
+		{
+			if (OutError) *OutError = FString::Printf(TEXT("Invalid usage_id GUID '%s'"), *UsageIdStr);
+			return false;
+		}
+
+		for (UNiagaraSimulationStageBase* Stage : Stages)
+		{
+			if (Stage && Stage->Script && Stage->Script->GetUsageId() == UsageId)
+			{
+				TargetStage = Stage;
+				break;
+			}
+		}
+
+		if (!TargetStage)
+		{
+			if (OutError) *OutError = FString::Printf(TEXT("Simulation stage usage_id '%s' not found"), *UsageIdStr);
+			return false;
+		}
+	}
+	else if (!StageName.IsEmpty())
+	{
+		const FName TargetName(*StageName);
+		for (UNiagaraSimulationStageBase* Stage : Stages)
+		{
+			if (Stage && Stage->SimulationStageName == TargetName)
+			{
+				TargetStage = Stage;
+				break;
+			}
+		}
+
+		if (!TargetStage)
+		{
+			if (OutError) *OutError = FString::Printf(TEXT("Simulation stage '%s' not found"), *StageName);
+			return false;
+		}
+	}
+	else if (StageIndex != INDEX_NONE)
+	{
+		if (!Stages.IsValidIndex(StageIndex))
+		{
+			if (OutError) *OutError = FString::Printf(TEXT("Stage index %d out of range (0-%d)"), StageIndex, Stages.Num() - 1);
+			return false;
+		}
+		TargetStage = Stages[StageIndex];
+	}
+	else if (Stages.Num() == 1)
+	{
+		TargetStage = Stages[0];
+	}
+	else
+	{
+		if (OutError)
+		{
+			TArray<FString> StageLabels;
+			for (UNiagaraSimulationStageBase* Stage : Stages)
+			{
+				if (!Stage) continue;
+				FString Label = Stage->SimulationStageName.ToString();
+				if (Stage->Script)
+				{
+					Label += FString::Printf(TEXT(" (%s)"), *Stage->Script->GetUsageId().ToString());
+				}
+				StageLabels.Add(Label);
+			}
+			*OutError = FString::Printf(
+				TEXT("Multiple simulation stages exist. Pass one of: usage_id, stage_name, or stage_index. Available: [%s]"),
+				*FString::Join(StageLabels, TEXT(", ")));
+		}
+		return false;
+	}
+
+	if (!TargetStage || !TargetStage->Script)
+	{
+		if (OutError) *OutError = TEXT("Simulation stage has no script");
+		return false;
+	}
+
+	OutUsageId = TargetStage->Script->GetUsageId();
+	if (OutStageName) *OutStageName = TargetStage->SimulationStageName.ToString();
+	return true;
+}
+
+bool FMonolithNiagaraActions::ResolveEventHandlerSelector(UNiagaraSystem* System, const FString& EmitterHandleId,
+	const TSharedPtr<FJsonObject>& Params, FGuid& OutUsageId, FString* OutEventName, FString* OutError)
+{
+	OutUsageId.Invalidate();
+	if (OutEventName) OutEventName->Reset();
+	if (OutError) OutError->Reset();
+
+	if (!System)
+	{
+		if (OutError) *OutError = TEXT("System is null");
+		return false;
+	}
+
+	const int32 EmitterIdx = FindEmitterHandleIndex(System, EmitterHandleId);
+	if (EmitterIdx == INDEX_NONE)
+	{
+		if (OutError) *OutError = FString::Printf(TEXT("Emitter '%s' not found"), *EmitterHandleId);
+		return false;
+	}
+
+	FVersionedNiagaraEmitterData* ED = System->GetEmitterHandles()[EmitterIdx].GetEmitterData();
+	if (!ED)
+	{
+		if (OutError) *OutError = TEXT("No emitter data");
+		return false;
+	}
+
+	const TArray<FNiagaraEventScriptProperties>& Handlers = ED->GetEventHandlers();
+	if (Handlers.Num() == 0)
+	{
+		if (OutError) *OutError = TEXT("Emitter has no event handlers");
+		return false;
+	}
+
+	const FString UsageIdStr = Params->HasField(TEXT("usage_id")) ? Params->GetStringField(TEXT("usage_id")) : FString();
+	const int32 HandlerIndex = Params->HasField(TEXT("handler_index")) ? static_cast<int32>(Params->GetNumberField(TEXT("handler_index"))) : INDEX_NONE;
+
+	const FNiagaraEventScriptProperties* TargetHandler = nullptr;
+	if (!UsageIdStr.IsEmpty())
+	{
+		FGuid UsageId;
+		if (!FGuid::Parse(UsageIdStr, UsageId))
+		{
+			if (OutError) *OutError = FString::Printf(TEXT("Invalid usage_id GUID '%s'"), *UsageIdStr);
+			return false;
+		}
+
+		for (const FNiagaraEventScriptProperties& Handler : Handlers)
+		{
+			if (Handler.Script && Handler.Script->GetUsageId() == UsageId)
+			{
+				TargetHandler = &Handler;
+				break;
+			}
+		}
+
+		if (!TargetHandler)
+		{
+			if (OutError) *OutError = FString::Printf(TEXT("Event handler usage_id '%s' not found"), *UsageIdStr);
+			return false;
+		}
+	}
+	else if (HandlerIndex != INDEX_NONE)
+	{
+		if (!Handlers.IsValidIndex(HandlerIndex))
+		{
+			if (OutError) *OutError = FString::Printf(TEXT("Handler index %d out of range (0-%d)"), HandlerIndex, Handlers.Num() - 1);
+			return false;
+		}
+		TargetHandler = &Handlers[HandlerIndex];
+	}
+	else if (Handlers.Num() == 1)
+	{
+		TargetHandler = &Handlers[0];
+	}
+	else
+	{
+		if (OutError)
+		{
+			TArray<FString> HandlerLabels;
+			for (int32 Index = 0; Index < Handlers.Num(); ++Index)
+			{
+				const FNiagaraEventScriptProperties& Handler = Handlers[Index];
+				FString Label = FString::Printf(TEXT("%d:%s"), Index, *Handler.SourceEventName.ToString());
+				if (Handler.Script)
+				{
+					Label += FString::Printf(TEXT(" (%s)"), *Handler.Script->GetUsageId().ToString());
+				}
+				HandlerLabels.Add(Label);
+			}
+			*OutError = FString::Printf(
+				TEXT("Multiple event handlers exist. Pass one of: usage_id or handler_index. Available: [%s]"),
+				*FString::Join(HandlerLabels, TEXT(", ")));
+		}
+		return false;
+	}
+
+	if (!TargetHandler || !TargetHandler->Script)
+	{
+		if (OutError) *OutError = TEXT("Event handler has no script");
+		return false;
+	}
+
+	OutUsageId = TargetHandler->Script->GetUsageId();
+	if (OutEventName) *OutEventName = TargetHandler->SourceEventName.ToString();
+	return true;
 }
 
 FString FMonolithNiagaraActions::UsageToString(ENiagaraScriptUsage Usage)
@@ -829,6 +2109,8 @@ FString FMonolithNiagaraActions::UsageToString(ENiagaraScriptUsage Usage)
 	case ENiagaraScriptUsage::EmitterUpdateScript: return TEXT("emitter_update");
 	case ENiagaraScriptUsage::ParticleSpawnScript: return TEXT("particle_spawn");
 	case ENiagaraScriptUsage::ParticleUpdateScript: return TEXT("particle_update");
+	case ENiagaraScriptUsage::ParticleEventScript: return TEXT("particle_event");
+	case ENiagaraScriptUsage::ParticleSimulationStageScript: return TEXT("particle_simulation_stage");
 	default: return TEXT("unknown");
 	}
 }
@@ -858,15 +2140,16 @@ UNiagaraGraph* FMonolithNiagaraActions::GetGraphForUsage(UNiagaraSystem* System,
 	}
 }
 
-UNiagaraNodeOutput* FMonolithNiagaraActions::FindOutputNode(UNiagaraSystem* System, const FString& EmitterHandleId, ENiagaraScriptUsage Usage)
+UNiagaraNodeOutput* FMonolithNiagaraActions::FindOutputNode(UNiagaraSystem* System, const FString& EmitterHandleId,
+	ENiagaraScriptUsage Usage, const FGuid& UsageId)
 {
 	UNiagaraGraph* Graph = GetGraphForUsage(System, EmitterHandleId, Usage);
 	if (!Graph) return nullptr;
-	return Graph->FindEquivalentOutputNode(Usage, FGuid());
+	return Graph->FindEquivalentOutputNode(Usage, UsageId);
 }
 
 UNiagaraNodeFunctionCall* FMonolithNiagaraActions::FindModuleNode(UNiagaraSystem* System, const FString& EmitterHandleId,
-	const FString& NodeGuidStr, ENiagaraScriptUsage* OutUsage)
+	const FString& NodeGuidStr, ENiagaraScriptUsage* OutUsage, FGuid* OutUsageId)
 {
 	FGuid TargetGuid;
 	bool bHasGuid = FGuid::Parse(NodeGuidStr, TargetGuid);
@@ -890,7 +2173,72 @@ UNiagaraNodeFunctionCall* FMonolithNiagaraActions::FindModuleNode(UNiagaraSystem
 			if ((bHasGuid && N->NodeGuid == TargetGuid) || N->GetFunctionName() == NodeGuidStr)
 			{
 				if (OutUsage) *OutUsage = Usage;
+				if (OutUsageId) OutUsageId->Invalidate();
 				return N;
+			}
+		}
+	}
+
+	// Pass 1b: Search selector-based shared-graph outputs before the generic graph fallback,
+	// so event/simulation-stage modules keep their correct usage and usage_id.
+	for (int32 EmitterIdx = 0; EmitterIdx < System->GetEmitterHandles().Num(); ++EmitterIdx)
+	{
+		const FNiagaraEmitterHandle& Handle = System->GetEmitterHandles()[EmitterIdx];
+		if (!EmitterHandleId.IsEmpty())
+		{
+			const FString HandleName = Handle.GetName().ToString();
+			const FString HandleGuid = Handle.GetId().ToString();
+			if (!HandleName.Equals(EmitterHandleId, ESearchCase::IgnoreCase)
+				&& !HandleGuid.Equals(EmitterHandleId, ESearchCase::IgnoreCase))
+			{
+				continue;
+			}
+		}
+
+		FVersionedNiagaraEmitterData* ED = Handle.GetEmitterData();
+		if (!ED) continue;
+
+		for (UNiagaraSimulationStageBase* Stage : ED->GetSimulationStages())
+		{
+			if (!Stage || !Stage->Script) continue;
+			const FGuid StageUsageId = Stage->Script->GetUsageId();
+			UNiagaraNodeOutput* Out = FindOutputNode(System, Handle.GetId().ToString(),
+				ENiagaraScriptUsage::ParticleSimulationStageScript, StageUsageId);
+			if (!Out) continue;
+
+			TArray<UNiagaraNodeFunctionCall*> Mods;
+			MonolithNiagaraHelpers::GetOrderedModuleNodes(*Out, Mods);
+			for (UNiagaraNodeFunctionCall* N : Mods)
+			{
+				if (!N) continue;
+				if ((bHasGuid && N->NodeGuid == TargetGuid) || N->GetFunctionName() == NodeGuidStr)
+				{
+					if (OutUsage) *OutUsage = ENiagaraScriptUsage::ParticleSimulationStageScript;
+					if (OutUsageId) *OutUsageId = StageUsageId;
+					return N;
+				}
+			}
+		}
+
+		for (const FNiagaraEventScriptProperties& Handler : ED->GetEventHandlers())
+		{
+			if (!Handler.Script) continue;
+			const FGuid EventUsageId = Handler.Script->GetUsageId();
+			UNiagaraNodeOutput* Out = FindOutputNode(System, Handle.GetId().ToString(),
+				ENiagaraScriptUsage::ParticleEventScript, EventUsageId);
+			if (!Out) continue;
+
+			TArray<UNiagaraNodeFunctionCall*> Mods;
+			MonolithNiagaraHelpers::GetOrderedModuleNodes(*Out, Mods);
+			for (UNiagaraNodeFunctionCall* N : Mods)
+			{
+				if (!N) continue;
+				if ((bHasGuid && N->NodeGuid == TargetGuid) || N->GetFunctionName() == NodeGuidStr)
+				{
+					if (OutUsage) *OutUsage = ENiagaraScriptUsage::ParticleEventScript;
+					if (OutUsageId) *OutUsageId = EventUsageId;
+					return N;
+				}
 			}
 		}
 	}
@@ -915,6 +2263,7 @@ UNiagaraNodeFunctionCall* FMonolithNiagaraActions::FindModuleNode(UNiagaraSystem
 			{
 				// Best-effort usage: check which output node this node's script usage matches
 				if (OutUsage) *OutUsage = Usage;
+				if (OutUsageId) OutUsageId->Invalidate();
 				return N;
 			}
 		}
@@ -943,11 +2292,13 @@ UNiagaraNodeFunctionCall* FMonolithNiagaraActions::FindModuleNode(UNiagaraSystem
 				if (bHasGuid && FN->NodeGuid == TargetGuid)
 				{
 					if (OutUsage) *OutUsage = ENiagaraScriptUsage::ParticleUpdateScript;
+					if (OutUsageId) OutUsageId->Invalidate();
 					return FN;
 				}
 				if (!bHasGuid && FN->GetFunctionName() == NodeGuidStr)
 				{
 					if (OutUsage) *OutUsage = ENiagaraScriptUsage::ParticleUpdateScript;
+					if (OutUsageId) OutUsageId->Invalidate();
 					return FN;
 				}
 			}
@@ -1013,6 +2364,15 @@ FNiagaraTypeDefinition FMonolithNiagaraActions::ResolveNiagaraType(const FString
 	if (L == TEXT("position")) return FNiagaraTypeDefinition::GetPositionDef();
 	if (L == TEXT("quat") || L == TEXT("quaternion")) return FNiagaraTypeDefinition::GetQuatDef();
 	if (L == TEXT("matrix") || L == TEXT("matrix4")) return FNiagaraTypeDefinition::GetMatrix4Def();
+
+	FString DICandidate = TypeName;
+	DICandidate.ReplaceInline(TEXT(" "), TEXT(""), ESearchCase::CaseSensitive);
+	DICandidate.ReplaceInline(TEXT("-"), TEXT(""), ESearchCase::CaseSensitive);
+	if (UClass* DIClass = MonolithNiagaraHelpers::ResolveNiagaraDataInterfaceClass(DICandidate))
+	{
+		return FNiagaraTypeDefinition(DIClass);
+	}
+
 	UE_LOG(LogMonolithNiagara, Warning, TEXT("ResolveNiagaraType: Unknown type '%s', defaulting to float"), *TypeName);
 	if (bOutFellBack) *bOutFellBack = true;
 	return FNiagaraTypeDefinition::GetFloatDef();
@@ -1178,40 +2538,40 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("add_emitter"), TEXT("Add an emitter to a Niagara system"),
 		FMonolithActionHandler::CreateStatic(&HandleAddEmitter),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter_asset"), TEXT("string"), TEXT("Emitter asset path to add"))
 			.Optional(TEXT("name"), TEXT("string"), TEXT("Custom name for the emitter"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("remove_emitter"), TEXT("Remove an emitter from a Niagara system"),
 		FMonolithActionHandler::CreateStatic(&HandleRemoveEmitter),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name to remove"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("duplicate_emitter"), TEXT("Duplicate an emitter within a Niagara system"),
 		FMonolithActionHandler::CreateStatic(&HandleDuplicateEmitter),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("source_emitter"), TEXT("string"), TEXT("Name of emitter to duplicate"))
 			.Optional(TEXT("new_name"), TEXT("string"), TEXT("Name for the duplicated emitter"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("set_emitter_enabled"), TEXT("Enable or disable an emitter"),
 		FMonolithActionHandler::CreateStatic(&HandleSetEmitterEnabled),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name"))
 			.Required(TEXT("enabled"), TEXT("bool"), TEXT("Whether to enable the emitter"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("reorder_emitters"), TEXT("Reorder emitters in a system"),
 		FMonolithActionHandler::CreateStatic(&HandleReorderEmitters),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("order"), TEXT("array"), TEXT("Array of emitter names in desired order"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("set_emitter_property"), TEXT("Set an emitter property"),
 		FMonolithActionHandler::CreateStatic(&HandleSetEmitterProperty),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name"))
 			.Required(TEXT("property"), TEXT("string"), TEXT("Property name"))
 			.Required(TEXT("value"), TEXT("string"), TEXT("Property value"))
@@ -1219,55 +2579,82 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("request_compile"), TEXT("Request compilation of a Niagara system"),
 		FMonolithActionHandler::CreateStatic(&HandleRequestCompile),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("create_system"), TEXT("Create a new Niagara system"),
 		FMonolithActionHandler::CreateStatic(&HandleCreateSystem),
 		FParamSchemaBuilder()
-			.Required(TEXT("save_path"), TEXT("string"), TEXT("Path to save the new system"))
+			.RequiredAssetPath(TEXT("save_path"), TEXT("Path to save the new system"))
 			.Optional(TEXT("template"), TEXT("string"), TEXT("Template system to base on"))
+			.Build());
+	Registry.RegisterAction(TEXT("niagara"), TEXT("create_stateless_emitter"), TEXT("**Phase 0 stub.** Create a standalone UNiagaraStatelessEmitter (Lightweight Emitter) asset. Not yet implemented."),
+		FMonolithActionHandler::CreateStatic(&HandleCreateStatelessEmitter),
+		FParamSchemaBuilder()
+			.RequiredAssetPath(TEXT("save_path"), TEXT("Path where the new Lightweight Emitter asset will be saved"))
 			.Build());
 
 	// Module (12)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("get_ordered_modules"), TEXT("Get ordered modules in a script stage"),
 		FMonolithActionHandler::CreateStatic(&HandleGetOrderedModules),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name"))
-			.Optional(TEXT("usage"), TEXT("string"), TEXT("Script usage filter (e.g. Spawn, Update, Event)"))
+			.Optional(TEXT("usage"), TEXT("string"), TEXT("Script usage filter (e.g. particle_update, particle_event, emitter_spawn, particle_simulation_stage)"))
+			.Optional(TEXT("stage_name"), TEXT("string"), TEXT("Simulation stage name when usage is particle_simulation_stage"))
+			.Optional(TEXT("usage_id"), TEXT("string"), TEXT("Simulation stage or event-handler usage ID when usage is particle_simulation_stage or particle_event"))
+			.Optional(TEXT("stage_index"), TEXT("integer"), TEXT("Simulation stage index when usage is particle_simulation_stage"))
+			.Optional(TEXT("handler_index"), TEXT("integer"), TEXT("Event handler index when usage is particle_event"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("get_module_inputs"), TEXT("Get inputs for a module node"),
 		FMonolithActionHandler::CreateStatic(&HandleGetModuleInputs),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name"))
 			.Required(TEXT("module_node"), TEXT("string"), TEXT("Module node name"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("get_module_graph"), TEXT("Get the node graph of a module script"),
 		FMonolithActionHandler::CreateStatic(&HandleGetModuleGraph),
 		FParamSchemaBuilder()
-			.Required(TEXT("script_path"), TEXT("string"), TEXT("Module script asset path"))
+			.RequiredAssetPath(TEXT("script_path"), TEXT("Module script asset path"))
+			.Optional(TEXT("links"), TEXT("boolean"), TEXT("Also emit a top-level 'edges' array of pin-to-pin connections, plus 'pin_id' on every pin (default: false)"))
+			.Build());
+	Registry.RegisterAction(TEXT("niagara"), TEXT("get_custom_hlsl_text"), TEXT("Read the Custom HLSL source text from a Niagara script's CustomHlsl node"),
+		FMonolithActionHandler::CreateStatic(&HandleGetCustomHLSLText),
+		FParamSchemaBuilder()
+			.RequiredAssetPath(TEXT("script_path"), TEXT("Niagara script asset path"))
+			.Optional(TEXT("node_guid"), TEXT("string"), TEXT("Specific CustomHlsl node GUID when the script contains multiple nodes"))
+			.Build());
+	Registry.RegisterAction(TEXT("niagara"), TEXT("set_custom_hlsl_text"), TEXT("Overwrite the Custom HLSL source text on a Niagara script's CustomHlsl node"),
+		FMonolithActionHandler::CreateStatic(&HandleSetCustomHLSLText),
+		FParamSchemaBuilder()
+			.RequiredAssetPath(TEXT("script_path"), TEXT("Niagara script asset path"))
+			.Required(TEXT("hlsl"), TEXT("string"), TEXT("Replacement HLSL body text"))
+			.Optional(TEXT("node_guid"), TEXT("string"), TEXT("Specific CustomHlsl node GUID when the script contains multiple nodes"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("add_module"), TEXT("Add a module to a script stage"),
 		FMonolithActionHandler::CreateStatic(&HandleAddModule),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name"))
-			.Required(TEXT("usage"), TEXT("string"), TEXT("Script usage (Spawn, Update, Event)"))
+			.Required(TEXT("usage"), TEXT("string"), TEXT("Script usage (particle_spawn, particle_update, particle_event, emitter_update, particle_simulation_stage)"))
 			.Required(TEXT("module_script"), TEXT("string"), TEXT("Module script asset path"))
+			.Optional(TEXT("stage_name"), TEXT("string"), TEXT("Simulation stage name when usage is particle_simulation_stage"))
+			.Optional(TEXT("usage_id"), TEXT("string"), TEXT("Simulation stage or event-handler usage ID when usage is particle_simulation_stage or particle_event"))
+			.Optional(TEXT("stage_index"), TEXT("integer"), TEXT("Simulation stage index when usage is particle_simulation_stage"))
+			.Optional(TEXT("handler_index"), TEXT("integer"), TEXT("Event handler index when usage is particle_event"))
 			.Optional(TEXT("index"), TEXT("integer"), TEXT("Position to insert the module"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("remove_module"), TEXT("Remove a module from a script stage"),
 		FMonolithActionHandler::CreateStatic(&HandleRemoveModule),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name"))
 			.Required(TEXT("module_node"), TEXT("string"), TEXT("Module node name to remove"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("move_module"), TEXT("Move a module to a new index"),
 		FMonolithActionHandler::CreateStatic(&HandleMoveModule),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name"))
 			.Required(TEXT("module_node"), TEXT("string"), TEXT("Module node name"))
 			.Required(TEXT("new_index"), TEXT("integer"), TEXT("New position index"))
@@ -1275,7 +2662,7 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("set_module_enabled"), TEXT("Enable or disable a module"),
 		FMonolithActionHandler::CreateStatic(&HandleSetModuleEnabled),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name"))
 			.Required(TEXT("module_node"), TEXT("string"), TEXT("Module node name"))
 			.Required(TEXT("enabled"), TEXT("bool"), TEXT("Whether to enable the module"))
@@ -1283,7 +2670,7 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("set_module_input_value"), TEXT("Set a module input value"),
 		FMonolithActionHandler::CreateStatic(&HandleSetModuleInputValue),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name"))
 			.Required(TEXT("module_node"), TEXT("string"), TEXT("Module node name"))
 			.Required(TEXT("input"), TEXT("string"), TEXT("Input parameter name"))
@@ -1292,7 +2679,7 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("set_module_input_binding"), TEXT("Bind a module input to a parameter"),
 		FMonolithActionHandler::CreateStatic(&HandleSetModuleInputBinding),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name"))
 			.Required(TEXT("module_node"), TEXT("string"), TEXT("Module node name"))
 			.Required(TEXT("input"), TEXT("string"), TEXT("Input parameter name"))
@@ -1301,7 +2688,7 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("set_module_input_di"), TEXT("Set a data interface on a module input"),
 		FMonolithActionHandler::CreateStatic(&HandleSetModuleInputDI),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name"))
 			.Required(TEXT("module_node"), TEXT("string"), TEXT("Module node name"))
 			.Required(TEXT("input"), TEXT("string"), TEXT("Input parameter name"))
@@ -1312,7 +2699,7 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 		FMonolithActionHandler::CreateStatic(&HandleCreateModuleFromHLSL),
 		FParamSchemaBuilder()
 			.Required(TEXT("name"), TEXT("string"), TEXT("Display name for the module"))
-			.Required(TEXT("save_path"), TEXT("string"), TEXT("Asset path to save (e.g. /Game/VFX/Modules/MyModule)"))
+			.RequiredAssetPath(TEXT("save_path"), TEXT("Asset path to save (e.g. /Game/VFX/Modules/MyModule)"))
 			.Required(TEXT("hlsl"), TEXT("string"), TEXT("HLSL code body"))
 			.Optional(TEXT("inputs"), TEXT("array"), TEXT("Array of {name, type} objects for input parameters"))
 			.Optional(TEXT("outputs"), TEXT("array"), TEXT("Array of {name, type} objects for output parameters"))
@@ -1322,7 +2709,7 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 		FMonolithActionHandler::CreateStatic(&HandleCreateFunctionFromHLSL),
 		FParamSchemaBuilder()
 			.Required(TEXT("name"), TEXT("string"), TEXT("Display name for the function"))
-			.Required(TEXT("save_path"), TEXT("string"), TEXT("Asset path to save (e.g. /Game/VFX/Functions/MyFunc)"))
+			.RequiredAssetPath(TEXT("save_path"), TEXT("Asset path to save (e.g. /Game/VFX/Functions/MyFunc)"))
 			.Required(TEXT("hlsl"), TEXT("string"), TEXT("HLSL code body"))
 			.Optional(TEXT("inputs"), TEXT("array"), TEXT("Array of {name, type} objects for input parameters"))
 			.Optional(TEXT("outputs"), TEXT("array"), TEXT("Array of {name, type} objects for output parameters"))
@@ -1333,19 +2720,19 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("get_all_parameters"), TEXT("Get all parameters in a system"),
 		FMonolithActionHandler::CreateStatic(&HandleGetAllParameters),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Optional(TEXT("emitter"), TEXT("string"), TEXT("Filter to a specific emitter by name"))
 			.Optional(TEXT("scope"), TEXT("string"), TEXT("Filter by scope (e.g. 'User', 'ParticleSpawn', emitter name)"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("get_user_parameters"), TEXT("Get user-exposed parameters"),
 		FMonolithActionHandler::CreateStatic(&HandleGetUserParameters),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("get_parameter_value"), TEXT("Get a parameter value"),
 		FMonolithActionHandler::CreateStatic(&HandleGetParameterValue),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("parameter"), TEXT("string"), TEXT("Parameter name"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("get_parameter_type"), TEXT("Get info about a Niagara type"),
@@ -1356,13 +2743,13 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("trace_parameter_binding"), TEXT("Trace where a parameter is used"),
 		FMonolithActionHandler::CreateStatic(&HandleTraceParameterBinding),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("parameter"), TEXT("string"), TEXT("Parameter name to trace"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("add_user_parameter"), TEXT("Add a user parameter"),
 		FMonolithActionHandler::CreateStatic(&HandleAddUserParameter),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("name"), TEXT("string"), TEXT("Parameter name"))
 			.Required(TEXT("type"), TEXT("string"), TEXT("Niagara type name"))
 			.Optional(TEXT("default"), TEXT("string"), TEXT("Default value"))
@@ -1370,20 +2757,20 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("remove_user_parameter"), TEXT("Remove a user parameter"),
 		FMonolithActionHandler::CreateStatic(&HandleRemoveUserParameter),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("name"), TEXT("string"), TEXT("Parameter name to remove"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("set_parameter_default"), TEXT("Set a parameter default value"),
 		FMonolithActionHandler::CreateStatic(&HandleSetParameterDefault),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("parameter"), TEXT("string"), TEXT("Parameter name"))
 			.Required(TEXT("value"), TEXT("string"), TEXT("Default value to set"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("set_curve_value"), TEXT("Set curve keys on a module input"),
 		FMonolithActionHandler::CreateStatic(&HandleSetCurveValue),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name"))
 			.Required(TEXT("module_node"), TEXT("string"), TEXT("Module node name"))
 			.Required(TEXT("input"), TEXT("string"), TEXT("Input parameter name"))
@@ -1394,21 +2781,21 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("add_renderer"), TEXT("Add a renderer to an emitter"),
 		FMonolithActionHandler::CreateStatic(&HandleAddRenderer),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name"))
 			.Required(TEXT("class"), TEXT("string"), TEXT("Renderer class (e.g. Sprite, Mesh, Ribbon)"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("remove_renderer"), TEXT("Remove a renderer from an emitter"),
 		FMonolithActionHandler::CreateStatic(&HandleRemoveRenderer),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name"))
 			.Required(TEXT("renderer_index"), TEXT("integer"), TEXT("Index of the renderer to remove"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("set_renderer_material"), TEXT("Set renderer material"),
 		FMonolithActionHandler::CreateStatic(&HandleSetRendererMaterial),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name"))
 			.Required(TEXT("renderer_index"), TEXT("integer"), TEXT("Renderer index"))
 			.Required(TEXT("material"), TEXT("string"), TEXT("Material asset path"))
@@ -1416,7 +2803,7 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("set_renderer_property"), TEXT("Set a renderer property"),
 		FMonolithActionHandler::CreateStatic(&HandleSetRendererProperty),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name"))
 			.Required(TEXT("renderer_index"), TEXT("integer"), TEXT("Renderer index"))
 			.Required(TEXT("property"), TEXT("string"), TEXT("Property name"))
@@ -1425,14 +2812,14 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("get_renderer_bindings"), TEXT("Get renderer attribute bindings"),
 		FMonolithActionHandler::CreateStatic(&HandleGetRendererBindings),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name"))
 			.Required(TEXT("renderer_index"), TEXT("integer"), TEXT("Renderer index"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("set_renderer_binding"), TEXT("Set a renderer attribute binding"),
 		FMonolithActionHandler::CreateStatic(&HandleSetRendererBinding),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name"))
 			.Required(TEXT("renderer_index"), TEXT("integer"), TEXT("Renderer index"))
 			.Required(TEXT("binding_name"), TEXT("string"), TEXT("Binding property name"))
@@ -1443,12 +2830,12 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("list_emitters"), TEXT("List all emitters in a Niagara system"),
 		FMonolithActionHandler::CreateStatic(&HandleListEmitters),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("list_renderers"), TEXT("List all renderers on a specific emitter"),
 		FMonolithActionHandler::CreateStatic(&HandleListRenderers),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name"))
 			.Build());
 
@@ -1459,11 +2846,12 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 			.Optional(TEXT("search"), TEXT("string"), TEXT("Search keyword (e.g. 'gravity', 'color', 'velocity'). Omit to list all."))
 			.Optional(TEXT("usage"), TEXT("string"), TEXT("Filter by usage: 'module', 'dynamic_input', 'function'. Default: module."))
 			.Optional(TEXT("limit"), TEXT("integer"), TEXT("Max results (default: 50)"))
+			.Optional(TEXT("include_metadata"), TEXT("bool"), TEXT("Load each script to extract ModuleUsageBitmask, Category, Description (default: false — slower)"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("list_renderer_properties"), TEXT("List editable properties on a renderer"),
 		FMonolithActionHandler::CreateStatic(&HandleListRendererProperties),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name"))
 			.Required(TEXT("renderer_index"), TEXT("integer"), TEXT("Renderer index (from list_renderers)"))
 			.Build());
@@ -1472,13 +2860,13 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("batch_execute"), TEXT("Execute multiple operations in one transaction"),
 		FMonolithActionHandler::CreateStatic(&HandleBatchExecute),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("operations"), TEXT("array"), TEXT("Array of operation objects to execute"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("create_system_from_spec"), TEXT("Create a full system from JSON spec"),
 		FMonolithActionHandler::CreateStatic(&HandleCreateSystemFromSpec),
 		FParamSchemaBuilder()
-			.Required(TEXT("save_path"), TEXT("string"), TEXT("Asset save path, e.g. /Game/VFX/NS_MySystem"))
+			.RequiredAssetPath(TEXT("save_path"), TEXT("Asset save path, e.g. /Game/VFX/NS_MySystem"))
 			.Required(TEXT("spec"), TEXT("object"), TEXT("System specification (emitters, modules, renderers, user_parameters)"))
 			.Build());
 
@@ -1493,7 +2881,7 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("get_compiled_gpu_hlsl"), TEXT("Get compiled GPU HLSL for an emitter"),
 		FMonolithActionHandler::CreateStatic(&HandleGetCompiledGPUHLSL),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name"))
 			.Build());
 
@@ -1501,7 +2889,7 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("get_system_diagnostics"), TEXT("Get compile errors, warnings, renderer issues, and script stats"),
 		FMonolithActionHandler::CreateStatic(&HandleGetSystemDiagnostics),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Optional(TEXT("compile_first"), TEXT("boolean"), TEXT("Force synchronous compile before collecting diagnostics (default: true)"))
 			.Build());
 
@@ -1509,13 +2897,13 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("get_system_property"), TEXT("Read a system-level property (WarmupTime, bDeterminism, RandomSeed, etc.)"),
 		FMonolithActionHandler::CreateStatic(&HandleGetSystemProperty),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("property"), TEXT("string"), TEXT("Property name or snake_case alias: warmup_time, determinism, random_seed, max_pool_size, etc."))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("set_system_property"), TEXT("Set a system-level property (WarmupTime, bDeterminism, etc.)"),
 		FMonolithActionHandler::CreateStatic(&HandleSetSystemProperty),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("property"), TEXT("string"), TEXT("Property: WarmupTime, WarmupTickCount, WarmupTickDelta, bFixedTickDelta, FixedTickDeltaTime, bDeterminism, RandomSeed, bSupportLargeWorldCoordinates, bNeedsSortedSignificanceHandling, SignificanceHandlerLink, MaxPoolSize"))
 			.Required(TEXT("value"), TEXT("string"), TEXT("Property value"))
 			.Build());
@@ -1524,7 +2912,7 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("set_static_switch_value"), TEXT("Set a static switch value on a module"),
 		FMonolithActionHandler::CreateStatic(&HandleSetStaticSwitchValue),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name"))
 			.Required(TEXT("module_node"), TEXT("string"), TEXT("Module node name"))
 			.Required(TEXT("input"), TEXT("string"), TEXT("Static switch input name"))
@@ -1532,27 +2920,29 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 			.Build());
 
 	// --- Wave 2: Summary & Discovery (4 new) ---
-	Registry.RegisterAction(TEXT("niagara"), TEXT("get_system_summary"), TEXT("One-call overview of an entire Niagara system (emitters, params, renderers, module counts)"),
+	Registry.RegisterAction(TEXT("niagara"), TEXT("get_system_summary"), TEXT("One-call overview of an entire Niagara system, including emitter topology, event flow, location semantics, role hints, params, renderers, and module counts. AI guidance: start with compact for orientation; if emitters may be linked by events, switch to full before reasoning about where particles spawn or explode."),
 		FMonolithActionHandler::CreateStatic(&HandleGetSystemSummary),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
+			.Optional(TEXT("detail_level"), TEXT("string"), TEXT("Response verbosity: compact (default) or full. Compact returns topology and role hints without deep per-edge semantic payloads. If emitter-to-emitter event links may matter, prefer full."))
 			.Build());
-	Registry.RegisterAction(TEXT("niagara"), TEXT("get_emitter_summary"), TEXT("Deep view of a single emitter (modules per stage, renderers, properties)"),
+	Registry.RegisterAction(TEXT("niagara"), TEXT("get_emitter_summary"), TEXT("Deep view of a single emitter, including modules per stage, renderers, event flow, spawn-location semantics, and role hints. AI guidance: use full when this emitter may send or receive Niagara events from other emitters."),
 		FMonolithActionHandler::CreateStatic(&HandleGetEmitterSummary),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name or GUID"))
+			.Optional(TEXT("detail_level"), TEXT("string"), TEXT("Response verbosity: compact (default) or full. Compact keeps semantic fields shallow; full includes event/link and location-module details. If this emitter may participate in an event chain, prefer full."))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("list_emitter_properties"), TEXT("List all editable properties on FVersionedNiagaraEmitterData with current values"),
 		FMonolithActionHandler::CreateStatic(&HandleListEmitterProperties),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("get_module_input_value"), TEXT("Read the current override value for a specific module input"),
 		FMonolithActionHandler::CreateStatic(&HandleGetModuleInputValue),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name"))
 			.Required(TEXT("module_node"), TEXT("string"), TEXT("Module node GUID or name"))
 			.Required(TEXT("input"), TEXT("string"), TEXT("Input name (bare or Module. prefixed)"))
@@ -1562,7 +2952,7 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("configure_curve_keys"), TEXT("Set keys on a DataInterface curve input (NiagaraDataInterfaceCurve/ColorCurve). For plain float inputs use set_curve_value instead"),
 		FMonolithActionHandler::CreateStatic(&HandleConfigureCurveKeys),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name"))
 			.Required(TEXT("module_node"), TEXT("string"), TEXT("Module node GUID or name"))
 			.Required(TEXT("input"), TEXT("string"), TEXT("Input name that has a curve DI"))
@@ -1572,7 +2962,7 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("configure_data_interface"), TEXT("Set arbitrary properties on a DI attached to a module input via reflection"),
 		FMonolithActionHandler::CreateStatic(&HandleConfigureDataInterface),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name"))
 			.Required(TEXT("module_node"), TEXT("string"), TEXT("Module node GUID or name"))
 			.Required(TEXT("input"), TEXT("string"), TEXT("Input name"))
@@ -1583,13 +2973,13 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("duplicate_system"), TEXT("Clone an entire Niagara system to a new path"),
 		FMonolithActionHandler::CreateStatic(&HandleDuplicateSystem),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Source system asset path"))
-			.Required(TEXT("save_path"), TEXT("string"), TEXT("Destination path (e.g. /Game/VFX/NS_Fire_Copy)"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Source system asset path"))
+			.RequiredAssetPath(TEXT("save_path"), TEXT("Destination path (e.g. /Game/VFX/NS_Fire_Copy)"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("set_fixed_bounds"), TEXT("Set explicit bounds on system or emitter for GPU performance"),
 		FMonolithActionHandler::CreateStatic(&HandleSetFixedBounds),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Optional(TEXT("emitter"), TEXT("string"), TEXT("Emitter name (omit for system-level bounds)"))
 			.Required(TEXT("min"), TEXT("array"), TEXT("Min bounds [x, y, z]"))
 			.Required(TEXT("max"), TEXT("array"), TEXT("Max bounds [x, y, z]"))
@@ -1598,20 +2988,20 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("set_effect_type"), TEXT("Assign a UNiagaraEffectType for scalability and cull distance"),
 		FMonolithActionHandler::CreateStatic(&HandleSetEffectType),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("effect_type"), TEXT("string"), TEXT("Effect type asset path, or 'none' to clear"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("create_emitter"), TEXT("Add a minimal empty emitter to a system (no template needed)"),
 		FMonolithActionHandler::CreateStatic(&HandleCreateEmitter),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("name"), TEXT("string"), TEXT("Emitter name"))
 			.Optional(TEXT("sim_target"), TEXT("string"), TEXT("cpu or gpu (default: cpu)"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("export_system_spec"), TEXT("Reverse-engineer an existing system into create_system_from_spec-compatible JSON"),
 		FMonolithActionHandler::CreateStatic(&HandleExportSystemSpec),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Optional(TEXT("include_values"), TEXT("bool"), TEXT("Include current input override values (default: true)"))
 			.Build());
 
@@ -1619,7 +3009,7 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("add_dynamic_input"), TEXT("Attach a dynamic input script to a module input pin"),
 		FMonolithActionHandler::CreateStatic(&HandleAddDynamicInput),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name"))
 			.Required(TEXT("module_node"), TEXT("string"), TEXT("Module node GUID or name"))
 			.Required(TEXT("input"), TEXT("string"), TEXT("Target module input name"))
@@ -1628,7 +3018,7 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("set_dynamic_input_value"), TEXT("Set an input value on a dynamic input node"),
 		FMonolithActionHandler::CreateStatic(&HandleSetDynamicInputValue),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name"))
 			.Required(TEXT("dynamic_input_node"), TEXT("string"), TEXT("GUID of the dynamic input node (from add_dynamic_input)"))
 			.Required(TEXT("input"), TEXT("string"), TEXT("Input name on the dynamic input"))
@@ -1643,26 +3033,26 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 			.Build());
 
 	// --- Wave 6: Advanced (3 new) ---
-	Registry.RegisterAction(TEXT("niagara"), TEXT("add_event_handler"), TEXT("Add an inter-emitter event handler (death, collision, location events)"),
+	Registry.RegisterAction(TEXT("niagara"), TEXT("add_event_handler"), TEXT("Add an inter-emitter event handler (death, collision, location events). This only creates the handler and its ParticleEventScript container. It does NOT auto-add ReceiveDeathEvent/ReceiveLocationEvent modules. source_emitter is required for inter-emitter event handlers; unresolved handlers are rejected instead of being created with an empty SourceEmitterID. If the handler must consume source payloads such as Position/Velocity/Color, add the matching Receive<Event> module to the particle_event script and set the needed payload fields to Apply. For death-triggered bursts like fireworks, Position usually must be Apply."),
 		FMonolithActionHandler::CreateStatic(&HandleAddEventHandler),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Target emitter that receives the event"))
 			.Required(TEXT("event_name"), TEXT("string"), TEXT("Event name (CollisionEvent, DeathEvent, LocationEvent)"))
-			.Optional(TEXT("source_emitter"), TEXT("string"), TEXT("Source emitter (omit for self-events)"))
+			.Optional(TEXT("source_emitter"), TEXT("string"), TEXT("Source emitter. Required for inter-emitter event handlers; omit only for intentional self-events."))
 			.Optional(TEXT("execution_mode"), TEXT("string"), TEXT("every_particle, spawned_particles, single_particle (default: every_particle)"))
 			.Optional(TEXT("max_events_per_frame"), TEXT("integer"), TEXT("Max events per frame (default: 0 = unlimited)"))
 			.Optional(TEXT("spawn_number"), TEXT("integer"), TEXT("Spawn number for spawned_particles mode (default: 0)"))
 			.Build());
-	Registry.RegisterAction(TEXT("niagara"), TEXT("validate_system"), TEXT("Pre-compile validation: check for common misconfigurations"),
+	Registry.RegisterAction(TEXT("niagara"), TEXT("validate_system"), TEXT("Pre-compile validation: check common misconfigurations plus inter-emitter event-chain, spawn-location, and persistent-id issues"),
 		FMonolithActionHandler::CreateStatic(&HandleValidateSystem),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("add_simulation_stage"), TEXT("Add a simulation stage to an emitter"),
 		FMonolithActionHandler::CreateStatic(&HandleAddSimulationStage),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name"))
 			.Required(TEXT("name"), TEXT("string"), TEXT("Stage name"))
 			.Optional(TEXT("iteration_source"), TEXT("string"), TEXT("particles or data_interface (default: particles)"))
@@ -1674,7 +3064,7 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 		TEXT("Add a spawn shape (Cylinder, Sphere, Box, Cone, Torus) to an emitter with automatic switch setup"),
 		FMonolithActionHandler::CreateStatic(&HandleSetSpawnShape),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name"))
 			.Required(TEXT("shape"), TEXT("string"), TEXT("Shape type: Cylinder, Sphere, Box, Cone, Torus"))
 			.Optional(TEXT("params"), TEXT("object"), TEXT("Shape parameters (radius, height, surface_only, etc.)"))
@@ -1685,14 +3075,14 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("list_dynamic_inputs"), TEXT("List dynamic inputs attached to a module's inputs"),
 		FMonolithActionHandler::CreateStatic(&HandleListDynamicInputs),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name"))
 			.Required(TEXT("module_node"), TEXT("string"), TEXT("Module node GUID"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("get_dynamic_input_tree"), TEXT("Get recursive tree of all inputs on a module showing dynamic input structure"),
 		FMonolithActionHandler::CreateStatic(&HandleGetDynamicInputTree),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name"))
 			.Required(TEXT("module_node"), TEXT("string"), TEXT("Module node GUID"))
 			.Optional(TEXT("max_depth"), TEXT("integer"), TEXT("Max recursion depth (default: 10)"))
@@ -1700,7 +3090,7 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("remove_dynamic_input"), TEXT("Remove a dynamic input from a module pin, cleaning up sub-nodes"),
 		FMonolithActionHandler::CreateStatic(&HandleRemoveDynamicInput),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name"))
 			.Optional(TEXT("module_node"), TEXT("string"), TEXT("Module node GUID (required with input)"))
 			.Optional(TEXT("input"), TEXT("string"), TEXT("Input name on the module (required with module_node)"))
@@ -1709,7 +3099,7 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("get_dynamic_input_value"), TEXT("Read a value from a dynamic input sub-pin"),
 		FMonolithActionHandler::CreateStatic(&HandleGetDynamicInputValue),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name"))
 			.Required(TEXT("dynamic_input_node"), TEXT("string"), TEXT("GUID of the dynamic input node"))
 			.Required(TEXT("input"), TEXT("string"), TEXT("Input name on the dynamic input"))
@@ -1717,21 +3107,21 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("get_dynamic_input_inputs"), TEXT("Discover inputs on an unattached dynamic input script"),
 		FMonolithActionHandler::CreateStatic(&HandleGetDynamicInputInputs),
 		FParamSchemaBuilder()
-			.Required(TEXT("script_path"), TEXT("string"), TEXT("Asset path to the dynamic input script"))
+			.RequiredAssetPath(TEXT("script_path"), TEXT("Asset path to the dynamic input script"))
 			.Build());
 
 	// --- Phase 4: Module & Emitter Management (2 new) ---
 	Registry.RegisterAction(TEXT("niagara"), TEXT("rename_emitter"), TEXT("Rename an emitter in a system"),
 		FMonolithActionHandler::CreateStatic(&HandleRenameEmitter),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Current emitter name or handle ID"))
 			.Required(TEXT("name"), TEXT("string"), TEXT("New emitter name"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("get_emitter_property"), TEXT("Read a single emitter property by name"),
 		FMonolithActionHandler::CreateStatic(&HandleGetEmitterProperty),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name"))
 			.Required(TEXT("property"), TEXT("string"), TEXT("Property name or snake_case alias (sim_target, local_space, determinism, bounds_mode, random_seed, allocation_mode, pre_allocation_count, requires_persistent_ids, max_gpu_particles_spawn_per_frame)"))
 			.Build());
@@ -1744,7 +3134,7 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("set_renderer_mesh"), TEXT("Assign a StaticMesh to a MeshRenderer slot with optional scale/rotation/pivot"),
 		FMonolithActionHandler::CreateStatic(&HandleSetRendererMesh),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name"))
 			.Required(TEXT("renderer_index"), TEXT("integer"), TEXT("Renderer index"))
 			.Required(TEXT("mesh"), TEXT("string"), TEXT("StaticMesh asset path"))
@@ -1756,7 +3146,7 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("configure_ribbon"), TEXT("High-level ribbon/trail/beam setup with presets (trail, beam, lightning, tube)"),
 		FMonolithActionHandler::CreateStatic(&HandleConfigureRibbon),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name"))
 			.Required(TEXT("renderer_index"), TEXT("integer"), TEXT("Ribbon renderer index"))
 			.Optional(TEXT("preset"), TEXT("string"), TEXT("Preset: trail, beam, lightning, tube"))
@@ -1774,7 +3164,7 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("configure_subuv"), TEXT("Set up SubUV/flipbook animation on a sprite renderer"),
 		FMonolithActionHandler::CreateStatic(&HandleConfigureSubUV),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name"))
 			.Required(TEXT("renderer_index"), TEXT("integer"), TEXT("Sprite renderer index"))
 			.Required(TEXT("columns"), TEXT("integer"), TEXT("Number of columns in the flipbook"))
@@ -1790,13 +3180,13 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("get_event_handlers"), TEXT("Read all event handlers on an emitter with full properties"),
 		FMonolithActionHandler::CreateStatic(&HandleGetEventHandlers),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name or handle ID"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("set_event_handler_property"), TEXT("Modify an event handler property (ExecutionMode, SpawnNumber, MaxEventsPerFrame, SourceEventName, etc.)"),
 		FMonolithActionHandler::CreateStatic(&HandleSetEventHandlerProperty),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name or handle ID"))
 			.Required(TEXT("property"), TEXT("string"), TEXT("Property: ExecutionMode, SpawnNumber, MaxEventsPerFrame, SourceEventName, bRandomSpawnNumber, MinSpawnNumber, UpdateAttributeInitialValues"))
 			.Required(TEXT("value"), TEXT("any"), TEXT("Value to set"))
@@ -1806,7 +3196,7 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("remove_event_handler"), TEXT("Remove an event handler from an emitter"),
 		FMonolithActionHandler::CreateStatic(&HandleRemoveEventHandler),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name or handle ID"))
 			.Optional(TEXT("handler_index"), TEXT("integer"), TEXT("Event handler index"))
 			.Optional(TEXT("usage_id"), TEXT("string"), TEXT("Event handler script usage ID (alternative to handler_index)"))
@@ -1814,13 +3204,13 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("get_simulation_stages"), TEXT("Read all simulation stages on an emitter with full properties"),
 		FMonolithActionHandler::CreateStatic(&HandleGetSimulationStages),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name or handle ID"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("set_simulation_stage_property"), TEXT("Modify a simulation stage property (IterationSource, NumIterations, SimulationStageName, etc.)"),
 		FMonolithActionHandler::CreateStatic(&HandleSetSimulationStageProperty),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name or handle ID"))
 			.Required(TEXT("property"), TEXT("string"), TEXT("Property name (UProperty or snake_case alias)"))
 			.Required(TEXT("value"), TEXT("any"), TEXT("Value to set"))
@@ -1830,7 +3220,7 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("remove_simulation_stage"), TEXT("Remove a simulation stage from an emitter"),
 		FMonolithActionHandler::CreateStatic(&HandleRemoveSimulationStage),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name or handle ID"))
 			.Optional(TEXT("stage_index"), TEXT("integer"), TEXT("Simulation stage index"))
 			.Optional(TEXT("stage_name"), TEXT("string"), TEXT("Simulation stage name (alternative to stage_index)"))
@@ -1838,7 +3228,7 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("get_module_output_parameters"), TEXT("Discover what particle attributes a module writes to (output variables)"),
 		FMonolithActionHandler::CreateStatic(&HandleGetModuleOutputParameters),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name or handle ID"))
 			.Required(TEXT("module_node"), TEXT("string"), TEXT("Module node GUID"))
 			.Build());
@@ -1847,31 +3237,31 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("create_npc"), TEXT("Create a Niagara Parameter Collection (NPC) asset"),
 		FMonolithActionHandler::CreateStatic(&HandleCreateNPC),
 		FParamSchemaBuilder()
-			.Required(TEXT("save_path"), TEXT("string"), TEXT("Path to save the NPC (e.g. /Game/VFX/NPC_Global)"))
+			.RequiredAssetPath(TEXT("save_path"), TEXT("Path to save the NPC (e.g. /Game/VFX/NPC_Global)"))
 			.Required(TEXT("namespace"), TEXT("string"), TEXT("FName namespace for the collection"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("get_npc"), TEXT("Read all parameters and defaults from a Niagara Parameter Collection"),
 		FMonolithActionHandler::CreateStatic(&HandleGetNPC),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("NPC asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("NPC asset path"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("add_npc_parameter"), TEXT("Add a parameter to a Niagara Parameter Collection"),
 		FMonolithActionHandler::CreateStatic(&HandleAddNPCParameter),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("NPC asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("NPC asset path"))
 			.Required(TEXT("name"), TEXT("string"), TEXT("Parameter name"))
 			.Required(TEXT("type"), TEXT("string"), TEXT("Parameter type (float, int, bool, vec2, vec3, vec4, color, position)"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("remove_npc_parameter"), TEXT("Remove a parameter from a Niagara Parameter Collection"),
 		FMonolithActionHandler::CreateStatic(&HandleRemoveNPCParameter),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("NPC asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("NPC asset path"))
 			.Required(TEXT("name"), TEXT("string"), TEXT("Parameter name to remove"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("set_npc_default"), TEXT("Set the default value for a parameter in a Niagara Parameter Collection"),
 		FMonolithActionHandler::CreateStatic(&HandleSetNPCDefault),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("NPC asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("NPC asset path"))
 			.Required(TEXT("name"), TEXT("string"), TEXT("Parameter name"))
 			.Required(TEXT("value"), TEXT("any"), TEXT("Default value (number, bool, or {x,y,z}/{r,g,b,a} object)"))
 			.Build());
@@ -1880,7 +3270,7 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("create_effect_type"), TEXT("Create a UNiagaraEffectType asset with optional initial settings"),
 		FMonolithActionHandler::CreateStatic(&HandleCreateEffectType),
 		FParamSchemaBuilder()
-			.Required(TEXT("save_path"), TEXT("string"), TEXT("Path to save the effect type (e.g. /Game/VFX/ET_Ambient)"))
+			.RequiredAssetPath(TEXT("save_path"), TEXT("Path to save the effect type (e.g. /Game/VFX/ET_Ambient)"))
 			.Optional(TEXT("cull_reaction"), TEXT("string"), TEXT("Deactivate, DeactivateImmediate, DeactivateResume, PauseResume (default: Deactivate)"))
 			.Optional(TEXT("update_frequency"), TEXT("string"), TEXT("Continuous, Low, Medium, High (default: Continuous)"))
 			.Optional(TEXT("max_distance"), TEXT("number"), TEXT("Significance max distance (default: 0 = no limit)"))
@@ -1888,12 +3278,12 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("get_effect_type"), TEXT("Read all settings from a UNiagaraEffectType asset"),
 		FMonolithActionHandler::CreateStatic(&HandleGetEffectType),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Effect type asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Effect type asset path"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("set_effect_type_property"), TEXT("Set a property on a UNiagaraEffectType via reflection"),
 		FMonolithActionHandler::CreateStatic(&HandleSetEffectTypeProperty),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Effect type asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Effect type asset path"))
 			.Required(TEXT("property"), TEXT("string"), TEXT("Property name (CullReaction, UpdateFrequency, SignificanceHandler, etc.)"))
 			.Required(TEXT("value"), TEXT("any"), TEXT("Property value"))
 			.Build());
@@ -1902,44 +3292,184 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 	Registry.RegisterAction(TEXT("niagara"), TEXT("get_available_parameters"), TEXT("List all parameters available for binding in a system (user, engine, particle, emitter, system attributes)"),
 		FMonolithActionHandler::CreateStatic(&HandleGetAvailableParameters),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Optional(TEXT("emitter"), TEXT("string"), TEXT("Emitter name (to include particle/emitter-scoped attributes)"))
 			.Optional(TEXT("usage"), TEXT("string"), TEXT("Filter by context: user, engine, particle, emitter, system, or all (default: all)"))
 			.Build());
 
-	// --- Phase 6B: Preview (1 new) ---
+	// --- Phase 6B: Preview (1 new, QoL params added Phase 9) ---
 	Registry.RegisterAction(TEXT("niagara"), TEXT("preview_system"), TEXT("Capture a preview screenshot of a Niagara system via editor preview scene"),
 		FMonolithActionHandler::CreateStatic(&HandlePreviewSystem),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Optional(TEXT("seek_time"), TEXT("number"), TEXT("Simulation time to seek to before capture (default: 1.0)"))
 			.Optional(TEXT("resolution"), TEXT("string"), TEXT("Resolution as WxH string (default: 512x512)"))
-			.Optional(TEXT("output_path"), TEXT("string"), TEXT("Absolute output file path (default: auto-generated in Saved/Screenshots/Monolith)"))
+			.OptionalDiskPath(TEXT("output_path"), TEXT("Absolute output file path (default: auto-generated in Saved/Screenshots/Monolith)"))
+			.Optional(TEXT("camera_angle"), TEXT("string"), TEXT("Camera preset: front, top, three_quarter, side (default: three_quarter)"))
+			.Optional(TEXT("background_color"), TEXT("array"), TEXT("Background color [R,G,B,A] in 0-1 range (default: [0,0,0,1])"))
+			.Optional(TEXT("auto_fit"), TEXT("bool"), TEXT("Auto-compute camera distance from system bounds (default: true)"))
 			.Build());
 
 	// --- Phase 7: Advanced Features (3 new) ---
 	Registry.RegisterAction(TEXT("niagara"), TEXT("diff_systems"), TEXT("Compare two Niagara systems and return structured diff of emitters, modules, inputs, renderers, parameters, properties"),
 		FMonolithActionHandler::CreateStatic(&HandleDiffSystems),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path_a"), TEXT("string"), TEXT("First Niagara system asset path"))
-			.Required(TEXT("asset_path_b"), TEXT("string"), TEXT("Second Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path_a"), TEXT("First Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path_b"), TEXT("Second Niagara system asset path"))
 			.Optional(TEXT("detail_level"), TEXT("string"), TEXT("summary or full (default: full)"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("save_emitter_as_template"), TEXT("Extract a configured emitter from a system and save as standalone emitter asset"),
 		FMonolithActionHandler::CreateStatic(&HandleSaveEmitterAsTemplate),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Source Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Source Niagara system asset path"))
 			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name or handle ID to extract"))
-			.Required(TEXT("save_path"), TEXT("string"), TEXT("Target asset path for standalone emitter (e.g. /Game/VFX/Templates/E_MyTemplate)"))
+			.RequiredAssetPath(TEXT("save_path"), TEXT("Target asset path for standalone emitter (e.g. /Game/VFX/Templates/E_MyTemplate)"))
 			.Build());
 	Registry.RegisterAction(TEXT("niagara"), TEXT("clone_module_overrides"), TEXT("Copy inline value overrides and bindings from one module to another (same script required)"),
 		FMonolithActionHandler::CreateStatic(&HandleCloneModuleOverrides),
 		FParamSchemaBuilder()
-			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Niagara system asset path"))
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Required(TEXT("source_emitter"), TEXT("string"), TEXT("Source emitter name or handle ID"))
 			.Required(TEXT("source_module"), TEXT("string"), TEXT("Source module node GUID"))
 			.Required(TEXT("target_emitter"), TEXT("string"), TEXT("Target emitter name or handle ID"))
 			.Required(TEXT("target_module"), TEXT("string"), TEXT("Target module node GUID"))
+			.Build());
+
+	// --- Phase 8: Expansion (4 new) ---
+	Registry.RegisterAction(TEXT("niagara"), TEXT("save_system"), TEXT("Save a Niagara asset (system, script, NPC, effect type) to disk"),
+		FMonolithActionHandler::CreateStatic(&HandleSaveSystem),
+		FParamSchemaBuilder()
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara asset path to save"))
+			.Optional(TEXT("only_if_dirty"), TEXT("bool"), TEXT("Only save if the asset has unsaved changes (default: true)"))
+			.Build());
+	Registry.RegisterAction(TEXT("niagara"), TEXT("get_static_switch_value"), TEXT("Get static switch value(s) on a module — omit input to list all switches"),
+		FMonolithActionHandler::CreateStatic(&HandleGetStaticSwitchValue),
+		FParamSchemaBuilder()
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
+			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name or handle ID"))
+			.Required(TEXT("module_node"), TEXT("string"), TEXT("Module node GUID"))
+			.Optional(TEXT("input"), TEXT("string"), TEXT("Static switch name — omit to list all"))
+			.Build());
+	Registry.RegisterAction(TEXT("niagara"), TEXT("import_system_spec"), TEXT("Overwrite an existing Niagara system with a JSON spec (removes all emitters/params, applies spec fresh)"),
+		FMonolithActionHandler::CreateStatic(&HandleImportSystemSpec),
+		FParamSchemaBuilder()
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Existing Niagara system to overwrite"))
+			.Required(TEXT("spec"), TEXT("object"), TEXT("System spec JSON (same format as create_system_from_spec)"))
+			.Optional(TEXT("mode"), TEXT("string"), TEXT("Import mode: overwrite or merge"))
+			.Build());
+
+	// --- Phase 9: Medium Priority Expansion (6 new) ---
+	Registry.RegisterAction(TEXT("niagara"), TEXT("get_di_properties"), TEXT("Inspect editable properties on a Niagara DataInterface class (CDO reflection)"),
+		FMonolithActionHandler::CreateStatic(&HandleGetDIProperties),
+		FParamSchemaBuilder()
+			.Required(TEXT("di_class"), TEXT("string"), TEXT("Data interface class name (e.g. NiagaraDataInterfaceColorCurve, SkelMesh, StaticMesh)"))
+			.Build());
+	Registry.RegisterAction(TEXT("niagara"), TEXT("clear_emitter_modules"), TEXT("Remove all modules from an emitter, optionally filtered by stage"),
+		FMonolithActionHandler::CreateStatic(&HandleClearEmitterModules),
+		FParamSchemaBuilder()
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
+			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name or handle ID"))
+			.Optional(TEXT("usage"), TEXT("string"), TEXT("Stage filter: particle_update, particle_spawn, emitter_update, emitter_spawn, or all (default: all)"))
+			.Build());
+	Registry.RegisterAction(TEXT("niagara"), TEXT("get_module_script_inputs"), TEXT("Introspect a module script's inputs WITHOUT adding it to an emitter"),
+		FMonolithActionHandler::CreateStatic(&HandleGetModuleScriptInputs),
+		FParamSchemaBuilder()
+			.RequiredAssetPath(TEXT("script_path"), TEXT("Module script asset path (e.g. /Niagara/Modules/Update/Forces/Gravity.Gravity)"))
+			.Build());
+	Registry.RegisterAction(TEXT("niagara"), TEXT("get_scalability_settings"), TEXT("Read scalability settings from a NiagaraEffectType asset"),
+		FMonolithActionHandler::CreateStatic(&HandleGetScalabilitySettings),
+		FParamSchemaBuilder()
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("NiagaraEffectType asset path"))
+			.Build());
+	Registry.RegisterAction(TEXT("niagara"), TEXT("set_scalability_settings"), TEXT("Set scalability settings on a NiagaraEffectType asset"),
+		FMonolithActionHandler::CreateStatic(&HandleSetScalabilitySettings),
+		FParamSchemaBuilder()
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("NiagaraEffectType asset path"))
+			.Required(TEXT("settings"), TEXT("array"), TEXT("Array of scalability configs: [{quality_levels:[0,1,...], max_distance, max_instances, max_system_instances}]"))
+			.Build());
+	Registry.RegisterAction(TEXT("niagara"), TEXT("list_systems"), TEXT("Search/list Niagara system assets in the project"),
+		FMonolithActionHandler::CreateStatic(&HandleListSystems),
+		FParamSchemaBuilder()
+			.Optional(TEXT("search"), TEXT("string"), TEXT("Keyword filter (tokenized, case-insensitive)"))
+			.OptionalAssetPath(TEXT("path"), TEXT("Content path filter (e.g. /Game/VFX)"))
+			.Optional(TEXT("limit"), TEXT("integer"), TEXT("Max results (default: 50)"))
+			.Build());
+
+	// --- Phase 10: Low Priority & QoL (3 new) ---
+	Registry.RegisterAction(TEXT("niagara"), TEXT("duplicate_module"), TEXT("Duplicate a module within or across emitters (copies script + all overrides)"),
+		FMonolithActionHandler::CreateStatic(&HandleDuplicateModule),
+		FParamSchemaBuilder()
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
+			.Required(TEXT("source_emitter"), TEXT("string"), TEXT("Source emitter name or handle ID"))
+			.Required(TEXT("source_module_node"), TEXT("string"), TEXT("Source module node GUID to duplicate"))
+			.Optional(TEXT("target_emitter"), TEXT("string"), TEXT("Target emitter (default: same as source)"))
+			.Optional(TEXT("target_usage"), TEXT("string"), TEXT("Target stage (default: same as source module)"))
+			.Optional(TEXT("target_stage_name"), TEXT("string"), TEXT("Simulation stage name when target_usage is particle_simulation_stage"))
+			.Optional(TEXT("usage_id"), TEXT("string"), TEXT("Simulation stage usage ID when targeting a specific stage"))
+			.Optional(TEXT("stage_index"), TEXT("integer"), TEXT("Simulation stage index when targeting a specific stage"))
+			.Optional(TEXT("target_index"), TEXT("integer"), TEXT("Insertion index in target stage (default: append)"))
+			.Build());
+	Registry.RegisterAction(TEXT("niagara"), TEXT("get_emitter_parent"), TEXT("Get the parent emitter asset of an emitter in a system (read-only)"),
+		FMonolithActionHandler::CreateStatic(&HandleGetEmitterParent),
+		FParamSchemaBuilder()
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
+			.Required(TEXT("emitter"), TEXT("string"), TEXT("Emitter name or handle ID"))
+			.Build());
+	Registry.RegisterAction(TEXT("niagara"), TEXT("rename_user_parameter"), TEXT("Rename a user parameter and update all module bindings that reference it"),
+		FMonolithActionHandler::CreateStatic(&HandleRenameUserParameter),
+		FParamSchemaBuilder()
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
+			.Required(TEXT("old_name"), TEXT("string"), TEXT("Current parameter name (with or without User. prefix)"))
+			.Required(TEXT("new_name"), TEXT("string"), TEXT("New parameter name (with or without User. prefix)"))
+			.Build());
+
+	// --- Tranche 2 (#64): read-only Search & Discovery + per-system DI (7 new) ---
+	Registry.RegisterAction(TEXT("niagara"), TEXT("search_by_parameter"), TEXT("Find Niagara systems exposing a user parameter whose name (case-insensitive) contains the query. Optional type filter."),
+		FMonolithActionHandler::CreateStatic(&HandleSearchByParameter),
+		FParamSchemaBuilder()
+			.Required(TEXT("parameter_name"), TEXT("string"), TEXT("Parameter name substring to match (case-insensitive, partial)"))
+			.Optional(TEXT("parameter_type"), TEXT("string"), TEXT("Optional type filter (e.g. float, Vector, LinearColor) matched against the parameter's type name"))
+			.OptionalAssetPath(TEXT("folder"), TEXT("Content path to restrict the scan (e.g. /Game/VFX)"))
+			.Optional(TEXT("limit"), TEXT("integer"), TEXT("Max matching systems (default: 50)"))
+			.Build());
+	Registry.RegisterAction(TEXT("niagara"), TEXT("search_by_data_interface"), TEXT("Find Niagara systems using a Data Interface whose class name (case-insensitive) contains the query. Per-system traversal via FNiagaraDataInterfaceUtilities::ForEachDataInterface."),
+		FMonolithActionHandler::CreateStatic(&HandleSearchByDataInterface),
+		FParamSchemaBuilder()
+			.Required(TEXT("di_class"), TEXT("string"), TEXT("Data interface class-name substring (e.g. NiagaraDataInterfaceCurve, Curve, Grid2D)"))
+			.OptionalAssetPath(TEXT("folder"), TEXT("Content path to restrict the scan (e.g. /Game/VFX)"))
+			.Optional(TEXT("limit"), TEXT("integer"), TEXT("Max matching systems (default: 50). NOTE: this action loads each system — limit + folder are the cost governors."))
+			.Build());
+	Registry.RegisterAction(TEXT("niagara"), TEXT("query_niagara"), TEXT("Structured-filter query over all systems. Conditions joined by AND, comma- or AND-separated: emitters>N / emitters<N / emitters=N, sim_target=GPU|CPU, has_renderer=<name>. Deterministic DSL, NOT natural language."),
+		FMonolithActionHandler::CreateStatic(&HandleQueryNiagara),
+		FParamSchemaBuilder()
+			.Required(TEXT("query_string"), TEXT("string"), TEXT("e.g. 'emitters=2, sim_target=GPU' or 'emitters>1 AND has_renderer=Mesh'"))
+			.OptionalAssetPath(TEXT("folder"), TEXT("Content path to restrict the scan (e.g. /Game/VFX)"))
+			.Optional(TEXT("limit"), TEXT("integer"), TEXT("Max matching systems (default: 50)"))
+			.Build());
+	Registry.RegisterAction(TEXT("niagara"), TEXT("find_similar_systems"), TEXT("Rank systems by structural similarity to a reference system. Score = weighted blend of emitter-count proximity, renderer-class-set Jaccard, and module-name-set Jaccard. Reference scores 1.0 against itself."),
+		FMonolithActionHandler::CreateStatic(&HandleFindSimilarSystems),
+		FParamSchemaBuilder()
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Reference Niagara system asset path"))
+			.Optional(TEXT("threshold"), TEXT("number"), TEXT("Minimum similarity score to include (0..1, default: 0.5)"))
+			.Optional(TEXT("limit"), TEXT("integer"), TEXT("Max ranked matches (default: 10)"))
+			.Build());
+	Registry.RegisterAction(TEXT("niagara"), TEXT("search_by_material"), TEXT("Find Niagara systems whose emitter renderers reference a given material. Walks each system's emitters' renderers' material bindings (Sprite/Ribbon/Mesh)."),
+		FMonolithActionHandler::CreateStatic(&HandleSearchByMaterial),
+		FParamSchemaBuilder()
+			.RequiredAssetPath(TEXT("material_path"), TEXT("Material / MaterialInterface asset path to find users of"))
+			.OptionalAssetPath(TEXT("folder"), TEXT("Content path to restrict the scan (e.g. /Game/VFX)"))
+			.Optional(TEXT("limit"), TEXT("integer"), TEXT("Max matching systems (default: 50). Loads each system — limit + folder are the cost governors."))
+			.Build());
+	Registry.RegisterAction(TEXT("niagara"), TEXT("find_niagara_references"), TEXT("Find all assets that reference a given Niagara asset, via the Asset Registry referencer graph (IAssetRegistry::GetReferencers)."),
+		FMonolithActionHandler::CreateStatic(&HandleFindNiagaraReferences),
+		FParamSchemaBuilder()
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara asset path to find referencers of"))
+			.Optional(TEXT("limit"), TEXT("integer"), TEXT("Max referencers returned (default: 100)"))
+			.Build());
+	Registry.RegisterAction(TEXT("niagara"), TEXT("list_system_data_interfaces"), TEXT("Enumerate the Data Interfaces actually USED BY a given system (per-system traversal via FNiagaraDataInterfaceUtilities::ForEachDataInterface). Distinct from get_di_properties (CDO-class reflection only)."),
+		FMonolithActionHandler::CreateStatic(&HandleListSystemDataInterfaces),
+		FParamSchemaBuilder()
+			.RequiredAssetPath(TEXT("asset_path"), TEXT("Niagara system asset path"))
 			.Build());
 }
 
@@ -1949,7 +3479,7 @@ void FMonolithNiagaraActions::RegisterActions(FMonolithToolRegistry& Registry)
 
 FMonolithActionResult FMonolithNiagaraActions::HandleAddEmitter(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	// Accept common alias names for the emitter asset path
 	FString EmitterAssetPath = Params->GetStringField(TEXT("emitter_asset"));
 	if (EmitterAssetPath.IsEmpty()) EmitterAssetPath = Params->GetStringField(TEXT("emitter_path"));
@@ -1979,8 +3509,26 @@ FMonolithActionResult FMonolithNiagaraActions::HandleAddEmitter(const TSharedPtr
 
 	// Use engine's full add-emitter path: AddEmitterHandle + RebuildEmitterNodes + SynchronizeOverviewGraph.
 	// Calling AddEmitterHandle alone leaves the emitter without graph nodes ("Data missing please force a recompile").
+	//
+	// If the source emitter is an emitter subobject owned by another NiagaraSystem, adding it directly keeps
+	// parent/merge chain references back to that foreign system's private emitter object. That can later crash
+	// during save or editor refresh. For embedded emitters, first duplicate without merging so the parent chain is severed.
+	UNiagaraEmitter* SafeEmitterAsset = EmitterAsset;
+	TStrongObjectPtr<UNiagaraEmitter> DetachedEmbeddedEmitter;
+	if (EmitterAsset->GetTypedOuter<UNiagaraSystem>() != nullptr)
+	{
+		DetachedEmbeddedEmitter.Reset(EmitterAsset->DuplicateWithoutMerging(GetTransientPackage()));
+		if (!DetachedEmbeddedEmitter.IsValid())
+		{
+			GEditor->EndTransaction();
+			return FMonolithActionResult::Error(FString::Printf(
+				TEXT("Failed to create detached copy of embedded emitter '%s' before add_emitter"), *EmitterAssetPath));
+		}
+
+		SafeEmitterAsset = DetachedEmbeddedEmitter.Get();
+	}
 	const FGuid NewHandleId = FNiagaraEditorUtilities::AddEmitterToSystem(
-		*System, *EmitterAsset, EmitterAsset->GetExposedVersion().VersionGuid);
+		*System, *SafeEmitterAsset, SafeEmitterAsset->GetExposedVersion().VersionGuid);
 
 	GEditor->EndTransaction();
 
@@ -2054,12 +3602,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleAddEmitter(const TSharedPtr
 
 	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
 	R->SetStringField(TEXT("handle_id"), NewHandleId.ToString());
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleRemoveEmitter(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 
 	UNiagaraSystem* System = LoadSystem(SystemPath);
@@ -2075,12 +3623,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleRemoveEmitter(const TShared
 	GEditor->EndTransaction();
 	System->RequestCompile(false);
 
-	return SuccessStr(TEXT("Emitter removed"));
+	return NA_SuccessStr(TEXT("Emitter removed"));
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleDuplicateEmitter(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString SourceHandleId = Params->GetStringField(TEXT("source_emitter"));
 	if (SourceHandleId.IsEmpty()) SourceHandleId = Params->GetStringField(TEXT("emitter"));
 	FString NewName = Params->HasField(TEXT("new_name")) ? Params->GetStringField(TEXT("new_name")) : FString();
@@ -2103,12 +3651,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleDuplicateEmitter(const TSha
 
 	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
 	R->SetStringField(TEXT("handle_id"), NewHandle.GetId().ToString());
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleSetEmitterEnabled(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	bool bEnabled = Params->GetBoolField(TEXT("enabled"));
 
@@ -2124,12 +3672,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetEmitterEnabled(const TSh
 	Handles[Index].SetIsEnabled(bEnabled, *System, true);
 	GEditor->EndTransaction();
 
-	return SuccessStr(bEnabled ? TEXT("Emitter enabled") : TEXT("Emitter disabled"));
+	return NA_SuccessStr(bEnabled ? TEXT("Emitter enabled") : TEXT("Emitter disabled"));
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleReorderEmitters(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	const TArray<TSharedPtr<FJsonValue>>& OrderArr = Params->GetArrayField(TEXT("order"));
 
 	UNiagaraSystem* System = LoadSystem(SystemPath);
@@ -2156,12 +3704,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleReorderEmitters(const TShar
 	GEditor->EndTransaction();
 	System->RequestCompile(false);
 
-	return SuccessStr(TEXT("Emitters reordered"));
+	return NA_SuccessStr(TEXT("Emitters reordered"));
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleSetEmitterProperty(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	FString PropertyName = Params->GetStringField(TEXT("property"));
 	if (PropertyName.IsEmpty()) PropertyName = Params->GetStringField(TEXT("property_name"));
@@ -2260,12 +3808,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetEmitterProperty(const TS
 
 	GEditor->EndTransaction();
 	if (bOk) System->RequestCompile(false);
-	return bOk ? SuccessStr(TEXT("Property set")) : FMonolithActionResult::Error(TEXT("Unknown property"));
+	return bOk ? NA_SuccessStr(TEXT("Property set")) : FMonolithActionResult::Error(TEXT("Unknown property"));
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleRequestCompile(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	UNiagaraSystem* System = LoadSystem(SystemPath);
 	if (!System) return FMonolithActionResult::Error(TEXT("Failed to load system"));
 
@@ -2277,7 +3825,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleRequestCompile(const TShare
 	{
 		System->WaitForCompilationComplete();
 	}
-	return SuccessStr(TEXT("Compile requested"));
+	return NA_SuccessStr(TEXT("Compile requested"));
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleCreateSystem(const TSharedPtr<FJsonObject>& Params)
@@ -2285,28 +3833,29 @@ FMonolithActionResult FMonolithNiagaraActions::HandleCreateSystem(const TSharedP
 	FString SavePath = Params->GetStringField(TEXT("save_path"));
 	FString TemplatePath = Params->HasField(TEXT("template")) ? Params->GetStringField(TEXT("template")) : FString();
 
+	// Validate the destination before loading the template or touching AssetTools —
+	// a malformed path (e.g. "//Game/Foo") asserts inside CreatePackage.
+	if (const FString PathError = MonolithCore::ValidatePackagePath(SavePath); !PathError.IsEmpty())
+	{
+		return FMonolithActionResult::Error(PathError);
+	}
+
 	if (!TemplatePath.IsEmpty())
 	{
 		UNiagaraSystem* Template = FMonolithAssetUtils::LoadAssetByPath<UNiagaraSystem>(TemplatePath);
 		if (!Template) return FMonolithActionResult::Error(TEXT("Failed to load template"));
 
-		FString PackagePath, AssetName;
-		int32 LastSlash;
-		if (!SavePath.FindLastChar('/', LastSlash)) return FMonolithActionResult::Error(TEXT("Invalid save path"));
-		PackagePath = SavePath.Left(LastSlash);
-		AssetName = SavePath.Mid(LastSlash + 1);
+		const FString PackagePath = FPackageName::GetLongPackagePath(SavePath);
+		const FString AssetName = FPackageName::GetLongPackageAssetName(SavePath);
 
 		IAssetTools& AT = FModuleManager::LoadModuleChecked<FAssetToolsModule>("AssetTools").Get();
 		UObject* Dup = AT.DuplicateAsset(AssetName, PackagePath, Template);
 		if (!Dup) return FMonolithActionResult::Error(TEXT("Failed to duplicate template"));
-		return SuccessStr(Dup->GetPathName());
+		return NA_SuccessStr(Dup->GetPathName());
 	}
 
-	FString PackagePath, AssetName;
-	int32 LastSlash;
-	if (!SavePath.FindLastChar('/', LastSlash)) return FMonolithActionResult::Error(TEXT("Invalid save path"));
-	PackagePath = SavePath.Left(LastSlash);
-	AssetName = SavePath.Mid(LastSlash + 1);
+	const FString PackagePath = FPackageName::GetLongPackagePath(SavePath);
+	const FString AssetName = FPackageName::GetLongPackageAssetName(SavePath);
 
 	FString FullPath = PackagePath / AssetName;
 	UPackage* Pkg = CreatePackage(*FullPath);
@@ -2333,7 +3882,60 @@ FMonolithActionResult FMonolithNiagaraActions::HandleCreateSystem(const TSharedP
 		UPackage::SavePackage(Pkg, NS, *PackageFilename, SaveArgs);
 	}
 
-	return SuccessStr(NS->GetPathName());
+	return NA_SuccessStr(NS->GetPathName());
+}
+
+FMonolithActionResult FMonolithNiagaraActions::HandleCreateStatelessEmitter(const TSharedPtr<FJsonObject>& Params)
+{
+	// Phase 1 — create a standalone Lightweight (stateless) Emitter asset.
+	//
+	// IRON LAW 1 NOTE: the plan flagged `UNiagaraStatelessEmitterFactoryNew` as an
+	// unverified convention guess. source_query confirms NO such factory exists in
+	// UE 5.7 — only `UNiagaraStatelessEmitterTemplateFactoryNew` (a different class,
+	// creates `UNiagaraStatelessEmitterTemplate`, gated by a console var). In the
+	// engine, `UNiagaraStatelessEmitter` is always created via direct `NewObject` as
+	// a sub-object of a `UNiagaraSystem` (NiagaraEmitterHandle.cpp:219,
+	// NiagaraSystemViewModel.cpp:653/:672). We mirror `HandleCreateSystem`'s
+	// package + NewObject pattern to author a standalone .uasset whose top-level
+	// object is the stateless emitter itself.
+	FString SavePath = Params->GetStringField(TEXT("save_path"));
+
+	if (const FString PathError = MonolithCore::ValidatePackagePath(SavePath); !PathError.IsEmpty())
+	{
+		return FMonolithActionResult::Error(PathError);
+	}
+
+	const FString PackagePath = FPackageName::GetLongPackagePath(SavePath);
+	const FString AssetName = FPackageName::GetLongPackageAssetName(SavePath);
+
+	FString FullPath = PackagePath / AssetName;
+	UPackage* Pkg = CreatePackage(*FullPath);
+	if (!Pkg) return FMonolithActionResult::Error(TEXT("Failed to create package"));
+
+	// Resolve UNiagaraStatelessEmitter's UClass at runtime via FindObject — its
+	// header lives under Niagara/Internal/ which is intentionally not exposed to
+	// dependent modules. Standard UE pattern for cross-plugin private-type access.
+	UClass* StatelessClass = FindObject<UClass>(nullptr, TEXT("/Script/Niagara.NiagaraStatelessEmitter"));
+	if (!StatelessClass) return FMonolithActionResult::Error(TEXT("UNiagaraStatelessEmitter UClass not found - Niagara plugin may not be loaded"));
+
+	UObject* Emitter = NewObject<UObject>(
+		Pkg, StatelessClass, FName(*AssetName), RF_Public | RF_Standalone | RF_Transactional);
+	if (!Emitter) return FMonolithActionResult::Error(TEXT("Failed to create stateless emitter"));
+
+	FAssetRegistryModule::AssetCreated(Emitter);
+	Pkg->MarkPackageDirty();
+
+	// Save to disk immediately so the .uasset file exists. Mirrors HandleCreateSystem.
+	FString PackageFilename;
+	if (FPackageName::TryConvertLongPackageNameToFilename(Pkg->GetName(), PackageFilename, FPackageName::GetAssetPackageExtension()))
+	{
+		FSavePackageArgs SaveArgs;
+		SaveArgs.TopLevelFlags = RF_Public | RF_Standalone;
+		SaveArgs.Error = GError;
+		UPackage::SavePackage(Pkg, Emitter, *PackageFilename, SaveArgs);
+	}
+
+	return NA_SuccessStr(Emitter->GetPathName());
 }
 
 // ============================================================================
@@ -2342,7 +3944,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleCreateSystem(const TSharedP
 
 FMonolithActionResult FMonolithNiagaraActions::HandleGetOrderedModules(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	FString ScriptUsage = Params->GetStringField(TEXT("usage"));
 
@@ -2351,6 +3953,8 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetOrderedModules(const TSh
 
 	// Determine which usages to query
 	TArray<ENiagaraScriptUsage> UsagesToQuery;
+	TArray<TPair<FGuid, FString>> SimulationStagesToQuery;
+	TArray<TPair<FGuid, FString>> EventHandlersToQuery;
 	if (ScriptUsage.IsEmpty())
 	{
 		// No usage specified — return ALL stages
@@ -2358,6 +3962,29 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetOrderedModules(const TSh
 			ENiagaraScriptUsage::EmitterSpawnScript, ENiagaraScriptUsage::EmitterUpdateScript,
 			ENiagaraScriptUsage::ParticleSpawnScript, ENiagaraScriptUsage::ParticleUpdateScript,
 		};
+
+		if (!EmitterHandleId.IsEmpty())
+		{
+			const int32 EmitterIdx = FindEmitterHandleIndex(System, EmitterHandleId);
+			if (EmitterIdx != INDEX_NONE)
+			{
+				FVersionedNiagaraEmitterData* ED = System->GetEmitterHandles()[EmitterIdx].GetEmitterData();
+				if (ED)
+				{
+					for (const FNiagaraEventScriptProperties& Handler : ED->GetEventHandlers())
+					{
+						if (!Handler.Script) continue;
+						EventHandlersToQuery.Add(TPair<FGuid, FString>(Handler.Script->GetUsageId(), Handler.SourceEventName.ToString()));
+					}
+
+					for (UNiagaraSimulationStageBase* Stage : ED->GetSimulationStages())
+					{
+						if (!Stage || !Stage->Script) continue;
+						SimulationStagesToQuery.Add(TPair<FGuid, FString>(Stage->Script->GetUsageId(), Stage->SimulationStageName.ToString()));
+					}
+				}
+			}
+		}
 	}
 	else
 	{
@@ -2365,10 +3992,36 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetOrderedModules(const TSh
 		if (!ResolveScriptUsage(ScriptUsage, Usage))
 		{
 			return FMonolithActionResult::Error(FString::Printf(
-				TEXT("Unrecognized usage '%s'. Valid values: system_spawn, system_update, emitter_spawn, emitter_update, particle_spawn (or spawn), particle_update (or update)"),
+				TEXT("Unrecognized usage '%s'. Valid values: system_spawn, system_update, emitter_spawn, emitter_update, particle_spawn (or spawn), particle_update (or update), particle_event (or event), particle_simulation_stage (or simulation_stage)"),
 				*ScriptUsage));
 		}
-		UsagesToQuery.Add(Usage);
+
+		if (Usage == ENiagaraScriptUsage::ParticleSimulationStageScript)
+		{
+			FGuid UsageId;
+			FString StageName;
+			FString StageError;
+			if (!ResolveSimulationStageSelector(System, EmitterHandleId, Params, UsageId, &StageName, &StageError))
+			{
+				return FMonolithActionResult::Error(StageError);
+			}
+			SimulationStagesToQuery.Add(TPair<FGuid, FString>(UsageId, StageName));
+		}
+		else if (Usage == ENiagaraScriptUsage::ParticleEventScript)
+		{
+			FGuid UsageId;
+			FString EventName;
+			FString EventError;
+			if (!ResolveEventHandlerSelector(System, EmitterHandleId, Params, UsageId, &EventName, &EventError))
+			{
+				return FMonolithActionResult::Error(EventError);
+			}
+			EventHandlersToQuery.Add(TPair<FGuid, FString>(UsageId, EventName));
+		}
+		else
+		{
+			UsagesToQuery.Add(Usage);
+		}
 	}
 
 	TArray<TSharedPtr<FJsonValue>> Arr;
@@ -2396,12 +4049,64 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetOrderedModules(const TSh
 			Arr.Add(MakeShared<FJsonValueObject>(M));
 		}
 	}
-	return SuccessStr(JsonArrayToString(Arr));
+
+	for (const TPair<FGuid, FString>& StageEntry : SimulationStagesToQuery)
+	{
+		UNiagaraNodeOutput* OutputNode = FindOutputNode(System, EmitterHandleId,
+			ENiagaraScriptUsage::ParticleSimulationStageScript, StageEntry.Key);
+		if (!OutputNode) continue;
+
+		TArray<UNiagaraNodeFunctionCall*> ModuleNodes;
+		MonolithNiagaraHelpers::GetOrderedModuleNodes(*OutputNode, ModuleNodes);
+		for (int32 i = 0; i < ModuleNodes.Num(); ++i)
+		{
+			UNiagaraNodeFunctionCall* N = ModuleNodes[i];
+			if (!N) continue;
+			TSharedRef<FJsonObject> M = MakeShared<FJsonObject>();
+			M->SetStringField(TEXT("node_guid"), N->NodeGuid.ToString());
+			M->SetStringField(TEXT("function_name"), N->GetFunctionName());
+			M->SetNumberField(TEXT("index"), i);
+			M->SetStringField(TEXT("usage"), TEXT("particle_simulation_stage"));
+			if (!StageEntry.Value.IsEmpty()) M->SetStringField(TEXT("stage_name"), StageEntry.Value);
+			M->SetStringField(TEXT("usage_id"), StageEntry.Key.ToString());
+			TOptional<bool> bEn = MonolithNiagaraHelpers::GetModuleIsEnabled(*N);
+			M->SetBoolField(TEXT("enabled"), bEn.IsSet() ? bEn.GetValue() : true);
+			if (N->FunctionScript) M->SetStringField(TEXT("script_path"), N->FunctionScript->GetPathName());
+			Arr.Add(MakeShared<FJsonValueObject>(M));
+		}
+	}
+
+	for (const TPair<FGuid, FString>& HandlerEntry : EventHandlersToQuery)
+	{
+		UNiagaraNodeOutput* OutputNode = FindOutputNode(System, EmitterHandleId,
+			ENiagaraScriptUsage::ParticleEventScript, HandlerEntry.Key);
+		if (!OutputNode) continue;
+
+		TArray<UNiagaraNodeFunctionCall*> ModuleNodes;
+		MonolithNiagaraHelpers::GetOrderedModuleNodes(*OutputNode, ModuleNodes);
+		for (int32 i = 0; i < ModuleNodes.Num(); ++i)
+		{
+			UNiagaraNodeFunctionCall* N = ModuleNodes[i];
+			if (!N) continue;
+			TSharedRef<FJsonObject> M = MakeShared<FJsonObject>();
+			M->SetStringField(TEXT("node_guid"), N->NodeGuid.ToString());
+			M->SetStringField(TEXT("function_name"), N->GetFunctionName());
+			M->SetNumberField(TEXT("index"), i);
+			M->SetStringField(TEXT("usage"), TEXT("particle_event"));
+			if (!HandlerEntry.Value.IsEmpty()) M->SetStringField(TEXT("event_name"), HandlerEntry.Value);
+			M->SetStringField(TEXT("usage_id"), HandlerEntry.Key.ToString());
+			TOptional<bool> bEn = MonolithNiagaraHelpers::GetModuleIsEnabled(*N);
+			M->SetBoolField(TEXT("enabled"), bEn.IsSet() ? bEn.GetValue() : true);
+			if (N->FunctionScript) M->SetStringField(TEXT("script_path"), N->FunctionScript->GetPathName());
+			Arr.Add(MakeShared<FJsonValueObject>(M));
+		}
+	}
+	return NA_SuccessStr(JsonArrayToString(Arr));
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleGetModuleInputs(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	FString ModuleNodeGuid = Params->GetStringField(TEXT("module_node"));
 	if (ModuleNodeGuid.IsEmpty()) ModuleNodeGuid = Params->GetStringField(TEXT("module_name"));
@@ -2542,12 +4247,16 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetModuleInputs(const TShar
 		}
 	}
 
-	return SuccessStr(JsonArrayToString(Arr));
+	return NA_SuccessStr(JsonArrayToString(Arr));
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleGetModuleGraph(const TSharedPtr<FJsonObject>& Params)
 {
 	FString ScriptPath = Params->GetStringField(TEXT("script_path"));
+	// Opt-in link topology. Default false so the response stays byte-identical to the
+	// pre-`links` shape for every existing caller.
+	const bool bIncludeLinks = Params->HasField(TEXT("links")) && Params->GetBoolField(TEXT("links"));
+
 	UNiagaraScript* Script = LoadObject<UNiagaraScript>(nullptr, *ScriptPath);
 	if (!Script) return FMonolithActionResult::Error(TEXT("Failed to load script"));
 
@@ -2559,21 +4268,29 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetModuleGraph(const TShare
 	Res->SetStringField(TEXT("script_path"), ScriptPath);
 	Res->SetStringField(TEXT("script_usage"), StaticEnum<ENiagaraScriptUsage>()->GetNameStringByValue(static_cast<int64>(Script->GetUsage())));
 
+	// Edge accumulation for links=true. Every connection is reachable from BOTH of its
+	// endpoints, so the pin walk below sees each edge twice; SeenEdges deduplicates on a
+	// canonical (endpoint, endpoint) key so the array carries one entry per connection.
+	TArray<TSharedPtr<FJsonValue>> EdgesArr;
+	TSet<FString> SeenEdges;
+
 	TArray<TSharedPtr<FJsonValue>> NodesArr;
 	TArray<UEdGraphNode*> AllNodes;
 	Graph->GetNodesOfClass<UEdGraphNode>(AllNodes);
 	for (UEdGraphNode* Node : AllNodes)
 	{
-		TSharedRef<FJsonObject> NO = MakeShared<FJsonObject>();
-		NO->SetStringField(TEXT("node_guid"), Node->NodeGuid.ToString());
-		NO->SetStringField(TEXT("class"), Node->GetClass()->GetName());
-		NO->SetStringField(TEXT("title"), Node->GetNodeTitle(ENodeTitleType::FullTitle).ToString());
-		NO->SetNumberField(TEXT("pos_x"), Node->NodePosX);
-		NO->SetNumberField(TEXT("pos_y"), Node->NodePosY);
+		// Named NodeObj instead of NO to avoid Apple <objc/objc.h> macro `#define NO __objc_no`
+		// that leaks in transitively via ApplePlatformProcess.h on macOS and breaks compilation.
+		TSharedRef<FJsonObject> NodeObj = MakeShared<FJsonObject>();
+		NodeObj->SetStringField(TEXT("node_guid"), Node->NodeGuid.ToString());
+		NodeObj->SetStringField(TEXT("class"), Node->GetClass()->GetName());
+		NodeObj->SetStringField(TEXT("title"), Node->GetNodeTitle(ENodeTitleType::FullTitle).ToString());
+		NodeObj->SetNumberField(TEXT("pos_x"), Node->NodePosX);
+		NodeObj->SetNumberField(TEXT("pos_y"), Node->NodePosY);
 		if (UNiagaraNodeFunctionCall* FN = Cast<UNiagaraNodeFunctionCall>(Node))
 		{
-			NO->SetStringField(TEXT("function_name"), FN->GetFunctionName());
-			if (FN->FunctionScript) NO->SetStringField(TEXT("function_script"), FN->FunctionScript->GetPathName());
+			NodeObj->SetStringField(TEXT("function_name"), FN->GetFunctionName());
+			if (FN->FunctionScript) NodeObj->SetStringField(TEXT("function_script"), FN->FunctionScript->GetPathName());
 		}
 		TArray<TSharedPtr<FJsonValue>> PinsArr;
 		for (UEdGraphPin* Pin : Node->Pins)
@@ -2584,21 +4301,217 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetModuleGraph(const TShare
 			PO->SetStringField(TEXT("type"), Pin->PinType.PinCategory.ToString());
 			PO->SetStringField(TEXT("default_value"), Pin->DefaultValue);
 			PO->SetNumberField(TEXT("linked_count"), Pin->LinkedTo.Num());
+			if (bIncludeLinks)
+			{
+				// PinId is NOT unique on its own — copy-pasting a node duplicates its pin
+				// GUIDs — so an edge endpoint is always the (node_guid, pin_id) PAIR.
+				PO->SetStringField(TEXT("pin_id"), Pin->PinId.ToString());
+
+				const FString ThisEnd = Node->NodeGuid.ToString() + TEXT(":") + Pin->PinId.ToString();
+				for (UEdGraphPin* Linked : Pin->LinkedTo)
+				{
+					if (!Linked) continue;
+					UEdGraphNode* LinkedNode = Linked->GetOwningNodeUnchecked();
+					if (!LinkedNode) continue;
+
+					const FString OtherEnd = LinkedNode->NodeGuid.ToString() + TEXT(":") + Linked->PinId.ToString();
+					const bool bThisFirst = FCString::Strcmp(*ThisEnd, *OtherEnd) <= 0;
+					const FString EdgeKey = bThisFirst
+						? (ThisEnd + TEXT("|") + OtherEnd)
+						: (OtherEnd + TEXT("|") + ThisEnd);
+					if (SeenEdges.Contains(EdgeKey)) continue;
+					SeenEdges.Add(EdgeKey);
+
+					// Orient from -> to along data flow (output pin is the source). A
+					// malformed graph with matching directions falls back to the canonical
+					// key order so the orientation is still deterministic.
+					bool bThisIsSource = (Pin->Direction == EGPD_Output);
+					if (Pin->Direction == Linked->Direction) bThisIsSource = bThisFirst;
+
+					UEdGraphNode* FromNode = bThisIsSource ? Node : LinkedNode;
+					UEdGraphPin* FromPin = bThisIsSource ? Pin : Linked;
+					UEdGraphNode* ToNode = bThisIsSource ? LinkedNode : Node;
+					UEdGraphPin* ToPin = bThisIsSource ? Linked : Pin;
+
+					TSharedRef<FJsonObject> EdgeObj = MakeShared<FJsonObject>();
+					EdgeObj->SetStringField(TEXT("from_node_guid"), FromNode->NodeGuid.ToString());
+					EdgeObj->SetStringField(TEXT("from_pin_id"), FromPin->PinId.ToString());
+					EdgeObj->SetStringField(TEXT("from_pin_name"), FromPin->PinName.ToString());
+					EdgeObj->SetStringField(TEXT("to_node_guid"), ToNode->NodeGuid.ToString());
+					EdgeObj->SetStringField(TEXT("to_pin_id"), ToPin->PinId.ToString());
+					EdgeObj->SetStringField(TEXT("to_pin_name"), ToPin->PinName.ToString());
+					EdgesArr.Add(MakeShared<FJsonValueObject>(EdgeObj));
+				}
+			}
 			PinsArr.Add(MakeShared<FJsonValueObject>(PO));
 		}
-		NO->SetArrayField(TEXT("pins"), PinsArr);
-		NodesArr.Add(MakeShared<FJsonValueObject>(NO));
+		NodeObj->SetArrayField(TEXT("pins"), PinsArr);
+		NodesArr.Add(MakeShared<FJsonValueObject>(NodeObj));
 	}
 	Res->SetArrayField(TEXT("nodes"), NodesArr);
-	return SuccessObj(Res);
+	if (bIncludeLinks)
+	{
+		Res->SetArrayField(TEXT("edges"), EdgesArr);
+	}
+	return NA_SuccessObj(Res);
+}
+
+FMonolithActionResult FMonolithNiagaraActions::HandleGetCustomHLSLText(const TSharedPtr<FJsonObject>& Params)
+{
+	FString ScriptPath = Params->GetStringField(TEXT("script_path"));
+	FString NodeGuidStr = Params->HasField(TEXT("node_guid")) ? Params->GetStringField(TEXT("node_guid")) : FString();
+
+	UNiagaraScript* Script = LoadObject<UNiagaraScript>(nullptr, *ScriptPath);
+	if (!Script) return FMonolithActionResult::Error(TEXT("Failed to load script"));
+
+	UNiagaraScriptSource* Src = Cast<UNiagaraScriptSource>(Script->GetLatestSource());
+	if (!Src || !Src->NodeGraph) return FMonolithActionResult::Error(TEXT("No graph available"));
+
+	FGuid TargetGuid;
+	const bool bHasGuid = !NodeGuidStr.IsEmpty() && FGuid::Parse(NodeGuidStr, TargetGuid);
+	if (!NodeGuidStr.IsEmpty() && !bHasGuid)
+		return FMonolithActionResult::Error(TEXT("Invalid node_guid GUID"));
+
+	TArray<UNiagaraNodeCustomHlsl*> HlslNodes;
+	Src->NodeGraph->GetNodesOfClass<UNiagaraNodeCustomHlsl>(HlslNodes);
+	if (HlslNodes.Num() == 0)
+		return FMonolithActionResult::Error(TEXT("No CustomHlsl node found in script"));
+
+	UNiagaraNodeCustomHlsl* TargetNode = nullptr;
+	if (bHasGuid)
+	{
+		for (UNiagaraNodeCustomHlsl* Node : HlslNodes)
+		{
+			if (Node && Node->NodeGuid == TargetGuid)
+			{
+				TargetNode = Node;
+				break;
+			}
+		}
+		if (!TargetNode)
+			return FMonolithActionResult::Error(FString::Printf(TEXT("CustomHlsl node '%s' not found"), *NodeGuidStr));
+	}
+	else if (HlslNodes.Num() == 1)
+	{
+		TargetNode = HlslNodes[0];
+	}
+	else
+	{
+		TArray<FString> NodeIds;
+		for (UNiagaraNodeCustomHlsl* Node : HlslNodes)
+		{
+			if (Node) NodeIds.Add(Node->NodeGuid.ToString());
+		}
+		return FMonolithActionResult::Error(FString::Printf(
+			TEXT("Script contains multiple CustomHlsl nodes. Pass node_guid. Available: [%s]"),
+			*FString::Join(NodeIds, TEXT(", "))));
+	}
+
+	// Read the CustomHlsl UPROPERTY via reflection. UNiagaraNodeCustomHlsl::GetCustomHlsl() is
+	// access-public but NOT DLL-exported (no NIAGARAEDITOR_API), so calling it cross-module fails
+	// to link (LNK2019). The CustomHlsl field is a reflectable UPROPERTY, so reflection works
+	// across the module boundary without an exported symbol.
+	FStrProperty* HlslProp = CastField<FStrProperty>(TargetNode->GetClass()->FindPropertyByName(TEXT("CustomHlsl")));
+	if (!HlslProp)
+		return FMonolithActionResult::Error(TEXT("CustomHlsl property not found on CustomHlsl node"));
+
+	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
+	R->SetStringField(TEXT("script_path"), ScriptPath);
+	R->SetStringField(TEXT("node_guid"), TargetNode->NodeGuid.ToString());
+	R->SetStringField(TEXT("hlsl"), HlslProp->GetPropertyValue_InContainer(TargetNode));
+	return NA_SuccessObj(R);
+}
+
+FMonolithActionResult FMonolithNiagaraActions::HandleSetCustomHLSLText(const TSharedPtr<FJsonObject>& Params)
+{
+	FString ScriptPath = Params->GetStringField(TEXT("script_path"));
+	FString HlslText = Params->GetStringField(TEXT("hlsl"));
+	FString NodeGuidStr = Params->HasField(TEXT("node_guid")) ? Params->GetStringField(TEXT("node_guid")) : FString();
+
+	if (HlslText.IsEmpty())
+		return FMonolithActionResult::Error(TEXT("Missing required field: hlsl"));
+
+	UNiagaraScript* Script = LoadObject<UNiagaraScript>(nullptr, *ScriptPath);
+	if (!Script) return FMonolithActionResult::Error(TEXT("Failed to load script"));
+
+	UNiagaraScriptSource* Src = Cast<UNiagaraScriptSource>(Script->GetLatestSource());
+	if (!Src || !Src->NodeGraph) return FMonolithActionResult::Error(TEXT("No graph available"));
+
+	FGuid TargetGuid;
+	const bool bHasGuid = !NodeGuidStr.IsEmpty() && FGuid::Parse(NodeGuidStr, TargetGuid);
+	if (!NodeGuidStr.IsEmpty() && !bHasGuid)
+		return FMonolithActionResult::Error(TEXT("Invalid node_guid GUID"));
+
+	TArray<UNiagaraNodeCustomHlsl*> HlslNodes;
+	Src->NodeGraph->GetNodesOfClass<UNiagaraNodeCustomHlsl>(HlslNodes);
+	if (HlslNodes.Num() == 0)
+		return FMonolithActionResult::Error(TEXT("No CustomHlsl node found in script"));
+
+	UNiagaraNodeCustomHlsl* TargetNode = nullptr;
+	if (bHasGuid)
+	{
+		for (UNiagaraNodeCustomHlsl* Node : HlslNodes)
+		{
+			if (Node && Node->NodeGuid == TargetGuid)
+			{
+				TargetNode = Node;
+				break;
+			}
+		}
+		if (!TargetNode)
+			return FMonolithActionResult::Error(FString::Printf(TEXT("CustomHlsl node '%s' not found"), *NodeGuidStr));
+	}
+	else if (HlslNodes.Num() == 1)
+	{
+		TargetNode = HlslNodes[0];
+	}
+	else
+	{
+		TArray<FString> NodeIds;
+		for (UNiagaraNodeCustomHlsl* Node : HlslNodes)
+		{
+			if (Node) NodeIds.Add(Node->NodeGuid.ToString());
+		}
+		return FMonolithActionResult::Error(FString::Printf(
+			TEXT("Script contains multiple CustomHlsl nodes. Pass node_guid. Available: [%s]"),
+			*FString::Join(NodeIds, TEXT(", "))));
+	}
+
+	// Write the CustomHlsl UPROPERTY via reflection. UNiagaraNodeCustomHlsl::SetCustomHlsl() is
+	// access-public but NOT DLL-exported (no NIAGARAEDITOR_API), so calling it cross-module fails
+	// to link (LNK2019). The CustomHlsl field is a reflectable UPROPERTY, so reflection works
+	// across the module boundary without an exported symbol. Resolve before the transaction so a
+	// missing-property failure bails cleanly without opening an empty transaction.
+	FStrProperty* HlslProp = CastField<FStrProperty>(TargetNode->GetClass()->FindPropertyByName(TEXT("CustomHlsl")));
+	if (!HlslProp)
+		return FMonolithActionResult::Error(TEXT("CustomHlsl property not found on CustomHlsl node"));
+
+	GEditor->BeginTransaction(NSLOCTEXT("Monolith", "SetCustomHlslText", "Set Custom HLSL Text"));
+	Script->Modify();
+	Src->NodeGraph->Modify();
+	TargetNode->Modify();
+	HlslProp->SetPropertyValue_InContainer(TargetNode, HlslText);
+	TargetNode->MarkNodeRequiresSynchronization(TEXT("MonolithSetCustomHlslText"), true);
+	GEditor->EndTransaction();
+
+	Script->MarkPackageDirty();
+	Script->RequestCompile(Script->GetExposedVersion().VersionGuid, false);
+
+	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
+	R->SetBoolField(TEXT("success"), true);
+	R->SetStringField(TEXT("script_path"), ScriptPath);
+	R->SetStringField(TEXT("node_guid"), TargetNode->NodeGuid.ToString());
+	R->SetNumberField(TEXT("length"), HlslText.Len());
+	return NA_SuccessObj(R);
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleAddModule(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	FString ScriptUsage = Params->GetStringField(TEXT("usage"));
 	FString ModuleScriptPath = Params->GetStringField(TEXT("module_script"));
+	FString ModuleScriptBaseName = FPaths::GetBaseFilename(ModuleScriptPath);
 	int32 Index = Params->HasField(TEXT("index")) ? static_cast<int32>(Params->GetNumberField(TEXT("index"))) : -1;
 
 	UNiagaraSystem* System = LoadSystem(SystemPath);
@@ -2638,11 +4551,60 @@ FMonolithActionResult FMonolithNiagaraActions::HandleAddModule(const TSharedPtr<
 	if (!ResolveScriptUsage(ScriptUsage, Usage))
 	{
 		return FMonolithActionResult::Error(FString::Printf(
-			TEXT("Unrecognized usage '%s'. Valid values: system_spawn, system_update, emitter_spawn, emitter_update, particle_spawn (or spawn), particle_update (or update)"),
+			TEXT("Unrecognized usage '%s'. Valid values: system_spawn, system_update, emitter_spawn, emitter_update, particle_spawn (or spawn), particle_update (or update), particle_event (or event), particle_simulation_stage (or simulation_stage)"),
 			*ScriptUsage));
 	}
-	UNiagaraNodeOutput* OutputNode = FindOutputNode(System, EmitterHandleId, Usage);
-	if (!OutputNode) return FMonolithActionResult::Error(TEXT("No output node"));
+
+	FGuid UsageId;
+	FString StageName;
+	FString EventName;
+	if (Usage == ENiagaraScriptUsage::ParticleSimulationStageScript)
+	{
+		FString StageError;
+		if (!ResolveSimulationStageSelector(System, EmitterHandleId, Params, UsageId, &StageName, &StageError))
+		{
+			return FMonolithActionResult::Error(StageError);
+		}
+	}
+	else if (Usage == ENiagaraScriptUsage::ParticleEventScript)
+	{
+		FString EventError;
+		if (!ResolveEventHandlerSelector(System, EmitterHandleId, Params, UsageId, &EventName, &EventError))
+		{
+			return FMonolithActionResult::Error(EventError);
+		}
+	}
+
+	UNiagaraNodeOutput* OutputNode = FindOutputNode(System, EmitterHandleId, Usage, UsageId);
+	if (!OutputNode)
+	{
+		if (Usage == ENiagaraScriptUsage::ParticleSimulationStageScript || Usage == ENiagaraScriptUsage::ParticleEventScript)
+		{
+			UNiagaraGraph* Graph = GetGraphForUsage(System, EmitterHandleId, Usage);
+			TArray<FString> OutputSummaries;
+			if (Graph)
+			{
+				for (UEdGraphNode* Node : Graph->Nodes)
+				{
+					UNiagaraNodeOutput* OutNode = Cast<UNiagaraNodeOutput>(Node);
+					if (!OutNode) continue;
+					OutputSummaries.Add(FString::Printf(TEXT("usage=%s usage_id=%s"),
+						*UsageToString(OutNode->GetUsage()), *OutNode->GetUsageId().ToString()));
+				}
+			}
+
+			return FMonolithActionResult::Error(FString::Printf(
+				TEXT("No output node for selector-based stage. emitter='%s' usage='%s' selector_name='%s' usage_id='%s' graph_found=%s graph_outputs=[%s]"),
+				*EmitterHandleId,
+				*UsageToString(Usage),
+				*(Usage == ENiagaraScriptUsage::ParticleEventScript ? EventName : StageName),
+				*UsageId.ToString(),
+				Graph ? TEXT("true") : TEXT("false"),
+				*FString::Join(OutputSummaries, TEXT(", "))));
+		}
+
+		return FMonolithActionResult::Error(TEXT("No output node"));
+	}
 
 	// Bug 2 guard: AddScriptModuleToStack asserts StackNodeGroups.Num() >= 2, which means the
 	// output node must have a stack-flow input pin with at least one connection (the chain source
@@ -2675,26 +4637,69 @@ FMonolithActionResult FMonolithNiagaraActions::HandleAddModule(const TSharedPtr<
 	GEditor->EndTransaction();
 
 	if (!NewNode) return FMonolithActionResult::Error(TEXT("AddScriptModuleToStack failed"));
+
+	bool bAutoEnabledPersistentIds = false;
+	if (Usage == ENiagaraScriptUsage::ParticleUpdateScript && ModuleScriptBaseName.Contains(TEXT("GenerateDeathEvent")))
+	{
+		const int32 EmitterIdx = FindEmitterHandleIndex(System, EmitterHandleId);
+		if (EmitterIdx != INDEX_NONE)
+		{
+			FVersionedNiagaraEmitterData* TargetEmitterData = System->GetEmitterHandles()[EmitterIdx].GetEmitterData();
+			if (TargetEmitterData && !TargetEmitterData->bRequiresPersistentIDs)
+			{
+				TSharedRef<FJsonObject> PersistentIdParams = MakeShared<FJsonObject>();
+				PersistentIdParams->SetStringField(TEXT("asset_path"), SystemPath);
+				PersistentIdParams->SetStringField(TEXT("emitter"), EmitterHandleId);
+				PersistentIdParams->SetStringField(TEXT("property"), TEXT("requires_persistent_ids"));
+				PersistentIdParams->SetBoolField(TEXT("value"), true);
+
+				FMonolithActionResult PersistentIdResult = HandleSetEmitterProperty(PersistentIdParams);
+				if (!PersistentIdResult.bSuccess)
+				{
+					return FMonolithActionResult::Error(FString::Printf(
+						TEXT("Added GenerateDeathEvent module, but failed to enable requires_persistent_ids: %s"),
+						*PersistentIdResult.ErrorMessage));
+				}
+
+				bAutoEnabledPersistentIds = true;
+			}
+		}
+	}
 	System->RequestCompile(false);
 
 	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
 	R->SetStringField(TEXT("node_guid"), NewNode->NodeGuid.ToString());
+	if (Usage == ENiagaraScriptUsage::ParticleSimulationStageScript)
+	{
+		if (!StageName.IsEmpty()) R->SetStringField(TEXT("stage_name"), StageName);
+		if (UsageId.IsValid()) R->SetStringField(TEXT("usage_id"), UsageId.ToString());
+	}
+	else if (Usage == ENiagaraScriptUsage::ParticleEventScript)
+	{
+		if (!EventName.IsEmpty()) R->SetStringField(TEXT("event_name"), EventName);
+		if (UsageId.IsValid()) R->SetStringField(TEXT("usage_id"), UsageId.ToString());
+	}
+
+	if (bAutoEnabledPersistentIds)
+	{
+		R->SetBoolField(TEXT("auto_enabled_requires_persistent_ids"), true);
+		R->SetStringField(TEXT("note"), TEXT("GenerateDeathEvent was added to Particle Update, so requires_persistent_ids was enabled automatically on the emitter."));
+	}
 
 	// Warn when adding ShapeLocation modules — they need InitializeParticle Position Mode set
-	FString ScriptBaseName = FPaths::GetBaseFilename(ModuleScriptPath);
-	if (ScriptBaseName.Contains(TEXT("ShapeLocation")))
+	if (ModuleScriptBaseName.Contains(TEXT("ShapeLocation")))
 	{
 		R->SetStringField(TEXT("warning"),
 			TEXT("ShapeLocation requires InitializeParticle 'Position Mode' set to 'Simulation Position'. "
 			     "Call set_static_switch_value on InitializeParticle if particles fail to spawn."));
 	}
 
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleRemoveModule(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	FString ModuleNodeGuid = Params->GetStringField(TEXT("module_node"));
 
@@ -2714,12 +4719,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleRemoveModule(const TSharedP
 	GEditor->EndTransaction();
 	System->RequestCompile(false);
 
-	return SuccessStr(TEXT("Module removed"));
+	return NA_SuccessStr(TEXT("Module removed"));
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleMoveModule(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	FString ModuleNodeGuid = Params->GetStringField(TEXT("module_node"));
 	int32 NewIndex = static_cast<int32>(Params->GetNumberField(TEXT("new_index")));
@@ -2728,10 +4733,11 @@ FMonolithActionResult FMonolithNiagaraActions::HandleMoveModule(const TSharedPtr
 	if (!System) return FMonolithActionResult::Error(TEXT("Failed to load system"));
 
 	ENiagaraScriptUsage FoundUsage;
-	UNiagaraNodeFunctionCall* MN = FindModuleNode(System, EmitterHandleId, ModuleNodeGuid, &FoundUsage);
+	FGuid FoundUsageId;
+	UNiagaraNodeFunctionCall* MN = FindModuleNode(System, EmitterHandleId, ModuleNodeGuid, &FoundUsage, &FoundUsageId);
 	if (!MN) return FMonolithActionResult::Error(TEXT("Module node not found"));
 
-	UNiagaraNodeOutput* OutputNode = FindOutputNode(System, EmitterHandleId, FoundUsage);
+	UNiagaraNodeOutput* OutputNode = FindOutputNode(System, EmitterHandleId, FoundUsage, FoundUsageId);
 	if (!OutputNode) return FMonolithActionResult::Error(TEXT("No output node"));
 
 	// Build the node group array from the PM chain
@@ -2759,7 +4765,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleMoveModule(const TSharedPtr
 	NewIndex = FMath::Clamp(NewIndex, 0, ModuleCount - 1);
 
 	if (CurIdx == NewIndex)
-		return SuccessStr(TEXT("Already at target index"));
+		return NA_SuccessStr(TEXT("Already at target index"));
 
 	GEditor->BeginTransaction(NSLOCTEXT("Monolith", "MoveMod", "Move Module"));
 	System->Modify();
@@ -2794,12 +4800,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleMoveModule(const TSharedPtr
 	R->SetNumberField(TEXT("old_index"), CurIdx);
 	R->SetNumberField(TEXT("new_index"), NewIndex);
 	R->SetStringField(TEXT("status"), TEXT("Module moved (overrides preserved)"));
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleSetModuleEnabled(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	FString ModuleNodeGuid = Params->GetStringField(TEXT("module_node"));
 	bool bEnabled = Params->GetBoolField(TEXT("enabled"));
@@ -2816,12 +4822,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetModuleEnabled(const TSha
 	GEditor->EndTransaction();
 	System->RequestCompile(false);
 
-	return SuccessStr(bEnabled ? TEXT("Module enabled") : TEXT("Module disabled"));
+	return NA_SuccessStr(bEnabled ? TEXT("Module enabled") : TEXT("Module disabled"));
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleSetModuleInputValue(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	FString ModuleNodeGuid = Params->GetStringField(TEXT("module_node"));
 	if (ModuleNodeGuid.IsEmpty()) ModuleNodeGuid = Params->GetStringField(TEXT("module_name"));
@@ -2946,8 +4952,9 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetModuleInputValue(const T
 	else if (JV->Type == EJson::Object)
 	{
 		TSharedPtr<FJsonObject> O = JV->AsObject();
-		if (O->HasField(TEXT("x")))
+		if (O->HasField(TEXT("x")) && O->HasField(TEXT("y")))
 		{
+			// Vector types: vec2, vec3, vec4
 			double X = O->GetNumberField(TEXT("x")), Y = O->GetNumberField(TEXT("y"));
 			double Z = O->HasField(TEXT("z")) ? O->GetNumberField(TEXT("z")) : 0.0;
 			double W = O->HasField(TEXT("w")) ? O->GetNumberField(TEXT("w")) : 0.0;
@@ -2955,11 +4962,34 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetModuleInputValue(const T
 			else if (O->HasField(TEXT("z"))) ValStr = FString::Printf(TEXT("%f,%f,%f"), X, Y, Z);
 			else ValStr = FString::Printf(TEXT("%f,%f"), X, Y);
 		}
-		else if (O->HasField(TEXT("r")))
+		else if (O->HasField(TEXT("r")) && O->HasField(TEXT("g")))
 		{
+			// Color type: LinearColor
 			double R2 = O->GetNumberField(TEXT("r")), G = O->GetNumberField(TEXT("g"));
 			double B = O->GetNumberField(TEXT("b")), A = O->HasField(TEXT("a")) ? O->GetNumberField(TEXT("a")) : 1.0;
 			ValStr = FString::Printf(TEXT("%f,%f,%f,%f"), R2, G, B, A);
+		}
+		else if (O->HasField(TEXT("qx")) && O->HasField(TEXT("qy")) && O->HasField(TEXT("qz")) && O->HasField(TEXT("qw")))
+		{
+			// Quaternion type: quat
+			double QX = O->GetNumberField(TEXT("qx")), QY = O->GetNumberField(TEXT("qy"));
+			double QZ = O->GetNumberField(TEXT("qz")), QW = O->GetNumberField(TEXT("qw"));
+			ValStr = FString::Printf(TEXT("%f,%f,%f,%f"), QX, QY, QZ, QW);
+		}
+		else if (O->HasField(TEXT("m00")))
+		{
+			// Matrix type: 4x4 matrix (16 values)
+			// Format: m00,m01,m02,m03,m10,m11,m12,m13,m20,m21,m22,m23,m30,m31,m32,m33
+			double M00 = O->GetNumberField(TEXT("m00")), M01 = O->GetNumberField(TEXT("m01"));
+			double M02 = O->GetNumberField(TEXT("m02")), M03 = O->GetNumberField(TEXT("m03"));
+			double M10 = O->GetNumberField(TEXT("m10")), M11 = O->GetNumberField(TEXT("m11"));
+			double M12 = O->GetNumberField(TEXT("m12")), M13 = O->GetNumberField(TEXT("m13"));
+			double M20 = O->GetNumberField(TEXT("m20")), M21 = O->GetNumberField(TEXT("m21"));
+			double M22 = O->GetNumberField(TEXT("m22")), M23 = O->GetNumberField(TEXT("m23"));
+			double M30 = O->GetNumberField(TEXT("m30")), M31 = O->GetNumberField(TEXT("m31"));
+			double M32 = O->GetNumberField(TEXT("m32")), M33 = O->GetNumberField(TEXT("m33"));
+			ValStr = FString::Printf(TEXT("%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f"),
+				M00, M01, M02, M03, M10, M11, M12, M13, M20, M21, M22, M23, M30, M31, M32, M33);
 		}
 		else
 		{
@@ -2973,12 +5003,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetModuleInputValue(const T
 	GEditor->EndTransaction();
 	System->RequestCompile(false);
 
-	return SuccessStr(FString::Printf(TEXT("Set input '%s' = '%s'"), *InputName, *ValStr));
+	return NA_SuccessStr(FString::Printf(TEXT("Set input '%s' = '%s'"), *InputName, *ValStr));
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleSetModuleInputBinding(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	FString ModuleNodeGuid = Params->GetStringField(TEXT("module_node"));
 	if (ModuleNodeGuid.IsEmpty()) ModuleNodeGuid = Params->GetStringField(TEXT("module_name"));
@@ -3069,12 +5099,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetModuleInputBinding(const
 	GEditor->EndTransaction();
 	System->RequestCompile(false);
 
-	return SuccessStr(FString::Printf(TEXT("Bound '%s' to '%s'"), *InputName, *BindingPath));
+	return NA_SuccessStr(FString::Printf(TEXT("Bound '%s' to '%s'"), *InputName, *BindingPath));
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleSetModuleInputDI(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	FString ModuleNodeGuid = Params->GetStringField(TEXT("module_node"));
 	if (ModuleNodeGuid.IsEmpty()) ModuleNodeGuid = Params->GetStringField(TEXT("module_name"));
@@ -3107,86 +5137,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetModuleInputDI(const TSha
 	UNiagaraNodeFunctionCall* MN = FindModuleNode(System, EmitterHandleId, ModuleNodeGuid);
 	if (!MN) return FMonolithActionResult::Error(TEXT("Module node not found"));
 
-	// Normalize DI class name — accept any of these forms:
-	//   "UNiagaraDataInterfaceCurve"      (full with U prefix)
-	//   "NiagaraDataInterfaceCurve"       (no U prefix — exact object name)
-	//   "NiagaraDataInterfaceColorCurve"  (exact object name, works)
-	//   "CurveLinearColor"                (short name — old prefix logic had word-order bugs)
-	//   "Curve"                           (minimal short name)
-	//
-	// Strategy: strip U prefix, build exact-name candidates, then fall back to
-	// GetDerivedClasses fuzzy suffix matching. This is robust against:
-	//   1. Word-order mismatches ("CurveLinearColor" → actual class "ColorCurve")
-	//   2. FindFirstObject returning null for classes with ambiguous/colliding names
-	//   3. Short names that don't map predictably to full class names
-	UClass* DIUClass = nullptr;
-
-	// Step 1: normalize input — strip leading "U" if it's the class-prefix U
-	FString Stripped = DIClass;
-	if (Stripped.StartsWith(TEXT("U")) && Stripped.Len() > 1 && FChar::IsUpper(Stripped[1]))
-		Stripped = Stripped.Mid(1);
-
-	// Step 2: build exact-name candidates (most specific first) and try FindFirstObject.
-	// These work when the caller supplies the correct full object name.
-	TArray<FString> ExactCandidates;
-	if (!Stripped.StartsWith(TEXT("NiagaraDataInterface")))
-		ExactCandidates.Add(TEXT("NiagaraDataInterface") + Stripped);
-	ExactCandidates.AddUnique(Stripped);
-
-	for (const FString& Candidate : ExactCandidates)
-	{
-		UClass* Found = FindFirstObject<UClass>(*Candidate, EFindFirstObjectOptions::NativeFirst);
-		if (Found && Found->IsChildOf<UNiagaraDataInterface>())
-		{
-			DIUClass = Found;
-			break;
-		}
-	}
-
-	// Step 3: if exact lookup failed, fall back to GetDerivedClasses suffix scan.
-	// This handles short/mangled names like "Curve", "CurveLinearColor", "ColorCurve", etc.
-	// It's O(N) over all DI subclasses but that's ~30 classes — fine for MCP calls.
+	FString DIDiagnostic;
+	UClass* DIUClass = MonolithNiagaraHelpers::ResolveNiagaraDataInterfaceClass(DIClass, &DIDiagnostic);
 	if (!DIUClass)
 	{
-		// Build a lowercase suffix to match against. Try progressively shorter suffixes:
-		// full Stripped, then just the token after the last known prefix.
-		FString LowerStripped = Stripped.ToLower();
-
-		TArray<UClass*> DerivedClasses;
-		GetDerivedClasses(UNiagaraDataInterface::StaticClass(), DerivedClasses, /*bRecursive=*/true);
-
-		UClass* BestMatch = nullptr;
-		for (UClass* DI : DerivedClasses)
-		{
-			if (!DI || DI->HasAnyClassFlags(CLASS_Abstract))
-				continue;
-			FString ClassName = DI->GetName(); // e.g. "NiagaraDataInterfaceColorCurve"
-			FString LowerClass = ClassName.ToLower();
-
-			// Exact match (case-insensitive) — highest priority
-			if (LowerClass == LowerStripped)
-			{
-				BestMatch = DI;
-				break;
-			}
-
-			// Suffix match: class name ends with the stripped input
-			// e.g. "Curve" matches "NiagaraDataInterfaceCurve" (ends with "Curve")
-			// and "ColorCurve" matches "NiagaraDataInterfaceColorCurve"
-			if (LowerClass.EndsWith(LowerStripped))
-			{
-				// Prefer the shortest matching class name — it's the most specific match.
-				// "Curve" → NiagaraDataInterfaceCurve (31) wins over NiagaraDataInterfaceVectorCurve (35)
-				if (!BestMatch || ClassName.Len() < BestMatch->GetName().Len())
-					BestMatch = DI;
-			}
-		}
-		DIUClass = BestMatch;
+		return FMonolithActionResult::Error(DIDiagnostic.IsEmpty() ? TEXT("DI class not found") : DIDiagnostic);
 	}
-
-	if (!DIUClass) return FMonolithActionResult::Error(FString::Printf(
-		TEXT("DI class not found (must be a UNiagaraDataInterface subclass). Tried exact: [%s], then fuzzy suffix scan over all DI subclasses. Input was: '%s'"),
-		*FString::Join(ExactCandidates, TEXT(", ")), *DIClass));
 
 	// Enumerate all inputs using the engine's full API (includes data + DI inputs from the script)
 	ENiagaraScriptUsage FoundUsage = ENiagaraScriptUsage::ParticleUpdateScript;
@@ -3350,6 +5306,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetModuleInputDI(const TSha
 	}
 
 	bool bCurveConfigApplied = false;
+	bool bGridApplied = false;
 	if (DIInst && DIConfig.IsValid())
 	{
 		// Clear CurveAsset reference if present — external curve assets override inline keys
@@ -3378,8 +5335,14 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetModuleInputDI(const TSha
 		bool bCurveApplied = MonolithNiagaraHelpers::ApplyCurveConfig(DIInst, DIConfig);
 		bCurveConfigApplied = bCurveApplied;
 
-		// Check if config had curve-like fields that ApplyCurveConfig didn't handle
+		// Try grid-specific config (handles Grid2D, Grid3D, NeighborGrid3D)
 		if (!bCurveApplied)
+		{
+			bGridApplied = MonolithNiagaraHelpers::ApplyGridConfig(DIInst, DIConfig);
+		}
+
+		// Check if config had curve-like fields that ApplyCurveConfig didn't handle
+		if (!bCurveApplied && !bGridApplied)
 		{
 			static const TSet<FString> CurveFieldNames = {
 				TEXT("keys"), TEXT("curve"),
@@ -3389,7 +5352,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetModuleInputDI(const TSha
 			bool bHadCurveFields = false;
 			for (const auto& Pair : DIConfig->Values)
 			{
-				if (CurveFieldNames.Contains(Pair.Key)) { bHadCurveFields = true; break; }
+				if (CurveFieldNames.Contains(MonolithKeyToString(Pair.Key))) { bHadCurveFields = true; break; }
 			}
 			if (bHadCurveFields)
 			{
@@ -3397,20 +5360,34 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetModuleInputDI(const TSha
 			}
 		}
 
-		// Fall back to simple property reflection for non-curve properties
+		// Fall back to simple property reflection for non-curve/non-grid properties
 		// Only skip curve field names if the DI is actually a curve type — non-curve DIs
 		// might legitimately have properties named "x", "y", "red", etc.
+		// Similarly, skip grid field names if the DI is a grid type.
 		const bool bIsCurveDI = Cast<UNiagaraDataInterfaceCurveBase>(DIInst) != nullptr;
+		const bool bIsGridDI = Cast<UNiagaraDataInterfaceGrid2DCollection>(DIInst) != nullptr
+			|| Cast<UNiagaraDataInterfaceGrid3DCollection>(DIInst) != nullptr
+			|| Cast<UNiagaraDataInterfaceNeighborGrid3D>(DIInst) != nullptr;
+
 		static const TSet<FString> CurveKeys = {
 			TEXT("keys"), TEXT("curve"),
 			TEXT("red"), TEXT("green"), TEXT("blue"), TEXT("alpha"),
 			TEXT("x"), TEXT("y"), TEXT("z"), TEXT("w")
 		};
+		static const TSet<FString> GridKeys = {
+			TEXT("num_cells_x"), TEXT("num_cells_y"), TEXT("num_cells_z"),
+			TEXT("num_cells_max_axis"), TEXT("num_attributes"), TEXT("world_bbox_size"),
+			TEXT("set_grid_from_max_axis"), TEXT("set_resolution_method"),
+			TEXT("max_neighbors_per_cell"), TEXT("cell_size"),
+			TEXT("clear_before_non_iteration_stage")
+		};
+
 		for (auto& Pair : DIConfig->Values)
 		{
-			if (bIsCurveDI && CurveKeys.Contains(Pair.Key)) continue;
+			if (bIsCurveDI && CurveKeys.Contains(MonolithKeyToString(Pair.Key))) continue;
+			if (bIsGridDI && GridKeys.Contains(MonolithKeyToString(Pair.Key))) continue;
 
-			FProperty* Prop = DIUClass->FindPropertyByName(FName(*Pair.Key));
+			FProperty* Prop = DIUClass->FindPropertyByName(FName(*MonolithKeyToString(Pair.Key)));
 			if (!Prop) continue;
 			void* Addr = Prop->ContainerPtrToValuePtr<void>(DIInst);
 			if (FFloatProperty* FP = CastField<FFloatProperty>(Prop)) FP->SetPropertyValue(Addr, static_cast<float>(Pair.Value->AsNumber()));
@@ -3437,11 +5414,23 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetModuleInputDI(const TSha
 	// Build a descriptive success message
 	if (DIConfig.IsValid() && DIConfig->Values.Num() > 0)
 	{
-		return SuccessStr(FString::Printf(TEXT("DI '%s' set on input '%s'%s"),
-			*DIUClass->GetName(), *InputName,
-			bCurveConfigApplied ? TEXT(" (curve config applied)") : TEXT(" (config applied, no curve keys matched)")));
+		FString ConfigMsg;
+		if (bCurveConfigApplied)
+		{
+			ConfigMsg = TEXT(" (curve config applied)");
+		}
+		else if (bGridApplied)
+		{
+			ConfigMsg = TEXT(" (grid config applied)");
+		}
+		else
+		{
+			ConfigMsg = TEXT(" (config applied)");
+		}
+		return NA_SuccessStr(FString::Printf(TEXT("DI '%s' set on input '%s'%s"),
+			*DIUClass->GetName(), *InputName, *ConfigMsg));
 	}
-	return SuccessStr(FString::Printf(TEXT("DI '%s' set on input '%s'"), *DIUClass->GetName(), *InputName));
+	return NA_SuccessStr(FString::Printf(TEXT("DI '%s' set on input '%s'"), *DIUClass->GetName(), *InputName));
 }
 
 FMonolithActionResult FMonolithNiagaraActions::CreateScriptFromHLSL(const TSharedPtr<FJsonObject>& Params, ENiagaraScriptUsage Usage)
@@ -3455,6 +5444,12 @@ FMonolithActionResult FMonolithNiagaraActions::CreateScriptFromHLSL(const TShare
 	if (Name.IsEmpty()) return FMonolithActionResult::Error(TEXT("'name' is required"));
 	if (SavePath.IsEmpty()) return FMonolithActionResult::Error(TEXT("'save_path' is required"));
 	if (HlslBody.IsEmpty()) return FMonolithActionResult::Error(TEXT("'hlsl' is required"));
+
+	// Validate the destination up front — a malformed path asserts inside CreatePackage below.
+	if (const FString PathError = MonolithCore::ValidatePackagePath(SavePath); !PathError.IsEmpty())
+	{
+		return FMonolithActionResult::Error(PathError);
+	}
 
 	// Parse inputs array
 	struct FPinDef { FString Name; FNiagaraTypeDefinition Type; };
@@ -3487,7 +5482,15 @@ FMonolithActionResult FMonolithNiagaraActions::CreateScriptFromHLSL(const TShare
 		FString PinName = Obj->GetStringField(TEXT("name"));
 		FString TypeStr = Obj->GetStringField(TEXT("type"));
 		if (PinName.IsEmpty() || TypeStr.IsEmpty()) continue;
-		ParsedInputs.Add({ PinName, ResolveNiagaraType(TypeStr) });
+		bool bTypeFellBack = false;
+		FNiagaraTypeDefinition ResolvedType = ResolveNiagaraType(TypeStr, &bTypeFellBack);
+		if (bTypeFellBack)
+		{
+			return FMonolithActionResult::Error(FString::Printf(
+				TEXT("Unknown Niagara input type '%s' for pin '%s'. Use a real Niagara type name (e.g. float, vec3, NeighborGrid3D, ParticleRead) instead of relying on implicit fallback."),
+				*TypeStr, *PinName));
+		}
+		ParsedInputs.Add({ PinName, ResolvedType });
 	}
 
 	for (const TSharedPtr<FJsonValue>& Val : GetJsonArray(Params, TEXT("outputs")))
@@ -3497,7 +5500,15 @@ FMonolithActionResult FMonolithNiagaraActions::CreateScriptFromHLSL(const TShare
 		FString PinName = Obj->GetStringField(TEXT("name"));
 		FString TypeStr = Obj->GetStringField(TEXT("type"));
 		if (PinName.IsEmpty() || TypeStr.IsEmpty()) continue;
-		ParsedOutputs.Add({ PinName, ResolveNiagaraType(TypeStr) });
+		bool bTypeFellBack = false;
+		FNiagaraTypeDefinition ResolvedType = ResolveNiagaraType(TypeStr, &bTypeFellBack);
+		if (bTypeFellBack)
+		{
+			return FMonolithActionResult::Error(FString::Printf(
+				TEXT("Unknown Niagara output type '%s' for pin '%s'. Use a real Niagara type name instead of relying on implicit fallback."),
+				*TypeStr, *PinName));
+		}
+		ParsedOutputs.Add({ PinName, ResolvedType });
 	}
 
 	// Validate: no dots in I/O names — engine generates "In_X" / "Out_X" as HLSL parameter
@@ -3535,12 +5546,8 @@ FMonolithActionResult FMonolithNiagaraActions::CreateScriptFromHLSL(const TShare
 	}
 
 	// === Create package and NiagaraScript asset ===
-	FString PackagePath, AssetName;
-	int32 LastSlash;
-	if (!SavePath.FindLastChar('/', LastSlash))
-		return FMonolithActionResult::Error(TEXT("Invalid save_path - must contain '/'"));
-	PackagePath = SavePath.Left(LastSlash);
-	AssetName = SavePath.Mid(LastSlash + 1);
+	const FString PackagePath = FPackageName::GetLongPackagePath(SavePath);
+	const FString AssetName = FPackageName::GetLongPackageAssetName(SavePath);
 
 	FString FullPath = PackagePath / AssetName;
 	UPackage* Pkg = CreatePackage(*FullPath);
@@ -3570,21 +5577,19 @@ FMonolithActionResult FMonolithNiagaraActions::CreateScriptFromHLSL(const TShare
 	OutputNode->SetUsage(Usage);
 	if (bIsModule)
 	{
-		// Module outputs use ParameterMap
 		OutputNode->Outputs.Add(FNiagaraVariable(FNiagaraTypeDefinition::GetParameterMapDef(), TEXT("Output")));
+		for (const FPinDef& Output : ParsedOutputs)
+		{
+			OutputNode->Outputs.Add(FNiagaraVariable(Output.Type, FName(*Output.Name)));
+		}
+	}
+	else if (ParsedOutputs.Num() > 0)
+	{
+		OutputNode->Outputs.Add(FNiagaraVariable(ParsedOutputs[0].Type, FName(*ParsedOutputs[0].Name)));
 	}
 	else
 	{
-		// Function outputs use typed pins — add one per output
-		if (ParsedOutputs.Num() > 0)
-		{
-			OutputNode->Outputs.Add(FNiagaraVariable(ParsedOutputs[0].Type, FName(*ParsedOutputs[0].Name)));
-		}
-		else
-		{
-			// Default to float output if none specified
-			OutputNode->Outputs.Add(FNiagaraVariable(FNiagaraTypeDefinition::GetFloatDef(), TEXT("Output")));
-		}
+		OutputNode->Outputs.Add(FNiagaraVariable(FNiagaraTypeDefinition::GetFloatDef(), TEXT("Output")));
 	}
 	OutputCreator.Finalize();
 
@@ -3594,42 +5599,39 @@ FMonolithActionResult FMonolithNiagaraActions::CreateScriptFromHLSL(const TShare
 	InputNode->Usage = ENiagaraInputNodeUsage::Parameter;
 	if (bIsModule)
 	{
-		InputNode->Input = FNiagaraVariable(FNiagaraTypeDefinition::GetParameterMapDef(), TEXT("MapIn"));
+		InputNode->Input = FNiagaraVariable(FNiagaraTypeDefinition::GetParameterMapDef(), TEXT("InputMap"));
+		InputNode->ExposureOptions.bExposed = false;
+		InputNode->ExposureOptions.bRequired = false;
+		InputNode->ExposureOptions.bHidden = true;
+		InputNode->ExposureOptions.bCanAutoBind = true;
+	}
+	else if (ParsedInputs.Num() > 0)
+	{
+		InputNode->Input = FNiagaraVariable(ParsedInputs[0].Type, FName(*ParsedInputs[0].Name));
 	}
 	else
 	{
-		// Function inputs use typed pins — use first input or default float
-		if (ParsedInputs.Num() > 0)
-		{
-			InputNode->Input = FNiagaraVariable(ParsedInputs[0].Type, FName(*ParsedInputs[0].Name));
-		}
-		else
-		{
-			InputNode->Input = FNiagaraVariable(FNiagaraTypeDefinition::GetFloatDef(), TEXT("Input"));
-		}
+		InputNode->Input = FNiagaraVariable(FNiagaraTypeDefinition::GetFloatDef(), TEXT("Input"));
 	}
 	InputCreator.Finalize();
 
-	// --- Typed UNiagaraNodeInput nodes for each user-defined input ---
-	// FindInputNodes (called by UNiagaraNodeFunctionCall::AllocateDefaultPins when
-	// HasValidScriptAndGraph() is true) scans ALL graph nodes for UNiagaraNodeInput
-	// with Usage == Parameter. These nodes don't need wiring — their mere existence
-	// causes the FunctionCall to create override pins that set_module_input_value can write to.
-	// ExposureOptions defaults: bExposed=1, bRequired=1 — pins are immediately visible.
-	for (int32 i = 0; i < ParsedInputs.Num(); ++i)
+	// For Function usage, create additional typed input nodes for each parameter beyond the first.
+	// Module usage does NOT need these — it reads all inputs via ParameterMapGet.
+	TMap<FName, UNiagaraNodeInput*> TypedInputNodesByName;
+	if (!bIsModule)
 	{
-		const FPinDef& Input = ParsedInputs[i];
+		for (int32 i = 1; i < ParsedInputs.Num(); ++i)
+		{
+			const FPinDef& Input = ParsedInputs[i];
 
-		// For the Function path, the first input already has an InputNode created above.
-		// Skip it to avoid a duplicate (FindInputNodes deduplicates by name, but cleaner to not create it).
-		if (!bIsModule && i == 0) continue;
-
-		FGraphNodeCreator<UNiagaraNodeInput> TypedInputCreator(*Graph);
-		UNiagaraNodeInput* TypedInputNode = TypedInputCreator.CreateNode();
-		TypedInputNode->Usage = ENiagaraInputNodeUsage::Parameter;
-		TypedInputNode->Input = FNiagaraVariable(Input.Type, FName(*Input.Name));
-		TypedInputNode->CallSortPriority = i;  // controls pin order on the FunctionCall node
-		TypedInputCreator.Finalize();
+			FGraphNodeCreator<UNiagaraNodeInput> TypedInputCreator(*Graph);
+			UNiagaraNodeInput* TypedInputNode = TypedInputCreator.CreateNode();
+			TypedInputNode->Usage = ENiagaraInputNodeUsage::Parameter;
+			TypedInputNode->Input = FNiagaraVariable(Input.Type, FName(*Input.Name));
+			TypedInputNode->CallSortPriority = i;
+			TypedInputCreator.Finalize();
+			TypedInputNodesByName.Add(FName(*Input.Name), TypedInputNode);
+		}
 	}
 
 	// --- CustomHlsl Node ---
@@ -3717,7 +5719,99 @@ FMonolithActionResult FMonolithNiagaraActions::CreateScriptFromHLSL(const TShare
 	// Finalize calls AllocateDefaultPins which reads Signature to create pins
 	HlslCreator.Finalize();
 
+#if WITH_NIAGARA_WIZARD_PRIVATE
+	// Module ParameterMap bridge requires the engine-private Wizard::Utilities::Add*ParameterPin
+	// helpers (gated — see the forward-decl breadcrumb near the top of this file). When the gate
+	// is off, the #else branch falls back to the strict typed-pin wiring instead.
+	UNiagaraNodeParameterMapGet* MapGetNode = nullptr;
+	UNiagaraNodeParameterMapSet* MapSetNode = nullptr;
+	if (bIsModule)
+	{
+		FGraphNodeCreator<UNiagaraNodeParameterMapGet> MapGetCreator(*Graph);
+		MapGetNode = MapGetCreator.CreateNode(false);
+		MapGetCreator.Finalize();
+
+		FGraphNodeCreator<UNiagaraNodeParameterMapSet> MapSetCreator(*Graph);
+		MapSetNode = MapSetCreator.CreateNode(false);
+		MapSetCreator.Finalize();
+	}
+
 	// === Wire the graph ===
+	if (bIsModule)
+	{
+		check(MapGetNode && MapSetNode);
+
+		UEdGraphPin* InputMapOut = InputNode->GetOutputPin(0);
+		UEdGraphPin* MapGetMapIn = MapGetNode->GetInputPin(0);
+		UEdGraphPin* MapSetMapIn = MapSetNode->GetInputPin(0);
+		UEdGraphPin* MapSetMapOut = MapSetNode->GetOutputPin(0);
+		UEdGraphPin* HlslMapIn = MonolithNiagaraHelpers::GetParameterMapPin(*HlslNode, EGPD_Input);
+		UEdGraphPin* HlslMapOut = MonolithNiagaraHelpers::GetParameterMapPin(*HlslNode, EGPD_Output);
+		UEdGraphPin* OutputMapIn = OutputNode->GetInputPin(0);
+
+		if (InputMapOut && MapGetMapIn)
+			Schema->TryCreateConnection(InputMapOut, MapGetMapIn);
+		if (InputMapOut && HlslMapIn)
+			Schema->TryCreateConnection(InputMapOut, HlslMapIn);
+		if (HlslMapOut && MapSetMapIn)
+			Schema->TryCreateConnection(HlslMapOut, MapSetMapIn);
+		if (MapSetMapOut && OutputMapIn)
+			Schema->TryCreateConnection(MapSetMapOut, OutputMapIn);
+
+		TMap<FName, UEdGraphPin*> MapGetPinsByShortName;
+		for (const FPinDef& Input : ParsedInputs)
+		{
+			const FName ModuleInputName(*FString::Printf(TEXT("Module.%s"), *Input.Name));
+			UEdGraphPin* GetPin = UE::Niagara::Wizard::Utilities::AddReadParameterPin(Input.Type, ModuleInputName, MapGetNode);
+			if (GetPin)
+			{
+				MapGetPinsByShortName.Add(FName(*Input.Name), GetPin);
+			}
+		}
+
+		TMap<FName, UEdGraphPin*> MapSetPinsByShortName;
+		for (const FPinDef& Output : ParsedOutputs)
+		{
+			const FName OutputName(*FString::Printf(TEXT("Output.%s"), *Output.Name));
+			UEdGraphPin* SetPin = UE::Niagara::Wizard::Utilities::AddWriteParameterPin(Output.Type, OutputName, MapSetNode);
+			if (SetPin)
+			{
+				MapSetPinsByShortName.Add(FName(*Output.Name), SetPin);
+			}
+		}
+
+		for (UEdGraphPin* HlslPin : HlslNode->Pins)
+		{
+			if (HlslPin->PinName.IsNone() || HlslPin->PinName == TEXT("Add")) continue;
+			if (Schema->PinToTypeDefinition(HlslPin) == FNiagaraTypeDefinition::GetParameterMapDef()) continue;
+
+			if (HlslPin->Direction == EGPD_Input)
+			{
+				if (UEdGraphPin* const* GetPin = MapGetPinsByShortName.Find(HlslPin->PinName))
+				{
+					Schema->TryCreateConnection(*GetPin, HlslPin);
+				}
+			}
+			else if (HlslPin->Direction == EGPD_Output)
+			{
+				if (UEdGraphPin* const* SetPin = MapSetPinsByShortName.Find(HlslPin->PinName))
+				{
+					Schema->TryCreateConnection(HlslPin, *SetPin);
+				}
+
+				for (UEdGraphPin* OutPin : OutputNode->Pins)
+				{
+					if (OutPin->Direction == EGPD_Input && OutPin->PinName == HlslPin->PinName)
+					{
+						Schema->TryCreateConnection(HlslPin, OutPin);
+						break;
+					}
+				}
+			}
+		}
+	}
+#else // WITH_NIAGARA_WIZARD_PRIVATE
+	// === Wire the graph (fallback: strict typed-pin path, no engine-private ParameterMap bridge) ===
 	if (bIsModule)
 	{
 		// Module wiring: InputNode(MapOut) → HlslNode(MapIn) → OutputNode(MapIn)
@@ -3732,21 +5826,39 @@ FMonolithActionResult FMonolithNiagaraActions::CreateScriptFromHLSL(const TShare
 		if (HlslMapOut && OutputMapIn)
 			Schema->TryCreateConnection(HlslMapOut, OutputMapIn);
 	}
-	else
+#endif // WITH_NIAGARA_WIZARD_PRIVATE
+	if (!bIsModule)
 	{
-		// Function wiring: InputNode(typed) → HlslNode(first input) and HlslNode(first output) → OutputNode
-		UEdGraphPin* InputOut = InputNode->GetOutputPin(0);
+		// Function wiring: connect typed input nodes to HlslNode inputs, and HlslNode outputs to OutputNode
 		UEdGraphPin* OutputIn = OutputNode->GetInputPin(0);
 
-		// Connect input node to first typed input pin on HlslNode (skip Add pins and empty-name pins)
-		if (InputOut && HlslNode->Pins.Num() > 0)
+		// Connect the first input node to the first HlslNode input pin
+		UEdGraphPin* FirstInputOut = InputNode->GetOutputPin(0);
+		if (FirstInputOut)
 		{
 			for (UEdGraphPin* Pin : HlslNode->Pins)
 			{
 				if (Pin->Direction == EGPD_Input && !Pin->PinName.IsNone()
 					&& Pin->PinName != TEXT("Add"))
 				{
-					Schema->TryCreateConnection(InputOut, Pin);
+					Schema->TryCreateConnection(FirstInputOut, Pin);
+					break;
+				}
+			}
+		}
+
+		// Connect additional typed input nodes (from TypedInputNodesByName) to their corresponding HlslNode pins
+		for (const auto& Pair : TypedInputNodesByName)
+		{
+			UNiagaraNodeInput* TypedInputNode = Pair.Value;
+			UEdGraphPin* TypedInputOut = TypedInputNode->GetOutputPin(0);
+			if (!TypedInputOut) continue;
+
+			for (UEdGraphPin* HlslPin : HlslNode->Pins)
+			{
+				if (HlslPin->Direction == EGPD_Input && HlslPin->PinName == Pair.Key)
+				{
+					Schema->TryCreateConnection(TypedInputOut, HlslPin);
 					break;
 				}
 			}
@@ -3802,7 +5914,7 @@ FMonolithActionResult FMonolithNiagaraActions::CreateScriptFromHLSL(const TShare
 	Result->SetArrayField(TEXT("input_pins"), InputPinNames);
 	Result->SetArrayField(TEXT("output_pins"), OutputPinNames);
 
-	return SuccessObj(Result);
+	return NA_SuccessObj(Result);
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleCreateModuleFromHLSL(const TSharedPtr<FJsonObject>& Params)
@@ -3821,7 +5933,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleCreateFunctionFromHLSL(cons
 
 FMonolithActionResult FMonolithNiagaraActions::HandleGetAllParameters(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	UNiagaraSystem* System = LoadSystem(SystemPath);
 	if (!System) return FMonolithActionResult::Error(TEXT("Failed to load system"));
 
@@ -3864,12 +5976,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetAllParameters(const TSha
 			CollectParametersFromStore(PS, FullScope, All);
 		}
 	}
-	return SuccessStr(JsonArrayToString(All));
+	return NA_SuccessStr(JsonArrayToString(All));
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleGetUserParameters(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	UNiagaraSystem* System = LoadSystem(SystemPath);
 	if (!System) return FMonolithActionResult::Error(TEXT("Failed to load system"));
 
@@ -3878,12 +5990,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetUserParameters(const TSh
 	FNiagaraUserRedirectionParameterStore& US = System->GetExposedParameters();
 	TArray<TSharedPtr<FJsonValue>> Arr;
 	CollectParametersFromStore(US, TEXT("User"), Arr);
-	return SuccessStr(JsonArrayToString(Arr));
+	return NA_SuccessStr(JsonArrayToString(Arr));
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleGetParameterValue(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString ParamName = Params->GetStringField(TEXT("parameter"));
 
 	UNiagaraSystem* System = LoadSystem(SystemPath);
@@ -3904,7 +6016,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetParameterValue(const TSh
 			R->SetStringField(TEXT("name"), P.GetName().ToString());
 			R->SetStringField(TEXT("type"), P.GetType().GetName());
 			R->SetStringField(TEXT("value"), SerializeParameterValue(P, US));
-			return SuccessObj(R);
+			return NA_SuccessObj(R);
 		}
 	}
 	return FMonolithActionResult::Error(TEXT("Parameter not found"));
@@ -3924,12 +6036,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetParameterType(const TSha
 	R->SetBoolField(TEXT("is_valid"), TD.IsValid());
 	if (TD.GetStruct()) R->SetStringField(TEXT("struct_name"), TD.GetStruct()->GetName());
 
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleTraceParameterBinding(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString ParamName = Params->GetStringField(TEXT("parameter"));
 
 	UNiagaraSystem* System = LoadSystem(SystemPath);
@@ -3961,7 +6073,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleTraceParameterBinding(const
 	if (!bFound)
 	{
 		Trace->SetStringField(TEXT("error"), TEXT("Parameter not found"));
-		return SuccessObj(Trace);
+		return NA_SuccessObj(Trace);
 	}
 
 	TArray<TSharedPtr<FJsonValue>> Bindings;
@@ -4003,12 +6115,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleTraceParameterBinding(const
 		}
 	}
 	Trace->SetArrayField(TEXT("bindings"), Bindings);
-	return SuccessObj(Trace);
+	return NA_SuccessObj(Trace);
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleAddUserParameter(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	// Accept "name" (canonical) or "parameter_name" (common alias)
 	FString ParamName = Params->HasField(TEXT("name")) ? Params->GetStringField(TEXT("name")) : Params->GetStringField(TEXT("parameter_name"));
 	FString TypeName = Params->GetStringField(TEXT("type"));
@@ -4118,6 +6230,36 @@ FMonolithActionResult FMonolithNiagaraActions::HandleAddUserParameter(const TSha
 	US.AddParameter(NV, true, true);
 	GEditor->EndTransaction();
 
+	// --- Readback verification: confirm parameter was actually added to the store ---
+	{
+		TArray<FNiagaraVariable> VerifyUP;
+		US.GetUserParameters(VerifyUP);
+		FString VerifySearch = ParamName;
+		if (VerifySearch.StartsWith(TEXT("User."))) VerifySearch = VerifySearch.Mid(5);
+		bool bFoundInVerify = false;
+		FNiagaraTypeDefinition FoundType;
+		for (const FNiagaraVariable& VP : VerifyUP)
+		{
+			if (VP.GetName().ToString().Equals(VerifySearch, ESearchCase::IgnoreCase))
+			{
+				bFoundInVerify = true;
+				FoundType = VP.GetType();
+				break;
+			}
+		}
+		if (!bFoundInVerify)
+		{
+			return FMonolithActionResult::Error(FString::Printf(
+				TEXT("AddParameter succeeded but parameter '%s' not found in store readback — possible engine cascade removed it"), *ParamName));
+		}
+		if (FoundType != TD)
+		{
+			return FMonolithActionResult::Error(FString::Printf(
+				TEXT("AddParameter type mismatch: requested '%s' but store contains '%s' for parameter '%s'"),
+				*TD.GetName(), *FoundType.GetName(), *ParamName));
+		}
+	}
+
 	// NOW the slot exists with the editor's default (0,0,0,1). All cascades have settled.
 	// Write our actual value to BOTH storage layers:
 	// Layer 1: Runtime store (ExposedParameters) — for immediate use
@@ -4176,6 +6318,29 @@ FMonolithActionResult FMonolithNiagaraActions::HandleAddUserParameter(const TSha
 				{
 					US.SetParameterValue<FVector4f>(NV.GetValue<FVector4f>(), StoreVar, true);
 				}
+
+				// Value readback for historically problematic types (Bool, Vec3f)
+				if (TD == FNiagaraTypeDefinition::GetBoolDef())
+				{
+					FNiagaraBool ReadBack = US.GetParameterValue<FNiagaraBool>(StoreVar);
+					if (ReadBack.GetValue() != NV.GetValue<FNiagaraBool>().GetValue())
+					{
+						UE_LOG(LogMonolithNiagara, Warning, TEXT("add_user_parameter: Bool value readback mismatch for '%s' — wrote %s, read %s (editor cascade may overwrite)"),
+							*ParamName,
+							NV.GetValue<FNiagaraBool>().GetValue() ? TEXT("true") : TEXT("false"),
+							ReadBack.GetValue() ? TEXT("true") : TEXT("false"));
+					}
+				}
+				else if (TD == FNiagaraTypeDefinition::GetVec3Def() || TD == FNiagaraTypeDefinition::GetPositionDef())
+				{
+					FVector3f ReadBack = US.GetParameterValue<FVector3f>(StoreVar);
+					FVector3f Expected = NV.GetValue<FVector3f>();
+					if (!ReadBack.Equals(Expected, KINDA_SMALL_NUMBER))
+					{
+						UE_LOG(LogMonolithNiagara, Warning, TEXT("add_user_parameter: Vec3f value readback mismatch for '%s' — wrote (%f,%f,%f), read (%f,%f,%f) (editor cascade may overwrite)"),
+							*ParamName, Expected.X, Expected.Y, Expected.Z, ReadBack.X, ReadBack.Y, ReadBack.Z);
+					}
+				}
 			}
 		}
 
@@ -4205,15 +6370,15 @@ FMonolithActionResult FMonolithNiagaraActions::HandleAddUserParameter(const TSha
 	if (DefaultJV.IsValid() && !bDefaultSet)
 	{
 		ResultObj->SetStringField(TEXT("message"), FString::Printf(TEXT("Added user parameter '%s' but failed to set default value — check value format matches type '%s'"), *ParamName, *TypeName));
-		return SuccessObj(ResultObj);
+		return NA_SuccessObj(ResultObj);
 	}
 	ResultObj->SetStringField(TEXT("message"), FString::Printf(TEXT("Added user parameter '%s'%s"), *ParamName, bDefaultSet ? TEXT(" with default") : TEXT("")));
-	return SuccessObj(ResultObj);
+	return NA_SuccessObj(ResultObj);
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleRemoveUserParameter(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString ParamName = Params->GetStringField(TEXT("name"));
 
 	UNiagaraSystem* System = LoadSystem(SystemPath);
@@ -4234,7 +6399,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleRemoveUserParameter(const T
 			System->Modify();
 			US.RemoveParameter(P);
 			GEditor->EndTransaction();
-			return SuccessStr(FString::Printf(TEXT("Removed parameter '%s'"), *ParamName));
+			return NA_SuccessStr(FString::Printf(TEXT("Removed parameter '%s'"), *ParamName));
 		}
 	}
 	return FMonolithActionResult::Error(TEXT("Parameter not found"));
@@ -4242,7 +6407,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleRemoveUserParameter(const T
 
 FMonolithActionResult FMonolithNiagaraActions::HandleSetParameterDefault(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString ParamName = Params->GetStringField(TEXT("parameter"));
 	TSharedPtr<FJsonValue> JV = Params->TryGetField(TEXT("value"));
 	if (!JV.IsValid())
@@ -4372,12 +6537,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetParameterDefault(const T
 		}
 	}
 
-	return bOk ? SuccessStr(TEXT("Default set")) : FMonolithActionResult::Error(TEXT("Unsupported type"));
+	return bOk ? NA_SuccessStr(TEXT("Default set")) : FMonolithActionResult::Error(TEXT("Unsupported type"));
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleSetCurveValue(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	FString ModuleName = Params->GetStringField(TEXT("module_node"));
 	if (ModuleName.IsEmpty()) ModuleName = Params->GetStringField(TEXT("module"));
@@ -4513,7 +6678,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetCurveValue(const TShared
 	GEditor->EndTransaction();
 	System->RequestCompile(false);
 
-	return SuccessStr(FString::Printf(TEXT("Set curve with %d keys"), Keys.Num()));
+	return NA_SuccessStr(FString::Printf(TEXT("Set curve with %d keys"), Keys.Num()));
 }
 
 // ============================================================================
@@ -4522,7 +6687,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetCurveValue(const TShared
 
 FMonolithActionResult FMonolithNiagaraActions::HandleAddRenderer(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	FString RendererClassStr = Params->GetStringField(TEXT("class"));
 	if (RendererClassStr.IsEmpty()) RendererClassStr = Params->GetStringField(TEXT("renderer_class"));
@@ -4555,12 +6720,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleAddRenderer(const TSharedPt
 	int32 NewIdx = ED->GetRenderers().Num() - 1;
 	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
 	R->SetNumberField(TEXT("renderer_index"), NewIdx);
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleRemoveRenderer(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	int32 RendererIndex = static_cast<int32>(Params->GetNumberField(TEXT("renderer_index")));
 
@@ -4581,12 +6746,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleRemoveRenderer(const TShare
 	GEditor->EndTransaction();
 	System->RequestCompile(false);
 
-	return SuccessStr(TEXT("Renderer removed"));
+	return NA_SuccessStr(TEXT("Renderer removed"));
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleSetRendererMaterial(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	int32 RendererIndex = static_cast<int32>(Params->GetNumberField(TEXT("renderer_index")));
 	FString MaterialPath = Params->GetStringField(TEXT("material"));
@@ -4626,12 +6791,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetRendererMaterial(const T
 
 	GEditor->EndTransaction();
 	if (bOk) System->RequestCompile(false);
-	return bOk ? SuccessStr(bClear ? TEXT("Material cleared") : TEXT("Material set")) : FMonolithActionResult::Error(TEXT("Unsupported renderer type"));
+	return bOk ? NA_SuccessStr(bClear ? TEXT("Material cleared") : TEXT("Material set")) : FMonolithActionResult::Error(TEXT("Unsupported renderer type"));
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleSetRendererProperty(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	int32 RendererIndex = static_cast<int32>(Params->GetNumberField(TEXT("renderer_index")));
 	FString PropertyName = Params->GetStringField(TEXT("property"));
@@ -4695,12 +6860,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetRendererProperty(const T
 
 	GEditor->EndTransaction();
 	if (bOk) System->RequestCompile(false);
-	return bOk ? SuccessStr(TEXT("Property set")) : FMonolithActionResult::Error(TEXT("Failed to set property"));
+	return bOk ? NA_SuccessStr(TEXT("Property set")) : FMonolithActionResult::Error(TEXT("Failed to set property"));
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleGetRendererBindings(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	int32 RendererIndex = static_cast<int32>(Params->GetNumberField(TEXT("renderer_index")));
 
@@ -4730,12 +6895,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetRendererBindings(const T
 
 		Arr.Add(MakeShared<FJsonValueObject>(BO));
 	}
-	return SuccessStr(JsonArrayToString(Arr));
+	return NA_SuccessStr(JsonArrayToString(Arr));
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleSetRendererBinding(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	int32 RendererIndex = static_cast<int32>(Params->GetNumberField(TEXT("renderer_index")));
 	FString BindingName = Params->GetStringField(TEXT("binding_name"));
@@ -4769,7 +6934,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetRendererBinding(const TS
 
 	GEditor->EndTransaction();
 	if (bOk) System->RequestCompile(false);
-	return bOk ? SuccessStr(TEXT("Binding set")) : FMonolithActionResult::Error(TEXT("Failed to set binding"));
+	return bOk ? NA_SuccessStr(TEXT("Binding set")) : FMonolithActionResult::Error(TEXT("Failed to set binding"));
 }
 
 // ============================================================================
@@ -4778,7 +6943,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetRendererBinding(const TS
 
 FMonolithActionResult FMonolithNiagaraActions::HandleBatchExecute(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 
 	UNiagaraSystem* System = LoadSystem(SystemPath);
 	if (!System) return FMonolithActionResult::Error(TEXT("Failed to load system"));
@@ -4979,10 +7144,35 @@ FMonolithActionResult FMonolithNiagaraActions::HandleBatchExecute(const TSharedP
 		else if (OpName == TEXT("list_renderer_properties")) SubResult = HandleListRendererProperties(SubParams);
 		else if (OpName == TEXT("list_module_scripts")) SubResult = HandleListModuleScripts(SubParams);
 		else if (OpName == TEXT("get_module_graph")) SubResult = HandleGetModuleGraph(SubParams);
+		else if (OpName == TEXT("get_custom_hlsl_text")) SubResult = HandleGetCustomHLSLText(SubParams);
+		else if (OpName == TEXT("set_custom_hlsl_text")) SubResult = HandleSetCustomHLSLText(SubParams);
 		else if (OpName == TEXT("get_di_functions")) SubResult = HandleGetDIFunctions(SubParams);
 		else if (OpName == TEXT("get_compiled_gpu_hlsl")) SubResult = HandleGetCompiledGPUHLSL(SubParams);
+		// Phase 8: Expansion
+		else if (OpName == TEXT("save_system")) SubResult = HandleSaveSystem(SubParams);
+		else if (OpName == TEXT("get_static_switch_value")) SubResult = HandleGetStaticSwitchValue(SubParams);
+		else if (OpName == TEXT("import_system_spec")) SubResult = HandleImportSystemSpec(SubParams);
+		// Phase 9: Medium Priority Expansion
+		else if (OpName == TEXT("get_di_properties")) SubResult = HandleGetDIProperties(SubParams);
+		else if (OpName == TEXT("clear_emitter_modules")) SubResult = HandleClearEmitterModules(SubParams);
+		else if (OpName == TEXT("get_module_script_inputs")) SubResult = HandleGetModuleScriptInputs(SubParams);
+		else if (OpName == TEXT("get_scalability_settings")) SubResult = HandleGetScalabilitySettings(SubParams);
+		else if (OpName == TEXT("set_scalability_settings")) SubResult = HandleSetScalabilitySettings(SubParams);
+		else if (OpName == TEXT("list_systems")) SubResult = HandleListSystems(SubParams);
+		// Phase 10: Low Priority & QoL
+		else if (OpName == TEXT("duplicate_module")) SubResult = HandleDuplicateModule(SubParams);
+		else if (OpName == TEXT("get_emitter_parent")) SubResult = HandleGetEmitterParent(SubParams);
+		else if (OpName == TEXT("rename_user_parameter")) SubResult = HandleRenameUserParameter(SubParams);
 		// Layout (Phase 3b)
 		else if (OpName == TEXT("auto_layout")) SubResult = FMonolithNiagaraLayoutActions::HandleAutoLayout(SubParams);
+		// Tranche 2 (#64): read-only Search & Discovery + per-system DI
+		else if (OpName == TEXT("search_by_parameter")) SubResult = HandleSearchByParameter(SubParams);
+		else if (OpName == TEXT("search_by_data_interface")) SubResult = HandleSearchByDataInterface(SubParams);
+		else if (OpName == TEXT("query_niagara")) SubResult = HandleQueryNiagara(SubParams);
+		else if (OpName == TEXT("find_similar_systems")) SubResult = HandleFindSimilarSystems(SubParams);
+		else if (OpName == TEXT("search_by_material")) SubResult = HandleSearchByMaterial(SubParams);
+		else if (OpName == TEXT("find_niagara_references")) SubResult = HandleFindNiagaraReferences(SubParams);
+		else if (OpName == TEXT("list_system_data_interfaces")) SubResult = HandleListSystemDataInterfaces(SubParams);
 
 		RO->SetBoolField(TEXT("success"), SubResult.bSuccess);
 		if (!SubResult.bSuccess) RO->SetStringField(TEXT("error"), SubResult.ErrorMessage);
@@ -5007,7 +7197,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleBatchExecute(const TSharedP
 	Final->SetNumberField(TEXT("succeeded"), Ok);
 	Final->SetNumberField(TEXT("failed"), Fail);
 	Final->SetArrayField(TEXT("results"), Results);
-	return SuccessObj(Final);
+	return NA_SuccessObj(Final);
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleCreateSystemFromSpec(const TSharedPtr<FJsonObject>& Params)
@@ -5054,176 +7244,10 @@ FMonolithActionResult FMonolithNiagaraActions::HandleCreateSystemFromSpec(const 
 	if (!CreateResult.bSuccess) return CreateResult;
 
 	FString SystemPath = CreateResult.Result.IsValid() ? CreateResult.Result->GetStringField(TEXT("result")) : FString();
-	int32 FailCount = 0;
+
+	// Delegate to shared helper
 	TArray<FString> FailedOps;
-
-	// Add user parameters
-	if (Spec->HasField(TEXT("user_parameters")))
-	{
-		for (const TSharedPtr<FJsonValue>& PV : Spec->GetArrayField(TEXT("user_parameters")))
-		{
-			TSharedPtr<FJsonObject> PO = PV->AsObject();
-			if (!PO) continue;
-			TSharedRef<FJsonObject> AP = MakeShared<FJsonObject>();
-			AP->SetStringField(TEXT("system_path"), SystemPath);
-			AP->SetStringField(TEXT("name"), PO->GetStringField(TEXT("name")));
-			AP->SetStringField(TEXT("type"), PO->GetStringField(TEXT("type")));
-			if (PO->HasField(TEXT("default"))) AP->SetField(TEXT("default"), PO->TryGetField(TEXT("default")));
-			FMonolithActionResult AUP = HandleAddUserParameter(AP);
-			if (!AUP.bSuccess) { FailedOps.Add(FString::Printf(TEXT("add_user_parameter: %s"), *AUP.ErrorMessage)); FailCount++; }
-		}
-	}
-
-	// Add emitters
-	if (Spec->HasField(TEXT("emitters")))
-	{
-		for (const TSharedPtr<FJsonValue>& EV : Spec->GetArrayField(TEXT("emitters")))
-		{
-			TSharedPtr<FJsonObject> EO = EV->AsObject();
-			if (!EO) continue;
-
-			TSharedRef<FJsonObject> AEP = MakeShared<FJsonObject>();
-			AEP->SetStringField(TEXT("system_path"), SystemPath);
-			AEP->SetStringField(TEXT("emitter_asset"), EO->GetStringField(TEXT("asset")));
-			if (EO->HasField(TEXT("name"))) AEP->SetStringField(TEXT("name"), EO->GetStringField(TEXT("name")));
-			FMonolithActionResult AER = HandleAddEmitter(AEP);
-			if (!AER.bSuccess) { FailedOps.Add(FString::Printf(TEXT("add_emitter: %s"), *AER.ErrorMessage)); FailCount++; continue; }
-
-			// Parse handle_id from result
-			FString EmitterId;
-			if (AER.Result.IsValid())
-				EmitterId = AER.Result->GetStringField(TEXT("handle_id"));
-			if (EmitterId.IsEmpty()) continue;
-
-			// Force synchronous compile so the stack graph is fully wired before adding modules.
-			// AddEmitterToSystem calls RebuildEmitterNodes, but the graph may not be fully initialized
-			// until a compile pass runs. Modules need the ParameterMap chain to be complete.
-			UNiagaraSystem* SpecSystem = LoadSystem(SystemPath);
-			if (SpecSystem)
-			{
-				SpecSystem->RequestCompile(true);
-				SpecSystem->WaitForCompilationComplete();
-			}
-
-			// Emitter properties
-			if (EO->HasField(TEXT("properties")))
-			{
-				TSharedPtr<FJsonObject> Props = EO->GetObjectField(TEXT("properties"));
-				for (auto& P : Props->Values)
-				{
-					TSharedRef<FJsonObject> SP = MakeShared<FJsonObject>();
-					SP->SetStringField(TEXT("system_path"), SystemPath);
-					SP->SetStringField(TEXT("emitter"), EmitterId);
-					SP->SetStringField(TEXT("property"), P.Key);
-					SP->SetField(TEXT("value"), P.Value);
-					FMonolithActionResult EPR = HandleSetEmitterProperty(SP);
-					if (!EPR.bSuccess) { FailedOps.Add(FString::Printf(TEXT("set_emitter_property[%s]: %s"), *P.Key, *EPR.ErrorMessage)); FailCount++; }
-				}
-			}
-
-			// Modules
-			if (EO->HasField(TEXT("modules")))
-			{
-				const TArray<TSharedPtr<FJsonValue>>& Mods = EO->GetArrayField(TEXT("modules"));
-				for (int32 MI = 0; MI < Mods.Num(); ++MI)
-				{
-					TSharedPtr<FJsonObject> MO = Mods[MI]->AsObject();
-					if (!MO) continue;
-					TSharedRef<FJsonObject> AMP = MakeShared<FJsonObject>();
-					AMP->SetStringField(TEXT("system_path"), SystemPath);
-					AMP->SetStringField(TEXT("emitter"), EmitterId);
-					AMP->SetStringField(TEXT("usage"), MO->GetStringField(TEXT("stage")));
-					AMP->SetStringField(TEXT("module_script"), MO->GetStringField(TEXT("script")));
-					AMP->SetNumberField(TEXT("index"), MO->HasField(TEXT("index")) ? MO->GetNumberField(TEXT("index")) : MI);
-					FMonolithActionResult AMR = HandleAddModule(AMP);
-					if (!AMR.bSuccess) { FailedOps.Add(FString::Printf(TEXT("add_module[%s]: %s"), *MO->GetStringField(TEXT("script")), *AMR.ErrorMessage)); FailCount++; continue; }
-
-					FString NodeGuid;
-					if (AMR.Result.IsValid())
-						NodeGuid = AMR.Result->GetStringField(TEXT("node_guid"));
-					if (NodeGuid.IsEmpty()) continue;
-
-					if (MO->HasField(TEXT("inputs")))
-					{
-						TSharedPtr<FJsonObject> Ins = MO->GetObjectField(TEXT("inputs"));
-						for (auto& IP : Ins->Values)
-						{
-							TSharedRef<FJsonObject> SIP = MakeShared<FJsonObject>();
-							SIP->SetStringField(TEXT("system_path"), SystemPath);
-							SIP->SetStringField(TEXT("emitter"), EmitterId);
-							SIP->SetStringField(TEXT("module_node"), NodeGuid);
-							SIP->SetStringField(TEXT("input"), IP.Key);
-							SIP->SetField(TEXT("value"), IP.Value);
-							FMonolithActionResult SIVR = HandleSetModuleInputValue(SIP);
-						if (!SIVR.bSuccess) { FailedOps.Add(FString::Printf(TEXT("set_module_input[%s]: %s"), *IP.Key, *SIVR.ErrorMessage)); FailCount++; }
-						}
-					}
-					if (MO->HasField(TEXT("bindings")))
-					{
-						TSharedPtr<FJsonObject> Binds = MO->GetObjectField(TEXT("bindings"));
-						for (auto& BP2 : Binds->Values)
-						{
-							TSharedRef<FJsonObject> SBP = MakeShared<FJsonObject>();
-							SBP->SetStringField(TEXT("system_path"), SystemPath);
-							SBP->SetStringField(TEXT("emitter"), EmitterId);
-							SBP->SetStringField(TEXT("module_node"), NodeGuid);
-							SBP->SetStringField(TEXT("input"), BP2.Key);
-							SBP->SetStringField(TEXT("binding"), BP2.Value->AsString());
-							FMonolithActionResult SIBR = HandleSetModuleInputBinding(SBP);
-						if (!SIBR.bSuccess) { FailedOps.Add(FString::Printf(TEXT("set_module_binding[%s]: %s"), *BP2.Key, *SIBR.ErrorMessage)); FailCount++; }
-						}
-					}
-				}
-			}
-
-			// Renderers
-			if (EO->HasField(TEXT("renderers")))
-			{
-				for (const TSharedPtr<FJsonValue>& RV : EO->GetArrayField(TEXT("renderers")))
-				{
-					TSharedPtr<FJsonObject> RO = RV->AsObject();
-					if (!RO) continue;
-					TSharedRef<FJsonObject> ARP = MakeShared<FJsonObject>();
-					ARP->SetStringField(TEXT("system_path"), SystemPath);
-					ARP->SetStringField(TEXT("emitter"), EmitterId);
-					ARP->SetStringField(TEXT("class"), RO->GetStringField(TEXT("class")));
-					FMonolithActionResult ARR = HandleAddRenderer(ARP);
-					if (!ARR.bSuccess) { FailedOps.Add(FString::Printf(TEXT("add_renderer[%s]: %s"), *RO->GetStringField(TEXT("class")), *ARR.ErrorMessage)); FailCount++; continue; }
-
-					int32 RIdx = -1;
-					if (ARR.Result.IsValid())
-						RIdx = static_cast<int32>(ARR.Result->GetNumberField(TEXT("renderer_index")));
-					if (RIdx < 0) continue;
-
-					if (RO->HasField(TEXT("material")))
-					{
-						TSharedRef<FJsonObject> SMP = MakeShared<FJsonObject>();
-						SMP->SetStringField(TEXT("system_path"), SystemPath);
-						SMP->SetStringField(TEXT("emitter"), EmitterId);
-						SMP->SetNumberField(TEXT("renderer_index"), RIdx);
-						SMP->SetStringField(TEXT("material"), RO->GetStringField(TEXT("material")));
-						FMonolithActionResult SRMR = HandleSetRendererMaterial(SMP);
-					if (!SRMR.bSuccess) { FailedOps.Add(FString::Printf(TEXT("set_renderer_material: %s"), *SRMR.ErrorMessage)); FailCount++; }
-					}
-					if (RO->HasField(TEXT("properties")))
-					{
-						TSharedPtr<FJsonObject> RProps = RO->GetObjectField(TEXT("properties"));
-						for (auto& RP : RProps->Values)
-						{
-							TSharedRef<FJsonObject> SRP = MakeShared<FJsonObject>();
-							SRP->SetStringField(TEXT("system_path"), SystemPath);
-							SRP->SetStringField(TEXT("emitter"), EmitterId);
-							SRP->SetNumberField(TEXT("renderer_index"), RIdx);
-							SRP->SetStringField(TEXT("property"), RP.Key);
-							SRP->SetField(TEXT("value"), RP.Value);
-							FMonolithActionResult SRPR = HandleSetRendererProperty(SRP);
-						if (!SRPR.bSuccess) { FailedOps.Add(FString::Printf(TEXT("set_renderer_property[%s]: %s"), *RP.Key, *SRPR.ErrorMessage)); FailCount++; }
-						}
-					}
-				}
-			}
-		}
-	}
+	int32 FailCount = ApplySpecToSystem(LoadSystem(SystemPath), SystemPath, Spec, FailedOps);
 
 	// Final compile
 	TSharedRef<FJsonObject> CP = MakeShared<FJsonObject>();
@@ -5241,7 +7265,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleCreateSystemFromSpec(const 
 			ErrArr.Add(MakeShared<FJsonValueString>(E));
 		Final->SetArrayField(TEXT("errors"), ErrArr);
 	}
-	return SuccessObj(Final);
+	return NA_SuccessObj(Final);
 }
 
 // ============================================================================
@@ -5251,25 +7275,10 @@ FMonolithActionResult FMonolithNiagaraActions::HandleCreateSystemFromSpec(const 
 FMonolithActionResult FMonolithNiagaraActions::HandleGetDIFunctions(const TSharedPtr<FJsonObject>& Params)
 {
 	FString DIClassName = Params->GetStringField(TEXT("di_class"));
-
-	FString ClassName = DIClassName;
-	if (!ClassName.StartsWith(TEXT("U"))) ClassName = TEXT("U") + ClassName;
-	if (!ClassName.Contains(TEXT("DataInterface"))) ClassName = TEXT("UNiagara") + DIClassName + TEXT("DataInterface");
-
-	UClass* DIC = FindFirstObject<UClass>(*ClassName, EFindFirstObjectOptions::NativeFirst);
-	if (!DIC) DIC = FindFirstObject<UClass>(*ClassName.Mid(1), EFindFirstObjectOptions::NativeFirst);
-	if (!DIC) DIC = FindFirstObject<UClass>(*DIClassName, EFindFirstObjectOptions::NativeFirst);
+	FString DIDiagnostic;
+	UClass* DIC = MonolithNiagaraHelpers::ResolveNiagaraDataInterfaceClass(DIClassName, &DIDiagnostic);
 	if (!DIC)
-	{
-		FString NP = TEXT("UNiagara") + DIClassName;
-		DIC = FindFirstObject<UClass>(*NP, EFindFirstObjectOptions::NativeFirst);
-		if (!DIC) DIC = FindFirstObject<UClass>(*NP.Mid(1), EFindFirstObjectOptions::NativeFirst);
-	}
-	// Try UE convention: UNiagaraDataInterface<Name>
-	if (!DIC) DIC = FindFirstObject<UClass>(*FString::Printf(TEXT("UNiagaraDataInterface%s"), *DIClassName), EFindFirstObjectOptions::NativeFirst);
-	if (!DIC) DIC = FindFirstObject<UClass>(*FString::Printf(TEXT("NiagaraDataInterface%s"), *DIClassName), EFindFirstObjectOptions::NativeFirst);
-	if (!DIC || !DIC->IsChildOf(UNiagaraDataInterface::StaticClass()))
-		return FMonolithActionResult::Error(TEXT("DI class not found"));
+		return FMonolithActionResult::Error(DIDiagnostic.IsEmpty() ? TEXT("DI class not found") : DIDiagnostic);
 
 	UNiagaraDataInterface* TempDI = NewObject<UNiagaraDataInterface>(GetTransientPackage(), DIC);
 	if (!TempDI) return FMonolithActionResult::Error(TEXT("Failed to create DI instance"));
@@ -5314,7 +7323,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetDIFunctions(const TShare
 
 		Arr.Add(MakeShared<FJsonValueObject>(SO));
 	}
-	return SuccessStr(JsonArrayToString(Arr));
+	return NA_SuccessStr(JsonArrayToString(Arr));
 }
 
 // ============================================================================
@@ -5323,7 +7332,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetDIFunctions(const TShare
 
 FMonolithActionResult FMonolithNiagaraActions::HandleGetCompiledGPUHLSL(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 
 	UNiagaraSystem* System = LoadSystem(SystemPath);
@@ -5368,7 +7377,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetCompiledGPUHLSL(const TS
 	return FMonolithActionResult::Error(TEXT("HLSL only available in editor builds"));
 #endif
 
-	return SuccessStr(HLSL);
+	return NA_SuccessStr(HLSL);
 }
 
 // ============================================================================
@@ -5377,7 +7386,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetCompiledGPUHLSL(const TS
 
 FMonolithActionResult FMonolithNiagaraActions::HandleListEmitters(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 
 	UNiagaraSystem* System = LoadSystem(SystemPath);
 	if (!System) return FMonolithActionResult::Error(TEXT("Failed to load system"));
@@ -5424,12 +7433,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleListEmitters(const TSharedP
 	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
 	R->SetArrayField(TEXT("emitters"), EmitterArr);
 	R->SetNumberField(TEXT("count"), Handles.Num());
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleListRenderers(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 
 	UNiagaraSystem* System = LoadSystem(SystemPath);
@@ -5502,16 +7511,77 @@ FMonolithActionResult FMonolithNiagaraActions::HandleListRenderers(const TShared
 	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
 	R->SetArrayField(TEXT("renderers"), RendArr);
 	R->SetNumberField(TEXT("count"), Renderers.Num());
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 // ============================================================================
 // Diagnostics (1)
 // ============================================================================
 
+// Renderer-attribute hazard detection shared by get_system_diagnostics + validate_system.
+// Kept in the named MonolithNiagaraHelpers namespace (NOT an anonymous namespace) and NA_-prefixed
+// to avoid the cross-TU full-unity C2011/C2086 collision class that issue #68 cleared (see 760cffa).
+namespace MonolithNiagaraHelpers
+{
+	struct FNA_RendererAttributeHazardRule
+	{
+		const TCHAR* RendererClassName = nullptr;
+		const TCHAR* AttributeName = nullptr;
+		const TCHAR* FriendlyAttributeName = nullptr;
+		const TCHAR* ConsumerToken = nullptr;
+	};
+
+	bool NA_ContainsTokenInsensitive(const FString& Haystack, const TCHAR* Needle)
+	{
+		return Haystack.Contains(Needle, ESearchCase::IgnoreCase);
+	}
+
+	bool NA_HasRendererClass(const TArray<UNiagaraRendererProperties*>& Renderers, const TCHAR* RendererClassName)
+	{
+		for (UNiagaraRendererProperties* Renderer : Renderers)
+		{
+			if (Renderer && Renderer->GetIsEnabled() && Renderer->GetClass()->GetName() == RendererClassName)
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
+	bool NA_HasConsumerModule(const TArray<FString>& ModuleScriptPaths, const TCHAR* ConsumerToken)
+	{
+		for (const FString& Path : ModuleScriptPaths)
+		{
+			if (NA_ContainsTokenInsensitive(Path, ConsumerToken))
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
+	bool NA_HasAttributeInitializationModule(const TArray<FString>& ParticleSpawnPaths, const TCHAR* FriendlyAttributeName)
+	{
+		for (const FString& Path : ParticleSpawnPaths)
+		{
+			if (NA_ContainsTokenInsensitive(Path, TEXT("InitializeParticle")))
+			{
+				if (NA_ContainsTokenInsensitive(Path, FriendlyAttributeName)
+					|| NA_ContainsTokenInsensitive(Path, TEXT("InitializeRibbon"))
+					|| NA_ContainsTokenInsensitive(Path, TEXT("InitializeMesh"))
+					|| NA_ContainsTokenInsensitive(Path, TEXT("InitializeSprite")))
+				{
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+}
+
 FMonolithActionResult FMonolithNiagaraActions::HandleGetSystemDiagnostics(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	UNiagaraSystem* System = LoadSystem(SystemPath);
 	if (!System) return FMonolithActionResult::Error(TEXT("Failed to load system"));
 
@@ -5590,6 +7660,60 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetSystemDiagnostics(const 
 				*StaticEnum<ENiagaraScriptUsage>()->GetDisplayNameTextByValue(static_cast<int64>(S->GetUsage())).ToString(),
 				S->GetUsage() == ENiagaraScriptUsage::ParticleGPUComputeScript ? TEXT("GPU") : TEXT("VM"));
 			GatherScriptEvents(S, EmitterName, ScriptLabel);
+		}
+
+		FString HandleId = Handle.GetId().ToString(EGuidFormats::DigitsWithHyphensLower);
+		auto CollectModuleScriptPaths = [&](ENiagaraScriptUsage Usage) -> TArray<FString>
+		{
+			TArray<FString> Paths;
+			UNiagaraNodeOutput* OutNode = FindOutputNode(System, HandleId, Usage);
+			if (OutNode)
+			{
+				TArray<UNiagaraNodeFunctionCall*> Modules;
+				MonolithNiagaraHelpers::GetOrderedModuleNodes(*OutNode, Modules);
+				for (UNiagaraNodeFunctionCall* MN : Modules)
+				{
+					if (MN && MN->FunctionScript)
+					{
+						Paths.Add(MN->FunctionScript->GetPathName());
+					}
+				}
+			}
+			return Paths;
+		};
+
+		TArray<FString> ParticleSpawnPaths = CollectModuleScriptPaths(ENiagaraScriptUsage::ParticleSpawnScript);
+		TArray<FString> ParticleUpdatePaths = CollectModuleScriptPaths(ENiagaraScriptUsage::ParticleUpdateScript);
+
+		static const MonolithNiagaraHelpers::FNA_RendererAttributeHazardRule HazardRules[] = {
+			{ TEXT("NiagaraSpriteRendererProperties"), TEXT("Particles.SpriteSize"), TEXT("SpriteSize"), TEXT("ScaleSpriteSize") },
+			{ TEXT("NiagaraRibbonRendererProperties"), TEXT("Particles.RibbonWidth"), TEXT("RibbonWidth"), TEXT("Ribbon") },
+			{ TEXT("NiagaraMeshRendererProperties"), TEXT("Particles.MeshScale"), TEXT("MeshScale"), TEXT("ScaleMesh") },
+		};
+
+		for (const MonolithNiagaraHelpers::FNA_RendererAttributeHazardRule& Rule : HazardRules)
+		{
+			if (!MonolithNiagaraHelpers::NA_HasRendererClass(ED->GetRenderers(), Rule.RendererClassName))
+			{
+				continue;
+			}
+
+			const bool bHasConsumer = MonolithNiagaraHelpers::NA_HasConsumerModule(ParticleSpawnPaths, Rule.ConsumerToken)
+				|| MonolithNiagaraHelpers::NA_HasConsumerModule(ParticleUpdatePaths, Rule.ConsumerToken);
+			if (!bHasConsumer)
+			{
+				continue;
+			}
+
+			const bool bHasAttributeInit = MonolithNiagaraHelpers::NA_HasAttributeInitializationModule(ParticleSpawnPaths, Rule.FriendlyAttributeName);
+			if (!bHasAttributeInit)
+			{
+				Warnings.Add(MakeDiag(EmitterName,
+					TEXT("RendererAttributeInit"),
+					FString::Printf(TEXT("Renderer depends on %s, but no particle-spawn initialization for %s was detected before later modules consume it. The emitter may compile successfully but render nothing."),
+						Rule.AttributeName,
+						Rule.FriendlyAttributeName)));
+			}
 		}
 
 		// ---- Category B: Renderer compatibility ----
@@ -5679,7 +7803,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetSystemDiagnostics(const 
 	R->SetArrayField(TEXT("info"), Info);
 	R->SetArrayField(TEXT("emitter_stats"), EmitterStats);
 	R->SetBoolField(TEXT("has_issues"), Errors.Num() > 0 || Warnings.Num() > 0);
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 // ============================================================================
@@ -5690,8 +7814,14 @@ FMonolithActionResult FMonolithNiagaraActions::HandleListModuleScripts(const TSh
 	FString Search = Params->HasField(TEXT("search")) ? Params->GetStringField(TEXT("search")) : TEXT("");
 	FString UsageFilter = Params->HasField(TEXT("usage")) ? Params->GetStringField(TEXT("usage")).ToLower() : TEXT("");
 	int32 Limit = Params->HasField(TEXT("limit")) ? static_cast<int32>(Params->GetNumberField(TEXT("limit"))) : 50;
+	bool bIncludeMetadata = Params->HasField(TEXT("include_metadata")) && Params->GetBoolField(TEXT("include_metadata"));
 
 	IAssetRegistry& AR = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry")).Get();
+
+	// Ensure engine Niagara content is scanned (lazy-loaded by default, so engine
+	// modules like GravityForce won't appear until the Niagara editor triggers a scan).
+	// bForceRescan=false makes subsequent calls a no-op — no performance penalty.
+	AR.ScanPathsSynchronous({TEXT("/Niagara/")}, /*bForceRescan=*/false);
 
 	FARFilter Filter;
 	Filter.ClassPaths.Add(UNiagaraScript::StaticClass()->GetClassPathName());
@@ -5738,6 +7868,43 @@ FMonolithActionResult FMonolithNiagaraActions::HandleListModuleScripts(const TSh
 		Entry->SetStringField(TEXT("name"), AssetName);
 		Entry->SetStringField(TEXT("path"), PackagePath);
 		Entry->SetStringField(TEXT("usage"), InferredUsage);
+
+		// Phase 10: optional metadata — loads the script to extract version data
+		if (bIncludeMetadata)
+		{
+			UNiagaraScript* Script = LoadObject<UNiagaraScript>(nullptr, *PackagePath);
+			if (Script)
+			{
+				const FVersionedNiagaraScriptData* SD = Script->GetScriptData(Script->GetExposedVersion().VersionGuid);
+				if (SD)
+				{
+					Entry->SetNumberField(TEXT("module_usage_bitmask"), SD->ModuleUsageBitmask);
+					// Decode bitmask into human-readable stage names
+					TArray<FString> ValidStages;
+					if (SD->ModuleUsageBitmask & (1 << static_cast<int32>(ENiagaraScriptUsage::ParticleSpawnScript))) ValidStages.Add(TEXT("particle_spawn"));
+					if (SD->ModuleUsageBitmask & (1 << static_cast<int32>(ENiagaraScriptUsage::ParticleUpdateScript))) ValidStages.Add(TEXT("particle_update"));
+					if (SD->ModuleUsageBitmask & (1 << static_cast<int32>(ENiagaraScriptUsage::EmitterSpawnScript))) ValidStages.Add(TEXT("emitter_spawn"));
+					if (SD->ModuleUsageBitmask & (1 << static_cast<int32>(ENiagaraScriptUsage::EmitterUpdateScript))) ValidStages.Add(TEXT("emitter_update"));
+					if (SD->ModuleUsageBitmask & (1 << static_cast<int32>(ENiagaraScriptUsage::SystemSpawnScript))) ValidStages.Add(TEXT("system_spawn"));
+					if (SD->ModuleUsageBitmask & (1 << static_cast<int32>(ENiagaraScriptUsage::SystemUpdateScript))) ValidStages.Add(TEXT("system_update"));
+					if (ValidStages.Num() > 0)
+					{
+						TArray<TSharedPtr<FJsonValue>> StagesArr;
+						for (const FString& S : ValidStages) StagesArr.Add(MakeShared<FJsonValueString>(S));
+						Entry->SetArrayField(TEXT("valid_stages"), StagesArr);
+					}
+
+					if (!SD->Category.IsEmpty())
+						Entry->SetStringField(TEXT("category"), SD->Category.ToString());
+					if (!SD->Description.IsEmpty())
+						Entry->SetStringField(TEXT("description"), SD->Description.ToString());
+					Entry->SetBoolField(TEXT("deprecated"), SD->bDeprecated);
+					Entry->SetBoolField(TEXT("experimental"), SD->bExperimental);
+					Entry->SetBoolField(TEXT("suggested"), SD->bSuggested);
+				}
+			}
+		}
+
 		Results.Add(MakeShared<FJsonValueObject>(Entry));
 
 		if (Results.Num() >= Limit) break;
@@ -5751,7 +7918,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleListModuleScripts(const TSh
 	{
 		R->SetStringField(TEXT("note"), TEXT("Results truncated. Use 'search' to narrow down, or increase 'limit'."));
 	}
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 // ============================================================================
@@ -5759,7 +7926,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleListModuleScripts(const TSh
 // ============================================================================
 FMonolithActionResult FMonolithNiagaraActions::HandleListRendererProperties(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	int32 RendererIndex = static_cast<int32>(Params->GetNumberField(TEXT("renderer_index")));
 
@@ -5805,7 +7972,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleListRendererProperties(cons
 	R->SetStringField(TEXT("renderer_class"), Rend->GetClass()->GetName());
 	R->SetNumberField(TEXT("property_count"), PropArr.Num());
 	R->SetArrayField(TEXT("properties"), PropArr);
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 // ============================================================================
@@ -5827,7 +7994,7 @@ static const TMap<FString, FString> SystemPropertyAliases = {
 
 FMonolithActionResult FMonolithNiagaraActions::HandleGetSystemProperty(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString PropertyName = Params->GetStringField(TEXT("property"));
 	if (PropertyName.IsEmpty()) PropertyName = Params->GetStringField(TEXT("property_name"));
 
@@ -5844,14 +8011,14 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetSystemProperty(const TSh
 		TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
 		R->SetStringField(TEXT("property"), ResolvedName);
 		R->SetNumberField(TEXT("value"), System->GetWarmupTime());
-		return SuccessObj(R);
+		return NA_SuccessObj(R);
 	}
 	if (ResolvedName == TEXT("WarmupTickDelta"))
 	{
 		TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
 		R->SetStringField(TEXT("property"), ResolvedName);
 		R->SetNumberField(TEXT("value"), System->GetWarmupTickDelta());
-		return SuccessObj(R);
+		return NA_SuccessObj(R);
 	}
 
 	// Generic reflection readback
@@ -5879,12 +8046,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetSystemProperty(const TSh
 		R->SetStringField(TEXT("value"), ExportedValue);
 	}
 
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleSetSystemProperty(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString PropertyName = Params->GetStringField(TEXT("property"));
 	if (PropertyName.IsEmpty()) PropertyName = Params->GetStringField(TEXT("property_name"));
 	TSharedPtr<FJsonValue> JV = Params->TryGetField(TEXT("value"));
@@ -5933,7 +8100,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetSystemProperty(const TSh
 		System->PostEditChangeProperty(PCE);
 		System->RequestCompile(false);
 	}
-	return bOk ? SuccessStr(TEXT("System property set")) : FMonolithActionResult::Error(
+	return bOk ? NA_SuccessStr(TEXT("System property set")) : FMonolithActionResult::Error(
 		FString::Printf(TEXT("Unknown property '%s'. Supported: WarmupTime, WarmupTickCount, WarmupTickDelta, bFixedTickDelta, FixedTickDeltaTime, bDeterminism, RandomSeed, MaxPoolSize, or any UNiagaraSystem UProperty name."), *PropertyName));
 }
 
@@ -5943,7 +8110,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetSystemProperty(const TSh
 
 FMonolithActionResult FMonolithNiagaraActions::HandleSetStaticSwitchValue(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	FString ModuleNodeGuid = Params->GetStringField(TEXT("module_node"));
 	if (ModuleNodeGuid.IsEmpty()) ModuleNodeGuid = Params->GetStringField(TEXT("module_name"));
@@ -6017,6 +8184,8 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetStaticSwitchValue(const 
 			TEXT("Static switch pin '%s' not found on module node. The switch exists in the script but has no corresponding pin."), *InputName));
 	}
 
+	UEnum* SwitchEnum = TryGetStaticSwitchEnum(SwitchPin, MN);
+
 	GEditor->BeginTransaction(NSLOCTEXT("Monolith", "SetStaticSwitch", "Set Static Switch"));
 	System->Modify();
 
@@ -6032,12 +8201,41 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetStaticSwitchValue(const 
 	else if (JV->Type == EJson::Boolean) ValStr = JV->AsBool() ? TEXT("true") : TEXT("false");
 	else ValStr = JV->AsString();
 
+	FString DisplayValue = ValStr;
+	if (SwitchEnum)
+	{
+		FString ResolvedRawValue;
+		FString ResolvedDisplayValue;
+		if (!ResolveStaticSwitchEnumValue(SwitchEnum, ValStr, ResolvedRawValue, &ResolvedDisplayValue))
+		{
+			TArray<FString> ValidOptions;
+			for (int32 Index = 0; Index < SwitchEnum->NumEnums(); ++Index)
+			{
+				const int64 OptionValue = SwitchEnum->GetValueByIndex(Index);
+				if (!SwitchEnum->IsValidEnumValue(OptionValue)) continue;
+				ValidOptions.Add(FString::Printf(TEXT("%s (%s)"),
+					*SwitchEnum->GetDisplayNameTextByIndex(Index).ToString(),
+					*SwitchEnum->GetNameStringByValue(OptionValue)));
+			}
+
+			GEditor->EndTransaction();
+			return FMonolithActionResult::Error(FString::Printf(
+				TEXT("Enum switch '%s' does not accept value '%s'. Valid options: [%s]"),
+				*InputName,
+				*ValStr,
+				*FString::Join(ValidOptions, TEXT(", "))));
+		}
+
+		ValStr = ResolvedRawValue;
+		DisplayValue = ResolvedDisplayValue.IsEmpty() ? ResolvedRawValue : ResolvedDisplayValue;
+	}
+
 	SwitchPin->DefaultValue = ValStr;
 
 	GEditor->EndTransaction();
 	System->RequestCompile(false);
 
-	return SuccessStr(FString::Printf(TEXT("Static switch '%s' set to '%s'"), *InputName, *ValStr));
+	return NA_SuccessStr(FString::Printf(TEXT("Static switch '%s' set to '%s' (raw='%s')"), *InputName, *DisplayValue, *ValStr));
 }
 
 // ============================================================================
@@ -6046,12 +8244,22 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetStaticSwitchValue(const 
 
 FMonolithActionResult FMonolithNiagaraActions::HandleGetSystemSummary(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	UNiagaraSystem* System = LoadSystem(SystemPath);
 	if (!System) return FMonolithActionResult::Error(TEXT("Failed to load system"));
+	EMonolithSemanticDetailLevel DetailLevel = EMonolithSemanticDetailLevel::Compact;
+	FString DetailError;
+	if (!TryParseSemanticDetailLevel(Params, DetailLevel, DetailError))
+	{
+		return FMonolithActionResult::Error(DetailError);
+	}
+	const TArray<FNiagaraEmitterHandle>& Handles = System->GetEmitterHandles();
+	TArray<FMonolithNiagaraTopologyEdge> TopologyEdges;
+	CollectTopologyEdges(System, TopologyEdges);
 
 	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
 	R->SetStringField(TEXT("system_name"), System->GetName());
+	R->SetStringField(TEXT("detail_level"), DetailLevel == EMonolithSemanticDetailLevel::Full ? TEXT("full") : TEXT("compact"));
 
 	// System properties
 	TSharedRef<FJsonObject> SysProps = MakeShared<FJsonObject>();
@@ -6084,19 +8292,22 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetSystemSummary(const TSha
 	R->SetArrayField(TEXT("user_parameters"), UserParamsArr);
 
 	// Emitters
-	const TArray<FNiagaraEmitterHandle>& Handles = System->GetEmitterHandles();
 	TArray<TSharedPtr<FJsonValue>> EmitterArr;
+	TArray<TSharedPtr<FJsonValue>> TopologyArr;
+	TArray<TSharedPtr<FJsonValue>> IndependentBurstArr;
 	int32 TotalModuleCount = 0;
 	for (int32 i = 0; i < Handles.Num(); ++i)
 	{
 		const FNiagaraEmitterHandle& Handle = Handles[i];
 		FVersionedNiagaraEmitterData* ED = Handle.GetEmitterData();
+		const FMonolithNiagaraEmitterSemantic Semantic = AnalyzeEmitterSemantic(System, Handle, i, TopologyEdges);
 		TSharedRef<FJsonObject> EObj = MakeShared<FJsonObject>();
 		EObj->SetStringField(TEXT("name"), Handle.GetName().ToString());
 		EObj->SetNumberField(TEXT("index"), i);
 		EObj->SetBoolField(TEXT("enabled"), Handle.GetIsEnabled());
 		EObj->SetStringField(TEXT("sim_target"), ED && ED->SimTarget == ENiagaraSimTarget::GPUComputeSim ? TEXT("GPU") : TEXT("CPU"));
 		if (ED) EObj->SetBoolField(TEXT("local_space"), ED->bLocalSpace != 0);
+		AppendEmitterSemanticJson(EObj, Semantic, DetailLevel);
 
 		// Module counts per usage
 		TSharedRef<FJsonObject> MCounts = MakeShared<FJsonObject>();
@@ -6136,20 +8347,49 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetSystemSummary(const TSha
 			EObj->SetArrayField(TEXT("renderer_types"), RendTypes);
 		}
 		EmitterArr.Add(MakeShared<FJsonValueObject>(EObj));
+
+		if (Semantic.RoleHint == TEXT("independent_burst"))
+		{
+			TSharedRef<FJsonObject> BurstObj = MakeShared<FJsonObject>();
+			BurstObj->SetStringField(TEXT("emitter"), Semantic.Name);
+			BurstObj->SetStringField(TEXT("reason"), TEXT("Burst-like emitter has no incoming event handler and will behave independently from other emitters."));
+			IndependentBurstArr.Add(MakeShared<FJsonValueObject>(BurstObj));
+		}
 	}
+
+	if (DetailLevel == EMonolithSemanticDetailLevel::Full)
+	{
+		for (const FMonolithNiagaraTopologyEdge& Edge : TopologyEdges)
+		{
+			TopologyArr.Add(MakeShared<FJsonValueObject>(MakeTopologyEdgeJson(Edge, DetailLevel)));
+		}
+	}
+
 	R->SetArrayField(TEXT("emitters"), EmitterArr);
+	R->SetNumberField(TEXT("inter_emitter_link_count"), TopologyEdges.Num());
+	if (DetailLevel == EMonolithSemanticDetailLevel::Full)
+	{
+		R->SetArrayField(TEXT("inter_emitter_topology"), TopologyArr);
+	}
+	R->SetArrayField(TEXT("independent_burst_emitters"), IndependentBurstArr);
 	R->SetNumberField(TEXT("emitter_count"), Handles.Num());
 	R->SetNumberField(TEXT("total_module_count"), TotalModuleCount);
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleGetEmitterSummary(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 
 	UNiagaraSystem* System = LoadSystem(SystemPath);
 	if (!System) return FMonolithActionResult::Error(TEXT("Failed to load system"));
+	EMonolithSemanticDetailLevel DetailLevel = EMonolithSemanticDetailLevel::Compact;
+	FString DetailError;
+	if (!TryParseSemanticDetailLevel(Params, DetailLevel, DetailError))
+	{
+		return FMonolithActionResult::Error(DetailError);
+	}
 
 	int32 EIdx = FindEmitterHandleIndex(System, EmitterHandleId);
 	if (EIdx == INDEX_NONE) return FMonolithActionResult::Error(TEXT("Emitter not found"));
@@ -6157,12 +8397,17 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetEmitterSummary(const TSh
 	const FNiagaraEmitterHandle& Handle = System->GetEmitterHandles()[EIdx];
 	FVersionedNiagaraEmitterData* ED = Handle.GetEmitterData();
 	if (!ED) return FMonolithActionResult::Error(TEXT("No emitter data"));
+	TArray<FMonolithNiagaraTopologyEdge> TopologyEdges;
+	CollectTopologyEdges(System, TopologyEdges);
+	const FMonolithNiagaraEmitterSemantic Semantic = AnalyzeEmitterSemantic(System, Handle, EIdx, TopologyEdges);
 
 	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
 	R->SetStringField(TEXT("name"), Handle.GetName().ToString());
+	R->SetStringField(TEXT("detail_level"), DetailLevel == EMonolithSemanticDetailLevel::Full ? TEXT("full") : TEXT("compact"));
 	R->SetStringField(TEXT("sim_target"), ED->SimTarget == ENiagaraSimTarget::GPUComputeSim ? TEXT("GPU") : TEXT("CPU"));
 	R->SetBoolField(TEXT("local_space"), ED->bLocalSpace != 0);
 	R->SetBoolField(TEXT("determinism"), ED->bDeterminism != 0);
+	AppendEmitterSemanticJson(R, Semantic, DetailLevel);
 
 	// Modules per stage
 	TSharedRef<FJsonObject> ModulesObj = MakeShared<FJsonObject>();
@@ -6214,23 +8459,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetEmitterSummary(const TSh
 	}
 	R->SetArrayField(TEXT("renderers"), RendArr);
 
-	// Event handlers
-	TArray<TSharedPtr<FJsonValue>> EventArr;
-	for (const FNiagaraEventScriptProperties& ESP : ED->EventHandlerScriptProps)
-	{
-		TSharedRef<FJsonObject> EO = MakeShared<FJsonObject>();
-		EO->SetStringField(TEXT("event_name"), ESP.SourceEventName.ToString());
-		EO->SetStringField(TEXT("source_emitter_id"), ESP.SourceEmitterID.ToString());
-		EventArr.Add(MakeShared<FJsonValueObject>(EO));
-	}
-	R->SetArrayField(TEXT("event_handlers"), EventArr);
-
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleListEmitterProperties(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 
 	UNiagaraSystem* System = LoadSystem(SystemPath);
@@ -6263,12 +8497,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleListEmitterProperties(const
 	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
 	R->SetNumberField(TEXT("property_count"), PropArr.Num());
 	R->SetArrayField(TEXT("properties"), PropArr);
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleGetModuleInputValue(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	FString ModuleNodeGuid = Params->GetStringField(TEXT("module_node"));
 	FString InputName = Params->GetStringField(TEXT("input"));
@@ -6337,7 +8571,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetModuleInputValue(const T
 			R->SetBoolField(TEXT("is_linked"), false);
 			R->SetBoolField(TEXT("is_dynamic_input"), false);
 			R->SetStringField(TEXT("source"), TEXT("static_switch"));
-			return SuccessObj(R);
+			return NA_SuccessObj(R);
 		}
 	}
 
@@ -6352,7 +8586,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetModuleInputValue(const T
 		R->SetBoolField(TEXT("is_default"), true);
 		R->SetBoolField(TEXT("is_linked"), false);
 		R->SetBoolField(TEXT("is_dynamic_input"), false);
-		return SuccessObj(R);
+		return NA_SuccessObj(R);
 	}
 
 	if (OP->LinkedTo.Num() > 0)
@@ -6397,7 +8631,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetModuleInputValue(const T
 		R->SetBoolField(TEXT("is_dynamic_input"), false);
 	}
 
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 // ============================================================================
@@ -6463,7 +8697,7 @@ UNiagaraNodeFunctionCall* FMonolithNiagaraActions::FindFunctionCallNode(UNiagara
 
 FMonolithActionResult FMonolithNiagaraActions::HandleConfigureCurveKeys(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	FString ModuleNodeGuid = Params->GetStringField(TEXT("module_node"));
 	FString InputName = Params->GetStringField(TEXT("input"));
@@ -6681,12 +8915,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleConfigureCurveKeys(const TS
 	Result->SetStringField(TEXT("di_class"), DI->GetClass()->GetName());
 	Result->SetNumberField(TEXT("key_count"), Keys.Num());
 	Result->SetBoolField(TEXT("created_override"), bCreatedOverride);
-	return SuccessObj(Result);
+	return NA_SuccessObj(Result);
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleConfigureDataInterface(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	FString ModuleNodeGuid = Params->GetStringField(TEXT("module_node"));
 	FString InputName = Params->GetStringField(TEXT("input"));
@@ -6751,8 +8985,8 @@ FMonolithActionResult FMonolithNiagaraActions::HandleConfigureDataInterface(cons
 	TArray<TSharedPtr<FJsonValue>> PropsFailed;
 	for (auto& Pair : Properties->Values)
 	{
-		FProperty* Prop = DI->GetClass()->FindPropertyByName(FName(*Pair.Key));
-		if (!Prop) { PropsNotFound.Add(Pair.Key); continue; }
+		FProperty* Prop = DI->GetClass()->FindPropertyByName(FName(*MonolithKeyToString(Pair.Key)));
+		if (!Prop) { PropsNotFound.Add(MonolithKeyToString(Pair.Key)); continue; }
 		void* Addr = Prop->ContainerPtrToValuePtr<void>(DI);
 
 		// Build value string — handle JSON arrays → UE array syntax, JSON objects → UE struct syntax
@@ -6788,7 +9022,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleConfigureDataInterface(cons
 				{
 					if (!bFirst) ValStr += TEXT(",");
 					bFirst = false;
-					ValStr += KV.Key + TEXT("=") + KV.Value->AsString();
+					ValStr += MonolithKeyToString(KV.Key) + TEXT("=") + KV.Value->AsString();
 				}
 				ValStr += TEXT(")");
 			}
@@ -6800,14 +9034,14 @@ FMonolithActionResult FMonolithNiagaraActions::HandleConfigureDataInterface(cons
 
 		if (Prop->ImportText_Direct(*ValStr, Addr, DI, PPF_None))
 		{
-			PropsSet.Add(Pair.Key);
+			PropsSet.Add(MonolithKeyToString(Pair.Key));
 		}
 		else
 		{
 			TSharedRef<FJsonObject> FailEntry = MakeShared<FJsonObject>();
-			FailEntry->SetStringField(TEXT("property"), Pair.Key);
+			FailEntry->SetStringField(TEXT("property"), MonolithKeyToString(Pair.Key));
 			FailEntry->SetStringField(TEXT("value"), ValStr);
-			FailEntry->SetStringField(TEXT("error"), FString::Printf(TEXT("ImportText_Direct failed for property '%s' with value '%s'"), *Pair.Key, *ValStr));
+			FailEntry->SetStringField(TEXT("error"), FString::Printf(TEXT("ImportText_Direct failed for property '%s' with value '%s'"), *MonolithKeyToString(Pair.Key), *ValStr));
 			PropsFailed.Add(MakeShared<FJsonValueObject>(FailEntry));
 		}
 	}
@@ -6863,7 +9097,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleConfigureDataInterface(cons
 		R->SetArrayField(TEXT("properties_failed"), PropsFailed);
 		if (PropsNotFound.IsEmpty()) R->SetArrayField(TEXT("available_properties"), AvailableProps);
 	}
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 // ============================================================================
@@ -6872,19 +9106,22 @@ FMonolithActionResult FMonolithNiagaraActions::HandleConfigureDataInterface(cons
 
 FMonolithActionResult FMonolithNiagaraActions::HandleDuplicateSystem(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString SavePath = Params->GetStringField(TEXT("save_path"));
 	if (SavePath.IsEmpty()) return FMonolithActionResult::Error(TEXT("Missing required field: save_path"));
+
+	// Validate the destination before loading the source system or calling AssetTools.
+	if (const FString PathError = MonolithCore::ValidatePackagePath(SavePath); !PathError.IsEmpty())
+	{
+		return FMonolithActionResult::Error(PathError);
+	}
 
 	UNiagaraSystem* System = LoadSystem(SystemPath);
 	if (!System) return FMonolithActionResult::Error(TEXT("Failed to load source system"));
 
 	// Parse save_path into package path + asset name
-	int32 LastSlash;
-	if (!SavePath.FindLastChar('/', LastSlash))
-		return FMonolithActionResult::Error(TEXT("Invalid save_path — must contain '/'"));
-	FString DestPath = SavePath.Left(LastSlash);
-	FString NewName = SavePath.Mid(LastSlash + 1);
+	const FString DestPath = FPackageName::GetLongPackagePath(SavePath);
+	const FString NewName = FPackageName::GetLongPackageAssetName(SavePath);
 
 	FAssetToolsModule& ATModule = FModuleManager::Get().LoadModuleChecked<FAssetToolsModule>("AssetTools");
 	UObject* Dup = ATModule.Get().DuplicateAsset(NewName, DestPath, System);
@@ -6895,12 +9132,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleDuplicateSystem(const TShar
 	R->SetBoolField(TEXT("success"), true);
 	R->SetStringField(TEXT("asset_path"), DupSystem->GetPathName());
 	R->SetNumberField(TEXT("emitter_count"), DupSystem->GetEmitterHandles().Num());
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleSetFixedBounds(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->HasField(TEXT("emitter")) ? Params->GetStringField(TEXT("emitter")) : FString();
 	bool bEnabled = !Params->HasField(TEXT("enabled")) || Params->GetBoolField(TEXT("enabled"));
 
@@ -6961,12 +9198,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetFixedBounds(const TShare
 	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
 	R->SetBoolField(TEXT("success"), true);
 	R->SetStringField(TEXT("level"), Level);
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleSetEffectType(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EffectTypePath = Params->GetStringField(TEXT("effect_type"));
 	if (EffectTypePath.IsEmpty()) return FMonolithActionResult::Error(TEXT("Missing required field: effect_type"));
 
@@ -6992,12 +9229,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetEffectType(const TShared
 	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
 	R->SetBoolField(TEXT("success"), true);
 	R->SetStringField(TEXT("effect_type"), EffectTypePath);
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleCreateEmitter(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterName = Params->GetStringField(TEXT("name"));
 	FString SimTarget = Params->HasField(TEXT("sim_target")) ? Params->GetStringField(TEXT("sim_target")).ToLower() : TEXT("cpu");
 	if (EmitterName.IsEmpty()) return FMonolithActionResult::Error(TEXT("Missing required field: name"));
@@ -7044,12 +9281,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleCreateEmitter(const TShared
 	R->SetNumberField(TEXT("emitter_index"), EIdx);
 	R->SetStringField(TEXT("handle_id"), EmitterId);
 	if (!GpuWarning.IsEmpty()) R->SetStringField(TEXT("gpu_warning"), GpuWarning);
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleExportSystemSpec(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	bool bIncludeValues = !Params->HasField(TEXT("include_values")) || Params->GetBoolField(TEXT("include_values"));
 
 	UNiagaraSystem* System = LoadSystem(SystemPath);
@@ -7358,7 +9595,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleExportSystemSpec(const TSha
 
 	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
 	R->SetObjectField(TEXT("spec"), Spec);
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 // ============================================================================
@@ -7367,7 +9604,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleExportSystemSpec(const TSha
 
 FMonolithActionResult FMonolithNiagaraActions::HandleAddDynamicInput(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	FString ModuleNodeGuid = Params->GetStringField(TEXT("module_node"));
 	FString InputName = Params->GetStringField(TEXT("input"));
@@ -7500,12 +9737,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleAddDynamicInput(const TShar
 	R->SetStringField(TEXT("dynamic_input_node_guid"), OutDynNode->NodeGuid.ToString());
 	R->SetStringField(TEXT("dynamic_input_name"), OutDynNode->GetFunctionName());
 	R->SetArrayField(TEXT("inputs"), DynInputsArr);
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleSetDynamicInputValue(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	FString DynNodeGuid = Params->GetStringField(TEXT("dynamic_input_node"));
 	FString InputName = Params->GetStringField(TEXT("input"));
@@ -7595,7 +9832,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSearchDynamicInputs(const T
 	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
 	R->SetNumberField(TEXT("count"), Results.Num());
 	R->SetArrayField(TEXT("dynamic_inputs"), Results);
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 // ============================================================================
@@ -7604,7 +9841,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSearchDynamicInputs(const T
 
 FMonolithActionResult FMonolithNiagaraActions::HandleAddEventHandler(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	FString EventName = Params->GetStringField(TEXT("event_name"));
 	FString SourceEmitterStr = Params->HasField(TEXT("source_emitter")) ? Params->GetStringField(TEXT("source_emitter")) : FString();
@@ -7622,6 +9859,11 @@ FMonolithActionResult FMonolithNiagaraActions::HandleAddEventHandler(const TShar
 
 	FVersionedNiagaraEmitterData* ED = System->GetEmitterHandles()[EIdx].GetEmitterData();
 	if (!ED) return FMonolithActionResult::Error(TEXT("No emitter data"));
+
+	if (SourceEmitterStr.IsEmpty())
+	{
+		return FMonolithActionResult::Error(TEXT("source_emitter is required for add_event_handler. Self-events are not created implicitly; pass source_emitter explicitly so the handler does not end up unresolved."));
+	}
 
 	// Resolve execution mode
 	EScriptExecutionMode ExecMode = EScriptExecutionMode::EveryParticle;
@@ -7667,22 +9909,52 @@ FMonolithActionResult FMonolithNiagaraActions::HandleAddEventHandler(const TShar
 	}
 
 	Emitter->AddEventHandler(Handler, VersionedEmitter.Version);
+	if (ED->GraphSource)
+	{
+		if (UNiagaraScriptSource* GraphSource = Cast<UNiagaraScriptSource>(ED->GraphSource))
+		{
+			if (GraphSource->NodeGraph)
+			{
+				MonolithNiagaraHelpers::ResetGraphForOutputLocal(*GraphSource->NodeGraph,
+					ENiagaraScriptUsage::ParticleEventScript,
+					Handler.Script->GetUsageId());
+			}
+		}
+	}
 
 	GEditor->EndTransaction();
 	System->RequestCompile(false);
 
 	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
 	R->SetBoolField(TEXT("success"), true);
-	R->SetStringField(TEXT("message"), FString::Printf(TEXT("Added event handler for '%s'"), *EventName));
+	R->SetStringField(TEXT("message"), FString::Printf(TEXT("Added event handler for '%s'. Receive<Event> modules are not added automatically; if this handler must consume payloads such as Position/Velocity/Color, add the matching Receive module to the particle_event script and set required payload fields to Apply."), *EventName));
 	R->SetNumberField(TEXT("handler_index"), ED->EventHandlerScriptProps.Num() - 1);
-	return SuccessObj(R);
+	R->SetStringField(TEXT("usage_id"), Handler.Script->GetUsageId().ToString());
+	R->SetStringField(TEXT("usage"), TEXT("particle_event"));
+	return NA_SuccessObj(R);
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleValidateSystem(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	UNiagaraSystem* System = LoadSystem(SystemPath);
 	if (!System) return FMonolithActionResult::Error(TEXT("Failed to load system"));
+	const TArray<FNiagaraEmitterHandle>& Handles = System->GetEmitterHandles();
+	TArray<FMonolithNiagaraTopologyEdge> TopologyEdges;
+	CollectTopologyEdges(System, TopologyEdges);
+
+	// O(N) per-emitter semantic cache, keyed by emitter handle GUID (same key already used
+	// by AppendEmitterSemanticJson::guid and FMonolithNiagaraTopologyEdge::SourceEmitterId,
+	// so the inner event-chain lookup matches the serialised payload exactly). Replaces an
+	// O(N^2) re-analysis path that called AnalyzeEmitterSemantic once per emitter in the
+	// outer loop AND once per source-emitter in the inner event-chain loop.
+	TMap<FGuid, FMonolithNiagaraEmitterSemantic> SemanticCache;
+	SemanticCache.Reserve(Handles.Num());
+	for (int32 CacheIdx = 0; CacheIdx < Handles.Num(); ++CacheIdx)
+	{
+		const FNiagaraEmitterHandle& CacheHandle = Handles[CacheIdx];
+		SemanticCache.Add(CacheHandle.GetId(), AnalyzeEmitterSemantic(System, CacheHandle, CacheIdx, TopologyEdges));
+	}
 
 	TArray<TSharedPtr<FJsonValue>> Errors;
 	TArray<TSharedPtr<FJsonValue>> Warnings;
@@ -7700,12 +9972,25 @@ FMonolithActionResult FMonolithNiagaraActions::HandleValidateSystem(const TShare
 	if (!System->IsValid())
 		Errors.Add(MakeEntry(TEXT("System"), TEXT("System::IsValid() returned false")));
 
-	// Per-emitter checks
-	for (const FNiagaraEmitterHandle& Handle : System->GetEmitterHandles())
+	for (const FMonolithNiagaraTopologyEdge& Edge : TopologyEdges)
 	{
+		if (!Edge.bSourceEmitterResolved)
+		{
+			Warnings.Add(MakeEntry(Edge.TargetEmitterName,
+				FString::Printf(TEXT("Consumes %s but the source emitter could not be resolved from SourceEmitterID '%s'"),
+					*Edge.EventName,
+					*Edge.SourceEmitterId)));
+		}
+	}
+
+	// Per-emitter checks
+	for (int32 EmitterIndex = 0; EmitterIndex < Handles.Num(); ++EmitterIndex)
+	{
+		const FNiagaraEmitterHandle& Handle = Handles[EmitterIndex];
 		FVersionedNiagaraEmitterData* ED = Handle.GetEmitterData();
 		if (!ED) continue;
 		FString EN = Handle.GetName().ToString();
+		const FMonolithNiagaraEmitterSemantic& Semantic = SemanticCache.FindChecked(Handle.GetId());
 
 		// GPU + Light Renderer = error
 		if (ED->SimTarget == ENiagaraSimTarget::GPUComputeSim)
@@ -7769,6 +10054,308 @@ FMonolithActionResult FMonolithNiagaraActions::HandleValidateSystem(const TShare
 				}
 			}
 		}
+
+		// --- Phase 8 deep validation checks ---
+
+		// Collect module script paths per stage for structural checks
+		FString HandleId = Handle.GetId().ToString(EGuidFormats::DigitsWithHyphensLower);
+
+		auto CollectModuleScriptPaths = [&](ENiagaraScriptUsage Usage) -> TArray<FString>
+		{
+			TArray<FString> Paths;
+			UNiagaraNodeOutput* OutNode = FindOutputNode(System, HandleId, Usage);
+			if (OutNode)
+			{
+				TArray<UNiagaraNodeFunctionCall*> Modules;
+				MonolithNiagaraHelpers::GetOrderedModuleNodes(*OutNode, Modules);
+				for (UNiagaraNodeFunctionCall* MN : Modules)
+				{
+					if (MN && MN->FunctionScript)
+						Paths.Add(MN->FunctionScript->GetPathName());
+				}
+			}
+			return Paths;
+		};
+
+		TArray<FString> EmitterUpdatePaths = CollectModuleScriptPaths(ENiagaraScriptUsage::EmitterUpdateScript);
+		TArray<FString> EmitterSpawnPaths = CollectModuleScriptPaths(ENiagaraScriptUsage::EmitterSpawnScript);
+		TArray<FString> ParticleSpawnPaths = CollectModuleScriptPaths(ENiagaraScriptUsage::ParticleSpawnScript);
+		TArray<FString> ParticleUpdatePaths = CollectModuleScriptPaths(ENiagaraScriptUsage::ParticleUpdateScript);
+
+		// Check 1: No spawn module
+		{
+			bool bHasSpawn = false;
+			auto ContainsSpawn = [](const TArray<FString>& Paths) -> bool
+			{
+				for (const FString& P : Paths)
+				{
+					if (P.Contains(TEXT("Spawn"))) return true;
+				}
+				return false;
+			};
+			bHasSpawn = ContainsSpawn(EmitterUpdatePaths) || ContainsSpawn(EmitterSpawnPaths);
+			if (!bHasSpawn)
+			{
+				Warnings.Add(MakeEntry(EN, TEXT("No spawn module found — emitter will produce no particles")));
+			}
+		}
+
+		// Check 2: Missing SolveForcesAndVelocity
+		{
+			bool bHasForce = false;
+			bool bHasSolve = false;
+			int32 SolveIndex = INDEX_NONE;
+			int32 FirstLateForceIndex = INDEX_NONE;
+			FString FirstLateForceName;
+			for (int32 ModuleIndex = 0; ModuleIndex < ParticleUpdatePaths.Num(); ++ModuleIndex)
+			{
+				const FString& P = ParticleUpdatePaths[ModuleIndex];
+				if (P.Contains(TEXT("Force")) || P.Contains(TEXT("Gravity")) || P.Contains(TEXT("Drag")) || P.Contains(TEXT("Wind")))
+				{
+					bHasForce = true;
+					if (SolveIndex != INDEX_NONE && FirstLateForceIndex == INDEX_NONE)
+					{
+						FirstLateForceIndex = ModuleIndex;
+						FirstLateForceName = FPaths::GetBaseFilename(P);
+					}
+				}
+				if (P.Contains(TEXT("SolveForcesAndVelocity")))
+				{
+					bHasSolve = true;
+					SolveIndex = ModuleIndex;
+				}
+			}
+			if (bHasForce && !bHasSolve)
+			{
+				Warnings.Add(MakeEntry(EN, TEXT("Force/Gravity/Drag/Wind module present but SolveForcesAndVelocity missing — forces will have no effect")));
+			}
+			else if (SolveIndex != INDEX_NONE && FirstLateForceIndex != INDEX_NONE)
+			{
+				Warnings.Add(MakeEntry(EN, FString::Printf(
+					TEXT("Particle Update module order is invalid: SolveForcesAndVelocity appears before '%s'. Force/Gravity/Drag/Wind modules should come before SolveForcesAndVelocity so their effects are integrated."),
+					*FirstLateForceName)));
+			}
+		}
+
+		// Check 2b: GenerateDeathEvent requires persistent IDs
+		{
+			bool bHasGenerateDeathEvent = false;
+			for (const FString& P : ParticleUpdatePaths)
+			{
+				if (P.Contains(TEXT("GenerateDeathEvent")))
+				{
+					bHasGenerateDeathEvent = true;
+					break;
+				}
+			}
+
+			if (bHasGenerateDeathEvent && !ED->bRequiresPersistentIDs)
+			{
+				Errors.Add(MakeEntry(EN, TEXT("GenerateDeathEvent is present in Particle Update but requires_persistent_ids is false. Enable requires_persistent_ids on the emitter before relying on death-event chaining.")));
+			}
+		}
+
+		// Check 3: Missing InitializeParticle
+		{
+			bool bHasInit = false;
+			for (const FString& P : ParticleSpawnPaths)
+			{
+				if (P.Contains(TEXT("InitializeParticle")))
+				{
+					bHasInit = true;
+					break;
+				}
+			}
+			if (!bHasInit)
+			{
+				Suggestions.Add(MakeEntry(EN, TEXT("No InitializeParticle module — particles may have uninitialized attributes")));
+			}
+		}
+
+		// Check 3b: renderer-required attributes left effectively uninitialized while later modules consume them.
+		{
+			static const MonolithNiagaraHelpers::FNA_RendererAttributeHazardRule HazardRules[] = {
+				{ TEXT("NiagaraSpriteRendererProperties"), TEXT("Particles.SpriteSize"), TEXT("SpriteSize"), TEXT("ScaleSpriteSize") },
+				{ TEXT("NiagaraRibbonRendererProperties"), TEXT("Particles.RibbonWidth"), TEXT("RibbonWidth"), TEXT("Ribbon") },
+				{ TEXT("NiagaraMeshRendererProperties"), TEXT("Particles.MeshScale"), TEXT("MeshScale"), TEXT("ScaleMesh") },
+			};
+
+			for (const MonolithNiagaraHelpers::FNA_RendererAttributeHazardRule& Rule : HazardRules)
+			{
+				if (!MonolithNiagaraHelpers::NA_HasRendererClass(ED->GetRenderers(), Rule.RendererClassName))
+				{
+					continue;
+				}
+
+				const bool bHasConsumer = MonolithNiagaraHelpers::NA_HasConsumerModule(ParticleSpawnPaths, Rule.ConsumerToken)
+					|| MonolithNiagaraHelpers::NA_HasConsumerModule(ParticleUpdatePaths, Rule.ConsumerToken);
+				if (!bHasConsumer)
+				{
+					continue;
+				}
+
+				const bool bHasAttributeInit = MonolithNiagaraHelpers::NA_HasAttributeInitializationModule(ParticleSpawnPaths, Rule.FriendlyAttributeName);
+				if (!bHasAttributeInit)
+				{
+					Warnings.Add(MakeEntry(EN,
+						FString::Printf(TEXT("Renderer depends on %s, but no particle-spawn initialization for %s was detected before later modules consume it. The emitter may compile successfully but render nothing."),
+							Rule.AttributeName,
+							Rule.FriendlyAttributeName)));
+				}
+			}
+		}
+
+		// Check 4: Material usage flag mismatch
+		for (UNiagaraRendererProperties* Rend : ED->GetRenderers())
+		{
+			if (!Rend || !Rend->GetIsEnabled()) continue;
+
+			UMaterialInterface* MatIface = nullptr;
+			EMaterialUsage RequiredUsage = MATUSAGE_MAX;
+
+			if (UNiagaraSpriteRendererProperties* SR = Cast<UNiagaraSpriteRendererProperties>(Rend))
+			{
+				MatIface = SR->Material;
+				RequiredUsage = MATUSAGE_NiagaraSprites;
+			}
+			else if (UNiagaraRibbonRendererProperties* RR = Cast<UNiagaraRibbonRendererProperties>(Rend))
+			{
+				MatIface = RR->Material;
+				RequiredUsage = MATUSAGE_NiagaraRibbons;
+			}
+			else if (UNiagaraMeshRendererProperties* MR = Cast<UNiagaraMeshRendererProperties>(Rend))
+			{
+				if (MR->OverrideMaterials.Num() > 0 && MR->OverrideMaterials[0].ExplicitMat)
+					MatIface = MR->OverrideMaterials[0].ExplicitMat;
+				RequiredUsage = MATUSAGE_NiagaraMeshParticles;
+			}
+
+			if (MatIface && RequiredUsage != MATUSAGE_MAX)
+			{
+				UMaterial* BaseMat = MatIface->GetMaterial();
+				if (BaseMat && !BaseMat->GetUsageByFlag(RequiredUsage))
+				{
+					Errors.Add(MakeEntry(EN, FString::Printf(
+						TEXT("Material '%s' missing Niagara usage flag — will render default material at runtime"),
+						*MatIface->GetName())));
+				}
+
+				// Check 5: DynamicParameter suggestion
+				if (BaseMat)
+				{
+					bool bHasDynParam = false;
+					for (UMaterialExpression* Expr : BaseMat->GetExpressions())
+					{
+						if (Cast<UMaterialExpressionDynamicParameter>(Expr))
+						{
+							bHasDynParam = true;
+							break;
+						}
+					}
+					if (bHasDynParam)
+					{
+						Suggestions.Add(MakeEntry(EN, FString::Printf(
+							TEXT("Material '%s' uses DynamicParameter — verify emitter writes DynamicMaterialParameter attributes"),
+							*MatIface->GetName())));
+					}
+				}
+			}
+		}
+
+		// Event-chain semantics checks (cached source-emitter semantic lookup — see SemanticCache above)
+		if (Semantic.IncomingEvents.Num() > 0)
+		{
+			for (const FMonolithNiagaraTopologyEdge& Incoming : Semantic.IncomingEvents)
+			{
+				FGuid HandlerUsageId;
+				if (!FGuid::Parse(Incoming.UsageId, HandlerUsageId))
+				{
+					continue;
+				}
+
+				UNiagaraNodeOutput* EventOutput = FindOutputNode(System, Handle.GetId().ToString(), ENiagaraScriptUsage::ParticleEventScript, HandlerUsageId);
+				if (!EventOutput)
+				{
+					Warnings.Add(MakeEntry(EN, FString::Printf(TEXT("Event handler for %s exists but its ParticleEventScript output node could not be resolved; the handler may be incomplete."), *Incoming.EventName)));
+					continue;
+				}
+
+				TArray<UNiagaraNodeFunctionCall*> EventModules;
+				MonolithNiagaraHelpers::GetOrderedModuleNodes(*EventOutput, EventModules);
+
+				FString ReceiveSuffix = CanonicalizeEventName(Incoming.EventName);
+				ReceiveSuffix.ReplaceInline(TEXT("Event"), TEXT(""), ESearchCase::CaseSensitive);
+				const FString ExpectedReceiveToken = FString::Printf(TEXT("receive%s"), *ReceiveSuffix);
+				bool bHasReceiveModule = false;
+				for (UNiagaraNodeFunctionCall* EventModule : EventModules)
+				{
+					if (!EventModule) continue;
+					const FString LowerName = EventModule->GetFunctionName().ToLower();
+					if (LowerName.Contains(ExpectedReceiveToken.ToLower()))
+					{
+						bHasReceiveModule = true;
+						break;
+					}
+				}
+
+				if (!bHasReceiveModule)
+				{
+					const FString SuggestedReceiveModule = FString::Printf(TEXT("Receive%s"), *CanonicalizeEventName(Incoming.EventName));
+					Warnings.Add(MakeEntry(EN,
+						FString::Printf(TEXT("Event handler for %s exists, but its particle_event script has no matching Receive<Event> module. Add Receive%s and apply the payload fields you need."),
+							*Incoming.EventName,
+							*SuggestedReceiveModule)));
+				}
+			}
+
+			for (const FMonolithNiagaraTopologyEdge& Incoming : Semantic.IncomingEvents)
+			{
+				bool bSourceGeneratesEvent = false;
+				FGuid SourceGuid;
+				if (FGuid::Parse(Incoming.SourceEmitterId, SourceGuid))
+				{
+					if (const FMonolithNiagaraEmitterSemantic* SourceSemantic = SemanticCache.Find(SourceGuid))
+					{
+						for (const FMonolithNiagaraEventGeneratorInfo& Generator : SourceSemantic->EventGenerators)
+						{
+							if (Generator.EventName == Incoming.EventName)
+							{
+								bSourceGeneratesEvent = true;
+								break;
+							}
+						}
+					}
+				}
+
+				if (!bSourceGeneratesEvent && Incoming.bSourceEmitterResolved)
+				{
+					Warnings.Add(MakeEntry(EN,
+						FString::Printf(TEXT("Consumes %s from '%s', but the source emitter does not appear to generate that event"),
+							*Incoming.EventName,
+							*Incoming.SourceEmitterName)));
+				}
+			}
+
+			if (Semantic.SpawnLocationMode == TEXT("mixed_event_and_local_shape"))
+			{
+				Warnings.Add(MakeEntry(EN, TEXT("Emitter consumes incoming events but also has local location modules; placement may still resolve to local origin/shape instead of purely following event payloads")));
+			}
+
+			if (!Semantic.bRequiresPersistentIDs)
+			{
+				Suggestions.Add(MakeEntry(EN, TEXT("Emitter participates in inter-emitter event flow while requires_persistent_ids is false; verify whether source-particle identity must remain stable across frames")));
+			}
+		}
+
+		if (Semantic.RoleHint == TEXT("independent_burst"))
+		{
+			Suggestions.Add(MakeEntry(EN, TEXT("Burst-like emitter has no incoming event handler, so it will spawn independently instead of following another emitter's event location/death position")));
+		}
+
+		if (Semantic.RoleHint == TEXT("burst_receiver") && !Semantic.bRequiresPersistentIDs)
+		{
+			Suggestions.Add(MakeEntry(EN, TEXT("Burst receiver is event-driven but requires_persistent_ids is false; if burst timing/attachment should follow specific source particles, verify persistent ID requirements on the source chain")));
+		}
 	}
 
 	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
@@ -7776,12 +10363,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleValidateSystem(const TShare
 	R->SetArrayField(TEXT("errors"), Errors);
 	R->SetArrayField(TEXT("warnings"), Warnings);
 	R->SetArrayField(TEXT("suggestions"), Suggestions);
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleAddSimulationStage(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	UNiagaraSystem* System = LoadSystem(SystemPath);
 	if (!System) return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to load system '%s'"), *SystemPath));
 
@@ -7830,16 +10417,41 @@ FMonolithActionResult FMonolithNiagaraActions::HandleAddSimulationStage(const TS
 
 	// Add to emitter via exported API
 	Emitter->AddSimulationStage(NewStage, VersionedEmitter.Version);
+	if (Source && Source->NodeGraph)
+	{
+		MonolithNiagaraHelpers::ResetGraphForOutputLocal(*Source->NodeGraph,
+			ENiagaraScriptUsage::ParticleSimulationStageScript,
+			NewStage->Script->GetUsageId());
+	}
 
 	GEditor->EndTransaction();
 	System->RequestCompile(false);
 	Emitter->MarkPackageDirty();
 
+	TArray<TSharedPtr<FJsonValue>> GraphOutputs;
+	if (Source && Source->NodeGraph)
+	{
+		for (UEdGraphNode* Node : Source->NodeGraph->Nodes)
+		{
+			UNiagaraNodeOutput* OutNode = Cast<UNiagaraNodeOutput>(Node);
+			if (!OutNode) continue;
+			TSharedRef<FJsonObject> O = MakeShared<FJsonObject>();
+			O->SetStringField(TEXT("usage"), UsageToString(OutNode->GetUsage()));
+			O->SetStringField(TEXT("usage_id"), OutNode->GetUsageId().ToString());
+			GraphOutputs.Add(MakeShared<FJsonValueObject>(O));
+		}
+	}
+
 	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
 	R->SetBoolField(TEXT("success"), true);
 	R->SetStringField(TEXT("stage_name"), NewStage->SimulationStageName.ToString());
 	R->SetStringField(TEXT("stage_id"), NewStage->GetMergeId().ToString());
+	R->SetStringField(TEXT("usage_id"), NewStage->Script->GetUsageId().ToString());
 	R->SetStringField(TEXT("iteration_source"), IterSourceStr);
+	if (GraphOutputs.Num() > 0)
+	{
+		R->SetArrayField(TEXT("graph_outputs"), GraphOutputs);
+	}
 	return FMonolithActionResult::Success(R);
 }
 
@@ -7851,7 +10463,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleAddSimulationStage(const TS
 
 FMonolithActionResult FMonolithNiagaraActions::HandleSetSpawnShape(const TSharedPtr<FJsonObject>& Params)
 {
-	FString AssetPath = GetAssetPath(Params);
+	FString AssetPath = NA_GetAssetPath(Params);
 	FString EmitterName = Params->GetStringField(TEXT("emitter"));
 	FString Shape = Params->GetStringField(TEXT("shape"));
 	bool bReplaceExisting = true;
@@ -7872,11 +10484,23 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetSpawnShape(const TShared
 	ShapeToModule.Add(TEXT("shape"),         TEXT("/Niagara/Modules/Spawn/Location/V2/ShapeLocation.ShapeLocation"));
 	ShapeToModule.Add(TEXT("shapev2"),       TEXT("/Niagara/Modules/Spawn/Location/V2/ShapeLocation.ShapeLocation"));
 	ShapeToModule.Add(TEXT("shapelocation"), TEXT("/Niagara/Modules/Spawn/Location/V2/ShapeLocation.ShapeLocation"));
+	// Phase 10: extended shapes
+	ShapeToModule.Add(TEXT("grid"),          TEXT("/Niagara/Modules/Spawn/Location/GridLocation.GridLocation"));
+	ShapeToModule.Add(TEXT("gridlocation"),  TEXT("/Niagara/Modules/Spawn/Location/GridLocation.GridLocation"));
+	ShapeToModule.Add(TEXT("gridv2"),        TEXT("/Niagara/Modules/Spawn/Location/V2/GridLocation.GridLocation"));
+	ShapeToModule.Add(TEXT("line"),          TEXT("/Niagara/Modules/Spawn/Location/V2/ShapeLocation.ShapeLocation"));
+	ShapeToModule.Add(TEXT("ring"),          TEXT("/Niagara/Modules/Spawn/Location/V2/ShapeLocation.ShapeLocation"));
+	ShapeToModule.Add(TEXT("disc"),          TEXT("/Niagara/Modules/Spawn/Location/V2/ShapeLocation.ShapeLocation"));
+	ShapeToModule.Add(TEXT("disk"),          TEXT("/Niagara/Modules/Spawn/Location/V2/ShapeLocation.ShapeLocation"));
+	ShapeToModule.Add(TEXT("wedge"),         TEXT("/Niagara/Modules/Math/WedgeLocation.WedgeLocation"));
+	ShapeToModule.Add(TEXT("curlnoise"),     TEXT("/Niagara/Modules/Spawn/Location/CurlNoiseLocation.CurlNoiseLocation"));
+	ShapeToModule.Add(TEXT("skelmesh"),      TEXT("/Niagara/Modules/Spawn/Location/SkeletalMeshSurfaceLocation.SkeletalMeshSurfaceLocation"));
+	ShapeToModule.Add(TEXT("staticmesh"),    TEXT("/Niagara/Modules/Spawn/Location/StaticMeshLocation.StaticMeshLocation"));
 
 	FString* ModulePath = ShapeToModule.Find(Shape);
 	if (!ModulePath)
 		return FMonolithActionResult::Error(FString::Printf(
-			TEXT("Invalid shape '%s'. Valid values: Cylinder, Sphere, Box, Cone, Torus, Shape (V2), ShapeLocation"), *Shape));
+			TEXT("Invalid shape '%s'. Valid values: Cylinder, Sphere, Box, Cone, Torus, Grid, GridV2, Line, Ring, Disc, Wedge, CurlNoise, SkelMesh, StaticMesh, Shape (V2), ShapeLocation"), *Shape));
 
 	TArray<FString> Warnings;
 
@@ -7955,7 +10579,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetSpawnShape(const TShared
 					R->SetBoolField(TEXT("success"), true);
 					R->SetStringField(TEXT("message"), FString::Printf(TEXT("Shape '%s' is already set on emitter '%s' — no changes needed"), *Shape, *EmitterName));
 					R->SetBoolField(TEXT("skipped"), true);
-					return SuccessObj(R);
+					return NA_SuccessObj(R);
 				}
 			}
 		}
@@ -8066,7 +10690,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetSpawnShape(const TShared
 		for (const auto& Pair : (*ShapeParamsObj)->Values)
 		{
 			// Map friendly param names to module input display names
-			FString InputName = Pair.Key;
+			FString InputName = MonolithKeyToString(Pair.Key);
 			if (InputName == TEXT("radius"))
 			{
 				if      (Shape == TEXT("cylinder")) InputName = TEXT("Cylinder Radius");
@@ -8093,9 +10717,9 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetSpawnShape(const TShared
 
 			FMonolithActionResult SetResult = HandleSetModuleInputValue(SetParams);
 			if (SetResult.bSuccess)
-				ParamsSet.Add(Pair.Key);
+				ParamsSet.Add(MonolithKeyToString(Pair.Key));
 			else
-				Warnings.Add(FString::Printf(TEXT("Failed to set param '%s': %s"), *Pair.Key, *SetResult.ErrorMessage));
+				Warnings.Add(FString::Printf(TEXT("Failed to set param '%s': %s"), *MonolithKeyToString(Pair.Key), *SetResult.ErrorMessage));
 		}
 	}
 
@@ -8140,7 +10764,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetSpawnShape(const TShared
 // --------------------------------------------------------------------------
 FMonolithActionResult FMonolithNiagaraActions::HandleListDynamicInputs(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	FString ModuleNodeGuid = Params->GetStringField(TEXT("module_node"));
 
@@ -8205,7 +10829,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleListDynamicInputs(const TSh
 	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
 	R->SetNumberField(TEXT("count"), DynArr.Num());
 	R->SetArrayField(TEXT("dynamic_inputs"), DynArr);
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 // --------------------------------------------------------------------------
@@ -8319,7 +10943,7 @@ namespace
 
 FMonolithActionResult FMonolithNiagaraActions::HandleGetDynamicInputTree(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	FString ModuleNodeGuid = Params->GetStringField(TEXT("module_node"));
 	int32 MaxDepth = Params->HasField(TEXT("max_depth")) ? static_cast<int32>(Params->GetNumberField(TEXT("max_depth"))) : 10;
@@ -8336,7 +10960,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetDynamicInputTree(const T
 	TSharedPtr<FJsonObject> Tree = BuildInputTreeNode(MN, System, EmitterIdx, FoundUsage, 0, MaxDepth);
 	if (!Tree.IsValid()) return FMonolithActionResult::Error(TEXT("Failed to build input tree"));
 
-	return SuccessObj(Tree.ToSharedRef());
+	return NA_SuccessObj(Tree.ToSharedRef());
 }
 
 // --------------------------------------------------------------------------
@@ -8430,7 +11054,7 @@ namespace
 
 FMonolithActionResult FMonolithNiagaraActions::HandleRemoveDynamicInput(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	FString ModuleNodeGuid = Params->GetStringField(TEXT("module_node"));
 	FString InputName = Params->GetStringField(TEXT("input"));
@@ -8458,11 +11082,10 @@ FMonolithActionResult FMonolithNiagaraActions::HandleRemoveDynamicInput(const TS
 			FNiagaraTypeDefinition PinType = UEdGraphSchema_Niagara::PinToTypeDefinition(Pin);
 			if (PinType == FNiagaraTypeDefinition::GetParameterMapDef()) continue;
 			// This is the data output pin — check what it's linked to
-			for (UEdGraphPin* Linked : Pin->LinkedTo)
+			if (Pin->LinkedTo.Num() > 0)
 			{
 				// The linked pin is the override pin on the upstream override node
-				OverridePin = Linked;
-				break;
+				OverridePin = Pin->LinkedTo[0];
 			}
 			if (OverridePin) break;
 		}
@@ -8555,7 +11178,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleRemoveDynamicInput(const TS
 
 	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
 	R->SetBoolField(TEXT("success"), true);
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 // --------------------------------------------------------------------------
@@ -8563,7 +11186,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleRemoveDynamicInput(const TS
 // --------------------------------------------------------------------------
 FMonolithActionResult FMonolithNiagaraActions::HandleGetDynamicInputValue(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	FString DynNodeGuid = Params->GetStringField(TEXT("dynamic_input_node"));
 	FString InputName = Params->GetStringField(TEXT("input"));
@@ -8677,7 +11300,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetDynamicInputValue(const 
 			R->SetBoolField(TEXT("is_default"), true);
 		}
 
-		return SuccessObj(R);
+		return NA_SuccessObj(R);
 	}
 
 	// Build list of valid input names for the error message
@@ -8749,7 +11372,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetDynamicInputInputs(const
 	R->SetStringField(TEXT("output_type"), OutputType);
 	R->SetNumberField(TEXT("input_count"), InputsArr.Num());
 	R->SetArrayField(TEXT("inputs"), InputsArr);
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 // ============================================================================
@@ -8793,7 +11416,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleListAvailableRenderers(cons
 	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
 	R->SetNumberField(TEXT("count"), Arr.Num());
 	R->SetArrayField(TEXT("renderers"), Arr);
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 // --------------------------------------------------------------------------
@@ -8801,7 +11424,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleListAvailableRenderers(cons
 // --------------------------------------------------------------------------
 FMonolithActionResult FMonolithNiagaraActions::HandleSetRendererMesh(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	int32 RendererIndex = static_cast<int32>(Params->GetNumberField(TEXT("renderer_index")));
 	FString MeshPath = Params->GetStringField(TEXT("mesh"));
@@ -8871,7 +11494,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetRendererMesh(const TShar
 	R->SetStringField(TEXT("mesh"), MeshPath);
 	R->SetNumberField(TEXT("mesh_index"), MeshIndex);
 	R->SetNumberField(TEXT("total_mesh_slots"), MeshRend->Meshes.Num());
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 // --------------------------------------------------------------------------
@@ -8879,7 +11502,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetRendererMesh(const TShar
 // --------------------------------------------------------------------------
 FMonolithActionResult FMonolithNiagaraActions::HandleConfigureRibbon(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	int32 RendererIndex = static_cast<int32>(Params->GetNumberField(TEXT("renderer_index")));
 	FString Preset = Params->HasField(TEXT("preset")) ? Params->GetStringField(TEXT("preset")).ToLower() : FString();
@@ -9025,7 +11648,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleConfigureRibbon(const TShar
 		R->SetArrayField(TEXT("warnings"), WarnArr);
 	}
 
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 // --------------------------------------------------------------------------
@@ -9033,7 +11656,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleConfigureRibbon(const TShar
 // --------------------------------------------------------------------------
 FMonolithActionResult FMonolithNiagaraActions::HandleConfigureSubUV(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	int32 RendererIndex = static_cast<int32>(Params->GetNumberField(TEXT("renderer_index")));
 	int32 Columns = static_cast<int32>(Params->GetNumberField(TEXT("columns")));
@@ -9159,7 +11782,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleConfigureSubUV(const TShare
 		R->SetArrayField(TEXT("warnings"), WarnArr);
 	}
 
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 // ============================================================================
@@ -9168,7 +11791,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleConfigureSubUV(const TShare
 
 FMonolithActionResult FMonolithNiagaraActions::HandleRenameEmitter(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	FString NewName = Params->GetStringField(TEXT("name"));
 
@@ -9201,12 +11824,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleRenameEmitter(const TShared
 	R->SetStringField(TEXT("requested_name"), NewName);
 	R->SetStringField(TEXT("actual_name"), ActualName);
 	R->SetBoolField(TEXT("name_changed"), OldName != ActualName);
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleGetEmitterProperty(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	FString PropertyName = Params->GetStringField(TEXT("property"));
 	if (PropertyName.IsEmpty()) PropertyName = Params->GetStringField(TEXT("property_name"));
@@ -9230,17 +11853,17 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetEmitterProperty(const TS
 	if (PropertyName == TEXT("SimTarget") || PropertyName == TEXT("sim_target"))
 	{
 		R->SetStringField(TEXT("value"), ED->SimTarget == ENiagaraSimTarget::CPUSim ? TEXT("CPU") : TEXT("GPU"));
-		return SuccessObj(R);
+		return NA_SuccessObj(R);
 	}
 	if (PropertyName == TEXT("bLocalSpace") || PropertyName == TEXT("local_space"))
 	{
 		R->SetBoolField(TEXT("value"), ED->bLocalSpace);
-		return SuccessObj(R);
+		return NA_SuccessObj(R);
 	}
 	if (PropertyName == TEXT("bDeterminism") || PropertyName == TEXT("determinism"))
 	{
 		R->SetBoolField(TEXT("value"), ED->bDeterminism);
-		return SuccessObj(R);
+		return NA_SuccessObj(R);
 	}
 	if (PropertyName == TEXT("CalculateBoundsMode") || PropertyName == TEXT("calculate_bounds_mode") || PropertyName == TEXT("bounds_mode"))
 	{
@@ -9253,12 +11876,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetEmitterProperty(const TS
 		default: ModeStr = TEXT("Unknown"); break;
 		}
 		R->SetStringField(TEXT("value"), ModeStr);
-		return SuccessObj(R);
+		return NA_SuccessObj(R);
 	}
 	if (PropertyName == TEXT("RandomSeed") || PropertyName == TEXT("random_seed"))
 	{
 		R->SetNumberField(TEXT("value"), ED->RandomSeed);
-		return SuccessObj(R);
+		return NA_SuccessObj(R);
 	}
 	if (PropertyName == TEXT("AllocationMode") || PropertyName == TEXT("allocation_mode"))
 	{
@@ -9271,22 +11894,22 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetEmitterProperty(const TS
 		default: ModeStr = TEXT("Unknown"); break;
 		}
 		R->SetStringField(TEXT("value"), ModeStr);
-		return SuccessObj(R);
+		return NA_SuccessObj(R);
 	}
 	if (PropertyName == TEXT("PreAllocationCount") || PropertyName == TEXT("pre_allocation_count"))
 	{
 		R->SetNumberField(TEXT("value"), ED->PreAllocationCount);
-		return SuccessObj(R);
+		return NA_SuccessObj(R);
 	}
 	if (PropertyName == TEXT("bRequiresPersistentIDs") || PropertyName == TEXT("requires_persistent_ids"))
 	{
 		R->SetBoolField(TEXT("value"), ED->bRequiresPersistentIDs);
-		return SuccessObj(R);
+		return NA_SuccessObj(R);
 	}
 	if (PropertyName == TEXT("MaxGPUParticlesSpawnPerFrame") || PropertyName == TEXT("max_gpu_particles_spawn_per_frame"))
 	{
 		R->SetNumberField(TEXT("value"), ED->MaxGPUParticlesSpawnPerFrame);
-		return SuccessObj(R);
+		return NA_SuccessObj(R);
 	}
 
 	// Generic fallback: use reflection on FVersionedNiagaraEmitterData
@@ -9315,7 +11938,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetEmitterProperty(const TS
 		R->SetStringField(TEXT("value"), ExportedValue);
 	}
 
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 // ============================================================================
@@ -9330,11 +11953,14 @@ FMonolithActionResult FMonolithNiagaraActions::HandleCreateNPC(const TSharedPtr<
 	if (SavePath.IsEmpty()) return FMonolithActionResult::Error(TEXT("Missing required field: save_path"));
 	if (Namespace.IsEmpty()) return FMonolithActionResult::Error(TEXT("Missing required field: namespace"));
 
-	FString PackagePath, AssetName;
-	int32 LastSlash;
-	if (!SavePath.FindLastChar('/', LastSlash)) return FMonolithActionResult::Error(TEXT("Invalid save path"));
-	PackagePath = SavePath.Left(LastSlash);
-	AssetName = SavePath.Mid(LastSlash + 1);
+	// Validate the destination before the existing-asset probe or CreatePackage.
+	if (const FString PathError = MonolithCore::ValidatePackagePath(SavePath); !PathError.IsEmpty())
+	{
+		return FMonolithActionResult::Error(PathError);
+	}
+
+	const FString PackagePath = FPackageName::GetLongPackagePath(SavePath);
+	const FString AssetName = FPackageName::GetLongPackageAssetName(SavePath);
 	FString FullPath = PackagePath / AssetName;
 
 	// Check for existing asset — CreatePackage with same path returns existing in-memory package
@@ -9388,12 +12014,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleCreateNPC(const TSharedPtr<
 	R->SetBoolField(TEXT("success"), true);
 	R->SetStringField(TEXT("asset_path"), NPC->GetPathName());
 	R->SetStringField(TEXT("namespace"), Namespace);
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleGetNPC(const TSharedPtr<FJsonObject>& Params)
 {
-	FString AssetPath = GetAssetPath(Params);
+	FString AssetPath = NA_GetAssetPath(Params);
 	if (AssetPath.IsEmpty()) return FMonolithActionResult::Error(TEXT("Missing required field: asset_path"));
 
 	UNiagaraParameterCollection* NPC = FMonolithAssetUtils::LoadAssetByPath<UNiagaraParameterCollection>(AssetPath);
@@ -9432,12 +12058,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetNPC(const TSharedPtr<FJs
 	R->SetStringField(TEXT("namespace"), NamespaceStr);
 	R->SetNumberField(TEXT("parameter_count"), NPCParams.Num());
 	R->SetArrayField(TEXT("parameters"), ParamArr);
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleAddNPCParameter(const TSharedPtr<FJsonObject>& Params)
 {
-	FString AssetPath = GetAssetPath(Params);
+	FString AssetPath = NA_GetAssetPath(Params);
 	FString ParamName = Params->GetStringField(TEXT("name"));
 	FString TypeName = Params->GetStringField(TEXT("type"));
 
@@ -9466,12 +12092,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleAddNPCParameter(const TShar
 	R->SetBoolField(TEXT("success"), true);
 	R->SetStringField(TEXT("name"), ParamName);
 	R->SetStringField(TEXT("type"), TD.GetName());
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleRemoveNPCParameter(const TSharedPtr<FJsonObject>& Params)
 {
-	FString AssetPath = GetAssetPath(Params);
+	FString AssetPath = NA_GetAssetPath(Params);
 	FString ParamName = Params->GetStringField(TEXT("name"));
 
 	if (AssetPath.IsEmpty()) return FMonolithActionResult::Error(TEXT("Missing required field: asset_path"));
@@ -9519,12 +12145,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleRemoveNPCParameter(const TS
 	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
 	R->SetBoolField(TEXT("success"), true);
 	R->SetStringField(TEXT("removed"), Found->GetName().ToString());
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleSetNPCDefault(const TSharedPtr<FJsonObject>& Params)
 {
-	FString AssetPath = GetAssetPath(Params);
+	FString AssetPath = NA_GetAssetPath(Params);
 	FString ParamName = Params->GetStringField(TEXT("name"));
 	TSharedPtr<FJsonValue> ValueJV = Params->TryGetField(TEXT("value"));
 
@@ -9637,7 +12263,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetNPCDefault(const TShared
 	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
 	R->SetBoolField(TEXT("success"), true);
 	R->SetStringField(TEXT("parameter"), Found->GetName().ToString());
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 // ============================================================================
@@ -9649,11 +12275,14 @@ FMonolithActionResult FMonolithNiagaraActions::HandleCreateEffectType(const TSha
 	FString SavePath = Params->GetStringField(TEXT("save_path"));
 	if (SavePath.IsEmpty()) return FMonolithActionResult::Error(TEXT("Missing required field: save_path"));
 
-	FString PackagePath, AssetName;
-	int32 LastSlash;
-	if (!SavePath.FindLastChar('/', LastSlash)) return FMonolithActionResult::Error(TEXT("Invalid save path"));
-	PackagePath = SavePath.Left(LastSlash);
-	AssetName = SavePath.Mid(LastSlash + 1);
+	// Validate the destination before the existing-asset probe or CreatePackage.
+	if (const FString PathError = MonolithCore::ValidatePackagePath(SavePath); !PathError.IsEmpty())
+	{
+		return FMonolithActionResult::Error(PathError);
+	}
+
+	const FString PackagePath = FPackageName::GetLongPackagePath(SavePath);
+	const FString AssetName = FPackageName::GetLongPackageAssetName(SavePath);
 	FString FullPath = PackagePath / AssetName;
 
 	// Check for existing asset
@@ -9742,12 +12371,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleCreateEffectType(const TSha
 	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
 	R->SetBoolField(TEXT("success"), true);
 	R->SetStringField(TEXT("asset_path"), ET->GetPathName());
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleGetEffectType(const TSharedPtr<FJsonObject>& Params)
 {
-	FString AssetPath = GetAssetPath(Params);
+	FString AssetPath = NA_GetAssetPath(Params);
 	if (AssetPath.IsEmpty()) return FMonolithActionResult::Error(TEXT("Missing required field: asset_path"));
 
 	UNiagaraEffectType* ET = FMonolithAssetUtils::LoadAssetByPath<UNiagaraEffectType>(AssetPath);
@@ -9788,12 +12417,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetEffectType(const TShared
 	}
 
 	R->SetArrayField(TEXT("properties"), PropsArr);
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 FMonolithActionResult FMonolithNiagaraActions::HandleSetEffectTypeProperty(const TSharedPtr<FJsonObject>& Params)
 {
-	FString AssetPath = GetAssetPath(Params);
+	FString AssetPath = NA_GetAssetPath(Params);
 	FString PropertyName = Params->GetStringField(TEXT("property"));
 	TSharedPtr<FJsonValue> JV = Params->TryGetField(TEXT("value"));
 
@@ -9859,7 +12488,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetEffectTypeProperty(const
 	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
 	R->SetBoolField(TEXT("success"), true);
 	R->SetStringField(TEXT("property"), PropertyName);
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 // ============================================================================
@@ -9868,7 +12497,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetEffectTypeProperty(const
 
 FMonolithActionResult FMonolithNiagaraActions::HandleGetAvailableParameters(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterFilter = Params->HasField(TEXT("emitter")) ? Params->GetStringField(TEXT("emitter")) : FString();
 	FString UsageFilter = Params->HasField(TEXT("usage")) ? Params->GetStringField(TEXT("usage")).ToLower() : TEXT("all");
 
@@ -10077,7 +12706,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetAvailableParameters(cons
 	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
 	R->SetNumberField(TEXT("count"), All.Num());
 	R->SetArrayField(TEXT("parameters"), All);
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 // ============================================================================
@@ -10086,7 +12715,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetAvailableParameters(cons
 
 FMonolithActionResult FMonolithNiagaraActions::HandlePreviewSystem(const TSharedPtr<FJsonObject>& Params)
 {
-	FString AssetPath = GetAssetPath(Params);
+	FString AssetPath = NA_GetAssetPath(Params);
 	if (AssetPath.IsEmpty()) return FMonolithActionResult::Error(TEXT("Missing required field: asset_path"));
 
 	float SeekTime = Params->HasField(TEXT("seek_time")) ? static_cast<float>(Params->GetNumberField(TEXT("seek_time"))) : 1.0f;
@@ -10094,15 +12723,38 @@ FMonolithActionResult FMonolithNiagaraActions::HandlePreviewSystem(const TShared
 	int32 ResX = 512, ResY = 512;
 	if (Params->HasField(TEXT("resolution")))
 	{
-		FString ResStr = Params->GetStringField(TEXT("resolution"));
-		int32 XPos;
-		if (ResStr.FindChar('x', XPos) || ResStr.FindChar('X', XPos))
+		const TSharedPtr<FJsonValue>& ResVal = Params->TryGetField(TEXT("resolution"));
+		if (ResVal->Type == EJson::Number)
 		{
-			ResX = FCString::Atoi(*ResStr.Left(XPos));
-			ResY = FCString::Atoi(*ResStr.Mid(XPos + 1));
-			if (ResX <= 0) ResX = 512;
-			if (ResY <= 0) ResY = 512;
+			// Single number = square resolution (e.g. resolution: 256)
+			ResX = ResY = static_cast<int32>(ResVal->AsNumber());
 		}
+		else if (ResVal->Type == EJson::String)
+		{
+			FString ResStr = ResVal->AsString();
+			int32 XPos;
+			if (ResStr.FindChar('x', XPos) || ResStr.FindChar('X', XPos))
+			{
+				ResX = FCString::Atoi(*ResStr.Left(XPos));
+				ResY = FCString::Atoi(*ResStr.Mid(XPos + 1));
+			}
+			else
+			{
+				// Plain numeric string (e.g. resolution: "256")
+				ResX = ResY = FCString::Atoi(*ResStr);
+			}
+		}
+		else if (ResVal->Type == EJson::Array)
+		{
+			const TArray<TSharedPtr<FJsonValue>>& Arr = ResVal->AsArray();
+			if (Arr.Num() >= 2)
+			{
+				ResX = static_cast<int32>(Arr[0]->AsNumber());
+				ResY = static_cast<int32>(Arr[1]->AsNumber());
+			}
+		}
+		if (ResX <= 0) ResX = 512;
+		if (ResY <= 0) ResY = 512;
 	}
 
 	FString OutputPath;
@@ -10110,6 +12762,29 @@ FMonolithActionResult FMonolithNiagaraActions::HandlePreviewSystem(const TShared
 	{
 		OutputPath = Params->GetStringField(TEXT("output_path"));
 	}
+
+	// Camera angle presets
+	FVector CameraLocation(200.0f, 200.0f, 150.0f);
+	FRotator CameraRotation(-20.0f, -135.0f, 0.0f);
+	float FOV = 60.0f;
+
+	FString CameraAngle = Params->HasField(TEXT("camera_angle")) ? Params->GetStringField(TEXT("camera_angle")).ToLower() : TEXT("three_quarter");
+	if (CameraAngle == TEXT("front"))
+	{
+		CameraLocation = FVector(300.0f, 0.0f, 50.0f);
+		CameraRotation = FRotator(-5.0f, 180.0f, 0.0f);
+	}
+	else if (CameraAngle == TEXT("top"))
+	{
+		CameraLocation = FVector(0.0f, 0.0f, 400.0f);
+		CameraRotation = FRotator(-90.0f, 0.0f, 0.0f);
+	}
+	else if (CameraAngle == TEXT("side"))
+	{
+		CameraLocation = FVector(0.0f, 300.0f, 50.0f);
+		CameraRotation = FRotator(-5.0f, -90.0f, 0.0f);
+	}
+	// else "three_quarter" — defaults above
 
 	// Route through the tool registry to editor_query("capture_scene_preview")
 	// No compile-time dependency on MonolithEditor — pure runtime dispatch
@@ -10128,6 +12803,27 @@ FMonolithActionResult FMonolithNiagaraActions::HandlePreviewSystem(const TShared
 		EditorParams->SetStringField(TEXT("output_path"), OutputPath);
 	}
 
+	// Build camera object
+	TSharedRef<FJsonObject> CameraObj = MakeShared<FJsonObject>();
+	TArray<TSharedPtr<FJsonValue>> LocArr;
+	LocArr.Add(MakeShared<FJsonValueNumber>(CameraLocation.X));
+	LocArr.Add(MakeShared<FJsonValueNumber>(CameraLocation.Y));
+	LocArr.Add(MakeShared<FJsonValueNumber>(CameraLocation.Z));
+	CameraObj->SetArrayField(TEXT("location"), LocArr);
+	TArray<TSharedPtr<FJsonValue>> RotArr;
+	RotArr.Add(MakeShared<FJsonValueNumber>(CameraRotation.Pitch));
+	RotArr.Add(MakeShared<FJsonValueNumber>(CameraRotation.Yaw));
+	RotArr.Add(MakeShared<FJsonValueNumber>(CameraRotation.Roll));
+	CameraObj->SetArrayField(TEXT("rotation"), RotArr);
+	CameraObj->SetNumberField(TEXT("fov"), FOV);
+	EditorParams->SetObjectField(TEXT("camera"), CameraObj);
+
+	// Pass through background_color if provided
+	if (Params->HasField(TEXT("background_color")))
+	{
+		EditorParams->SetField(TEXT("background_color"), Params->TryGetField(TEXT("background_color")));
+	}
+
 	FMonolithActionResult EditorResult = FMonolithToolRegistry::Get().ExecuteAction(
 		TEXT("editor"), TEXT("capture_scene_preview"), EditorParams);
 
@@ -10136,6 +12832,12 @@ FMonolithActionResult FMonolithNiagaraActions::HandlePreviewSystem(const TShared
 		return FMonolithActionResult::Error(FString::Printf(
 			TEXT("Preview capture failed: %s. Ensure the MonolithEditor module is loaded."),
 			*EditorResult.ErrorMessage));
+	}
+
+	// Inject camera_angle into response so callers know which angle was used
+	if (EditorResult.bSuccess && EditorResult.Result.IsValid())
+	{
+		EditorResult.Result->SetStringField(TEXT("camera_angle"), CameraAngle);
 	}
 
 	return EditorResult;
@@ -10151,7 +12853,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandlePreviewSystem(const TShared
 
 FMonolithActionResult FMonolithNiagaraActions::HandleGetEventHandlers(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 
 	UNiagaraSystem* System = LoadSystem(SystemPath);
@@ -10216,7 +12918,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetEventHandlers(const TSha
 	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
 	R->SetNumberField(TEXT("count"), Handlers.Num());
 	R->SetArrayField(TEXT("event_handlers"), HandlersArr);
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 // ============================================================================
@@ -10225,7 +12927,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetEventHandlers(const TSha
 
 FMonolithActionResult FMonolithNiagaraActions::HandleSetEventHandlerProperty(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	FString PropertyName = Params->GetStringField(TEXT("property"));
 	TSharedPtr<FJsonValue> JV = Params->TryGetField(TEXT("value"));
@@ -10347,7 +13049,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetEventHandlerProperty(con
 	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
 	R->SetBoolField(TEXT("success"), true);
 	R->SetStringField(TEXT("property"), PropertyName);
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 // ============================================================================
@@ -10356,7 +13058,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetEventHandlerProperty(con
 
 FMonolithActionResult FMonolithNiagaraActions::HandleRemoveEventHandler(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 
 	int32 HandlerIndex = Params->HasField(TEXT("handler_index")) ? static_cast<int32>(Params->GetNumberField(TEXT("handler_index"))) : -1;
@@ -10418,7 +13120,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleRemoveEventHandler(const TS
 	R->SetBoolField(TEXT("success"), true);
 	R->SetStringField(TEXT("removed_event"), RemovedEventName);
 	R->SetNumberField(TEXT("remaining_handlers"), ED->GetEventHandlers().Num());
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 // ============================================================================
@@ -10427,7 +13129,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleRemoveEventHandler(const TS
 
 FMonolithActionResult FMonolithNiagaraActions::HandleGetSimulationStages(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 
 	UNiagaraSystem* System = LoadSystem(SystemPath);
@@ -10518,7 +13220,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetSimulationStages(const T
 	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
 	R->SetNumberField(TEXT("count"), Stages.Num());
 	R->SetArrayField(TEXT("simulation_stages"), StagesArr);
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 // ============================================================================
@@ -10527,7 +13229,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetSimulationStages(const T
 
 FMonolithActionResult FMonolithNiagaraActions::HandleSetSimulationStageProperty(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	FString PropertyName = Params->GetStringField(TEXT("property"));
 	TSharedPtr<FJsonValue> JV = Params->TryGetField(TEXT("value"));
@@ -10681,7 +13383,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetSimulationStageProperty(
 	R->SetBoolField(TEXT("success"), true);
 	R->SetStringField(TEXT("property"), PropertyName);
 	R->SetStringField(TEXT("stage_name"), TargetStage->SimulationStageName.ToString());
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 // ============================================================================
@@ -10690,7 +13392,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSetSimulationStageProperty(
 
 FMonolithActionResult FMonolithNiagaraActions::HandleRemoveSimulationStage(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 
 	int32 StageIndex = Params->HasField(TEXT("stage_index")) ? static_cast<int32>(Params->GetNumberField(TEXT("stage_index"))) : -1;
@@ -10751,7 +13453,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleRemoveSimulationStage(const
 	R->SetBoolField(TEXT("success"), true);
 	R->SetStringField(TEXT("removed_stage"), RemovedName);
 	R->SetNumberField(TEXT("remaining_stages"), ED->GetSimulationStages().Num());
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 // ============================================================================
@@ -10760,7 +13462,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleRemoveSimulationStage(const
 
 FMonolithActionResult FMonolithNiagaraActions::HandleGetModuleOutputParameters(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	FString ModuleNodeGuid = Params->GetStringField(TEXT("module_node"));
 
@@ -10814,7 +13516,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleGetModuleOutputParameters(c
 	R->SetStringField(TEXT("module_node"), MN->NodeGuid.ToString());
 	R->SetNumberField(TEXT("output_count"), OutputsArr.Num());
 	R->SetArrayField(TEXT("outputs"), OutputsArr);
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 // ============================================================================
@@ -10850,8 +13552,8 @@ static TSharedRef<FJsonObject> DiffJsonObjects(const TSharedPtr<FJsonObject>& A,
 
 	// Collect all keys from both
 	TSet<FString> AllKeys;
-	for (auto& Pair : A->Values) AllKeys.Add(Pair.Key);
-	for (auto& Pair : B->Values) AllKeys.Add(Pair.Key);
+	for (auto& Pair : A->Values) AllKeys.Add(MonolithKeyToString(Pair.Key));
+	for (auto& Pair : B->Values) AllKeys.Add(MonolithKeyToString(Pair.Key));
 
 	TArray<TSharedPtr<FJsonValue>> Changes;
 	for (const FString& Key : AllKeys)
@@ -11190,7 +13892,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleDiffSystems(const TSharedPt
 		&& !Result->HasField(TEXT("emitter_diffs"));
 	Result->SetBoolField(TEXT("identical"), bIdentical);
 
-	return SuccessObj(Result);
+	return NA_SuccessObj(Result);
 }
 
 // ============================================================================
@@ -11199,12 +13901,18 @@ FMonolithActionResult FMonolithNiagaraActions::HandleDiffSystems(const TSharedPt
 
 FMonolithActionResult FMonolithNiagaraActions::HandleSaveEmitterAsTemplate(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
 	FString SavePath = Params->GetStringField(TEXT("save_path"));
 
 	if (EmitterHandleId.IsEmpty()) return FMonolithActionResult::Error(TEXT("Missing required field: emitter"));
 	if (SavePath.IsEmpty()) return FMonolithActionResult::Error(TEXT("Missing required field: save_path"));
+
+	// Validate the destination before loading the source system or creating the package.
+	if (const FString PathError = MonolithCore::ValidatePackagePath(SavePath); !PathError.IsEmpty())
+	{
+		return FMonolithActionResult::Error(PathError);
+	}
 
 	UNiagaraSystem* System = LoadSystem(SystemPath);
 	if (!System) return FMonolithActionResult::Error(TEXT("Failed to load system"));
@@ -11218,18 +13926,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSaveEmitterAsTemplate(const
 	if (!SourceEmitter) return FMonolithActionResult::Error(TEXT("Source emitter is null"));
 
 	// Check for existing asset at save path
-	FString PackagePath = SavePath;
-	FString AssetName;
-	int32 LastSlash;
-	if (SavePath.FindLastChar('/', LastSlash))
-	{
-		AssetName = SavePath.Mid(LastSlash + 1);
-		PackagePath = SavePath;
-	}
-	else
-	{
-		AssetName = SavePath;
-	}
+	const FString AssetName = FPackageName::GetLongPackageAssetName(SavePath);
 
 	// Convert /Game/ path to package name
 	FString PackageName = SavePath;
@@ -11280,7 +13977,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSaveEmitterAsTemplate(const
 	R->SetStringField(TEXT("emitter_name"), NewEmitter->GetName());
 	R->SetStringField(TEXT("source_system"), SystemPath);
 	R->SetStringField(TEXT("source_emitter"), Handle.GetName().ToString());
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
 }
 
 // ============================================================================
@@ -11289,7 +13986,7 @@ FMonolithActionResult FMonolithNiagaraActions::HandleSaveEmitterAsTemplate(const
 
 FMonolithActionResult FMonolithNiagaraActions::HandleCloneModuleOverrides(const TSharedPtr<FJsonObject>& Params)
 {
-	FString SystemPath = GetAssetPath(Params);
+	FString SystemPath = NA_GetAssetPath(Params);
 	FString SrcEmitterId = Params->GetStringField(TEXT("source_emitter"));
 	FString SrcModuleGuid = Params->GetStringField(TEXT("source_module"));
 	FString TgtEmitterId = Params->GetStringField(TEXT("target_emitter"));
@@ -11424,5 +14121,1971 @@ FMonolithActionResult FMonolithNiagaraActions::HandleCloneModuleOverrides(const 
 	R->SetNumberField(TEXT("skipped_count"), SkippedCount);
 	R->SetArrayField(TEXT("cloned"), ClonedArr);
 	if (SkippedArr.Num() > 0) R->SetArrayField(TEXT("skipped"), SkippedArr);
-	return SuccessObj(R);
+	return NA_SuccessObj(R);
+}
+
+// ============================================================================
+// Phase 8: Expansion
+// ============================================================================
+
+// ============================================================================
+// Action: save_system
+// Save any Niagara asset to disk. Direct port of material module's SaveMaterial.
+// ============================================================================
+
+FMonolithActionResult FMonolithNiagaraActions::HandleSaveSystem(const TSharedPtr<FJsonObject>& Params)
+{
+	FString AssetPath = NA_GetAssetPath(Params);
+	if (AssetPath.IsEmpty())
+		return FMonolithActionResult::Error(TEXT("Missing required param: asset_path"));
+
+	bool bOnlyIfDirty = Params->HasField(TEXT("only_if_dirty")) ? Params->GetBoolField(TEXT("only_if_dirty")) : true;
+
+	// Load via FMonolithAssetUtils which handles path normalization
+	UObject* LoadedAsset = FMonolithAssetUtils::LoadAssetByPath<UObject>(AssetPath);
+	if (!LoadedAsset)
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to load asset at '%s'"), *AssetPath));
+
+	// Verify it's a Niagara asset type
+	bool bIsNiagara = LoadedAsset->IsA<UNiagaraSystem>()
+		|| LoadedAsset->IsA<UNiagaraScript>()
+		|| LoadedAsset->IsA<UNiagaraParameterCollection>()
+		|| LoadedAsset->IsA<UNiagaraEffectType>();
+
+	if (!bIsNiagara)
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Asset '%s' is %s — not a Niagara asset type"), *AssetPath, *LoadedAsset->GetClass()->GetName()));
+
+	UPackage* Pkg = LoadedAsset->GetPackage();
+	bool bWasDirty = Pkg->IsDirty();
+
+	if (bOnlyIfDirty && !bWasDirty)
+	{
+		auto ResultJson = MakeShared<FJsonObject>();
+		ResultJson->SetStringField(TEXT("asset_path"), AssetPath);
+		ResultJson->SetBoolField(TEXT("saved"), false);
+		ResultJson->SetBoolField(TEXT("was_dirty"), false);
+		ResultJson->SetStringField(TEXT("asset_class"), LoadedAsset->GetClass()->GetName());
+		ResultJson->SetStringField(TEXT("message"), TEXT("Asset not dirty — skipped save"));
+		return NA_SuccessObj(ResultJson);
+	}
+
+	FString PackageFilename = FPackageName::LongPackageNameToFilename(Pkg->GetName(), FPackageName::GetAssetPackageExtension());
+	FSavePackageArgs SaveArgs;
+	SaveArgs.TopLevelFlags = RF_Standalone;
+	bool bSaved = UPackage::SavePackage(Pkg, LoadedAsset, *PackageFilename, SaveArgs);
+
+	auto ResultJson = MakeShared<FJsonObject>();
+	ResultJson->SetStringField(TEXT("asset_path"), AssetPath);
+	ResultJson->SetBoolField(TEXT("saved"), bSaved);
+	ResultJson->SetBoolField(TEXT("was_dirty"), bWasDirty);
+	ResultJson->SetStringField(TEXT("asset_class"), LoadedAsset->GetClass()->GetName());
+	return NA_SuccessObj(ResultJson);
+}
+
+// ============================================================================
+// Action: get_static_switch_value
+// Read mirror of set_static_switch_value — get one or all static switch values.
+// ============================================================================
+
+FMonolithActionResult FMonolithNiagaraActions::HandleGetStaticSwitchValue(const TSharedPtr<FJsonObject>& Params)
+{
+	FString SystemPath = NA_GetAssetPath(Params);
+	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
+	FString ModuleNodeGuid = Params->GetStringField(TEXT("module_node"));
+	if (ModuleNodeGuid.IsEmpty()) ModuleNodeGuid = Params->GetStringField(TEXT("module_name"));
+	FString InputName = Params->HasField(TEXT("input")) ? Params->GetStringField(TEXT("input")) : FString();
+
+	UNiagaraSystem* System = LoadSystem(SystemPath);
+	if (!System) return FMonolithActionResult::Error(TEXT("Failed to load system"));
+
+	if (!EmitterHandleId.IsEmpty() && FindEmitterHandleIndex(System, EmitterHandleId) == INDEX_NONE)
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Emitter '%s' not found"), *EmitterHandleId));
+
+	ENiagaraScriptUsage FoundUsage;
+	UNiagaraNodeFunctionCall* MN = FindModuleNode(System, EmitterHandleId, ModuleNodeGuid, &FoundUsage);
+	if (!MN) return FMonolithActionResult::Error(TEXT("Module node not found"));
+
+	UNiagaraGraph* CalledGraph = MN->GetCalledGraph();
+	if (!CalledGraph)
+		return FMonolithActionResult::Error(TEXT("Module has no script graph — cannot enumerate static switches"));
+
+	TArray<FNiagaraVariable> SwitchInputs = CalledGraph->FindStaticSwitchInputs();
+
+	if (InputName.IsEmpty())
+	{
+		// List ALL static switches
+		TArray<TSharedPtr<FJsonValue>> SwitchArr;
+		for (const FNiagaraVariable& In : SwitchInputs)
+		{
+			TSharedRef<FJsonObject> SO = MakeShared<FJsonObject>();
+			FString VarName = In.GetName().ToString();
+			SO->SetStringField(TEXT("name"), VarName);
+			SO->SetStringField(TEXT("type"), In.GetType().GetName());
+
+			// Find the pin to get the current value
+			for (UEdGraphPin* Pin : MN->Pins)
+			{
+				if (Pin->Direction == EGPD_Input && Pin->GetFName() == In.GetName())
+				{
+					SO->SetStringField(TEXT("value"), Pin->DefaultValue);
+					SO->SetStringField(TEXT("raw_value"), Pin->DefaultValue);
+					AddStaticSwitchEnumMetadata(SO, TryGetStaticSwitchEnum(Pin, MN), Pin->DefaultValue);
+					break;
+				}
+			}
+			SwitchArr.Add(MakeShared<FJsonValueObject>(SO));
+		}
+
+		TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
+		R->SetNumberField(TEXT("count"), SwitchArr.Num());
+		R->SetArrayField(TEXT("switches"), SwitchArr);
+		return NA_SuccessObj(R);
+	}
+
+	// Find specific switch — same name-matching logic as set_static_switch_value
+	FName MatchedFullName;
+	bool bInputFound = false;
+	FString InputNameNoSpaces = InputName;
+	InputNameNoSpaces.ReplaceInline(TEXT(" "), TEXT(""), ESearchCase::CaseSensitive);
+	for (const FNiagaraVariable& In : SwitchInputs)
+	{
+		FString VarName = In.GetName().ToString();
+		bool bMatch = VarName.Equals(InputName, ESearchCase::IgnoreCase);
+		if (!bMatch)
+		{
+			FString VarNameNoSpaces = VarName;
+			VarNameNoSpaces.ReplaceInline(TEXT(" "), TEXT(""), ESearchCase::CaseSensitive);
+			bMatch = VarNameNoSpaces.Equals(InputNameNoSpaces, ESearchCase::IgnoreCase);
+		}
+		if (bMatch) { MatchedFullName = In.GetName(); bInputFound = true; break; }
+	}
+
+	if (!bInputFound)
+	{
+		TArray<FString> ValidNames;
+		for (const FNiagaraVariable& In : SwitchInputs) ValidNames.Add(In.GetName().ToString());
+		if (ValidNames.Num() == 0)
+			return FMonolithActionResult::Error(FString::Printf(TEXT("Input '%s' not found — this module has no static switches"), *InputName));
+		return FMonolithActionResult::Error(FString::Printf(
+			TEXT("Static switch '%s' not found. Valid static switches: [%s]"), *InputName, *FString::Join(ValidNames, TEXT(", "))));
+	}
+
+	// Find the pin
+	UEdGraphPin* SwitchPin = nullptr;
+	for (UEdGraphPin* Pin : MN->Pins)
+	{
+		if (Pin->Direction == EGPD_Input && Pin->GetFName() == MatchedFullName)
+		{
+			SwitchPin = Pin;
+			break;
+		}
+	}
+	if (!SwitchPin)
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Static switch pin '%s' not found on module node"), *InputName));
+
+	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
+	R->SetStringField(TEXT("name"), MatchedFullName.ToString());
+	R->SetStringField(TEXT("value"), SwitchPin->DefaultValue);
+	R->SetStringField(TEXT("raw_value"), SwitchPin->DefaultValue);
+	AddStaticSwitchEnumMetadata(R, TryGetStaticSwitchEnum(SwitchPin, MN), SwitchPin->DefaultValue);
+	return NA_SuccessObj(R);
+}
+
+// ============================================================================
+// Shared helper: ApplySpecToSystem
+// Applies user_parameters + emitters + modules + renderers from a JSON spec
+// to an existing system. Returns number of failures.
+// ============================================================================
+
+int32 FMonolithNiagaraActions::ApplySpecToSystem(UNiagaraSystem* System, const FString& SystemPath,
+	const TSharedPtr<FJsonObject>& Spec, TArray<FString>& OutErrors)
+{
+	int32 FailCount = 0;
+
+	// Add user parameters
+	if (Spec->HasField(TEXT("user_parameters")))
+	{
+		for (const TSharedPtr<FJsonValue>& PV : Spec->GetArrayField(TEXT("user_parameters")))
+		{
+			TSharedPtr<FJsonObject> PO = PV->AsObject();
+			if (!PO) continue;
+			TSharedRef<FJsonObject> AP = MakeShared<FJsonObject>();
+			AP->SetStringField(TEXT("system_path"), SystemPath);
+			AP->SetStringField(TEXT("name"), PO->GetStringField(TEXT("name")));
+			AP->SetStringField(TEXT("type"), PO->GetStringField(TEXT("type")));
+			if (PO->HasField(TEXT("default"))) AP->SetField(TEXT("default"), PO->TryGetField(TEXT("default")));
+			FMonolithActionResult AUP = HandleAddUserParameter(AP);
+			if (!AUP.bSuccess) { OutErrors.Add(FString::Printf(TEXT("add_user_parameter: %s"), *AUP.ErrorMessage)); FailCount++; }
+		}
+	}
+
+	// Add emitters
+	if (Spec->HasField(TEXT("emitters")))
+	{
+		for (const TSharedPtr<FJsonValue>& EV : Spec->GetArrayField(TEXT("emitters")))
+		{
+			TSharedPtr<FJsonObject> EO = EV->AsObject();
+			if (!EO) continue;
+
+			TSharedRef<FJsonObject> AEP = MakeShared<FJsonObject>();
+			AEP->SetStringField(TEXT("system_path"), SystemPath);
+			AEP->SetStringField(TEXT("emitter_asset"), EO->GetStringField(TEXT("asset")));
+			if (EO->HasField(TEXT("name"))) AEP->SetStringField(TEXT("name"), EO->GetStringField(TEXT("name")));
+			FMonolithActionResult AER = HandleAddEmitter(AEP);
+			if (!AER.bSuccess) { OutErrors.Add(FString::Printf(TEXT("add_emitter: %s"), *AER.ErrorMessage)); FailCount++; continue; }
+
+			FString EmitterId;
+			if (AER.Result.IsValid())
+				EmitterId = AER.Result->GetStringField(TEXT("handle_id"));
+			if (EmitterId.IsEmpty()) continue;
+
+			// Force synchronous compile so the stack graph is fully wired before adding modules
+			UNiagaraSystem* SpecSystem = LoadSystem(SystemPath);
+			if (SpecSystem)
+			{
+				SpecSystem->RequestCompile(true);
+				SpecSystem->WaitForCompilationComplete();
+			}
+
+			// Emitter properties
+			if (EO->HasField(TEXT("properties")))
+			{
+				TSharedPtr<FJsonObject> Props = EO->GetObjectField(TEXT("properties"));
+				for (auto& P : Props->Values)
+				{
+					TSharedRef<FJsonObject> SP = MakeShared<FJsonObject>();
+					SP->SetStringField(TEXT("system_path"), SystemPath);
+					SP->SetStringField(TEXT("emitter"), EmitterId);
+					SP->SetStringField(TEXT("property"), P.Key);
+					SP->SetField(TEXT("value"), P.Value);
+					FMonolithActionResult EPR = HandleSetEmitterProperty(SP);
+					if (!EPR.bSuccess) { OutErrors.Add(FString::Printf(TEXT("set_emitter_property[%s]: %s"), *P.Key, *EPR.ErrorMessage)); FailCount++; }
+				}
+			}
+
+			// Modules
+			if (EO->HasField(TEXT("modules")))
+			{
+				const TArray<TSharedPtr<FJsonValue>>& Mods = EO->GetArrayField(TEXT("modules"));
+				for (int32 MI = 0; MI < Mods.Num(); ++MI)
+				{
+					TSharedPtr<FJsonObject> MO = Mods[MI]->AsObject();
+					if (!MO) continue;
+					TSharedRef<FJsonObject> AMP = MakeShared<FJsonObject>();
+					AMP->SetStringField(TEXT("system_path"), SystemPath);
+					AMP->SetStringField(TEXT("emitter"), EmitterId);
+					AMP->SetStringField(TEXT("usage"), MO->GetStringField(TEXT("stage")));
+					AMP->SetStringField(TEXT("module_script"), MO->GetStringField(TEXT("script")));
+					AMP->SetNumberField(TEXT("index"), MO->HasField(TEXT("index")) ? MO->GetNumberField(TEXT("index")) : MI);
+					FMonolithActionResult AMR = HandleAddModule(AMP);
+					if (!AMR.bSuccess) { OutErrors.Add(FString::Printf(TEXT("add_module[%s]: %s"), *MO->GetStringField(TEXT("script")), *AMR.ErrorMessage)); FailCount++; continue; }
+
+					FString NodeGuid;
+					if (AMR.Result.IsValid())
+						NodeGuid = AMR.Result->GetStringField(TEXT("node_guid"));
+					if (NodeGuid.IsEmpty()) continue;
+
+					if (MO->HasField(TEXT("inputs")))
+					{
+						TSharedPtr<FJsonObject> Ins = MO->GetObjectField(TEXT("inputs"));
+						for (auto& IP : Ins->Values)
+						{
+							TSharedRef<FJsonObject> SIP = MakeShared<FJsonObject>();
+							SIP->SetStringField(TEXT("system_path"), SystemPath);
+							SIP->SetStringField(TEXT("emitter"), EmitterId);
+							SIP->SetStringField(TEXT("module_node"), NodeGuid);
+							SIP->SetStringField(TEXT("input"), IP.Key);
+							SIP->SetField(TEXT("value"), IP.Value);
+							FMonolithActionResult SIVR = HandleSetModuleInputValue(SIP);
+							if (!SIVR.bSuccess) { OutErrors.Add(FString::Printf(TEXT("set_module_input[%s]: %s"), *IP.Key, *SIVR.ErrorMessage)); FailCount++; }
+						}
+					}
+					if (MO->HasField(TEXT("bindings")))
+					{
+						TSharedPtr<FJsonObject> Binds = MO->GetObjectField(TEXT("bindings"));
+						for (auto& BP2 : Binds->Values)
+						{
+							TSharedRef<FJsonObject> SBP = MakeShared<FJsonObject>();
+							SBP->SetStringField(TEXT("system_path"), SystemPath);
+							SBP->SetStringField(TEXT("emitter"), EmitterId);
+							SBP->SetStringField(TEXT("module_node"), NodeGuid);
+							SBP->SetStringField(TEXT("input"), BP2.Key);
+							SBP->SetStringField(TEXT("binding"), BP2.Value->AsString());
+							FMonolithActionResult SIBR = HandleSetModuleInputBinding(SBP);
+							if (!SIBR.bSuccess) { OutErrors.Add(FString::Printf(TEXT("set_module_binding[%s]: %s"), *BP2.Key, *SIBR.ErrorMessage)); FailCount++; }
+						}
+					}
+					// Static switches
+					if (MO->HasField(TEXT("static_switches")))
+					{
+						TSharedPtr<FJsonObject> Switches = MO->GetObjectField(TEXT("static_switches"));
+						for (auto& SW : Switches->Values)
+						{
+							TSharedRef<FJsonObject> SSP = MakeShared<FJsonObject>();
+							SSP->SetStringField(TEXT("system_path"), SystemPath);
+							SSP->SetStringField(TEXT("emitter"), EmitterId);
+							SSP->SetStringField(TEXT("module_node"), NodeGuid);
+							SSP->SetStringField(TEXT("input"), SW.Key);
+							SSP->SetField(TEXT("value"), SW.Value);
+							FMonolithActionResult SSR = HandleSetStaticSwitchValue(SSP);
+							if (!SSR.bSuccess) { OutErrors.Add(FString::Printf(TEXT("set_static_switch[%s]: %s"), *SW.Key, *SSR.ErrorMessage)); FailCount++; }
+						}
+					}
+				}
+			}
+
+			// Renderers
+			if (EO->HasField(TEXT("renderers")))
+			{
+				for (const TSharedPtr<FJsonValue>& RV : EO->GetArrayField(TEXT("renderers")))
+				{
+					TSharedPtr<FJsonObject> RO = RV->AsObject();
+					if (!RO) continue;
+					TSharedRef<FJsonObject> ARP = MakeShared<FJsonObject>();
+					ARP->SetStringField(TEXT("system_path"), SystemPath);
+					ARP->SetStringField(TEXT("emitter"), EmitterId);
+					ARP->SetStringField(TEXT("class"), RO->GetStringField(TEXT("class")));
+					FMonolithActionResult ARR = HandleAddRenderer(ARP);
+					if (!ARR.bSuccess) { OutErrors.Add(FString::Printf(TEXT("add_renderer[%s]: %s"), *RO->GetStringField(TEXT("class")), *ARR.ErrorMessage)); FailCount++; continue; }
+
+					int32 RIdx = -1;
+					if (ARR.Result.IsValid())
+						RIdx = static_cast<int32>(ARR.Result->GetNumberField(TEXT("renderer_index")));
+					if (RIdx < 0) continue;
+
+					if (RO->HasField(TEXT("material")))
+					{
+						TSharedRef<FJsonObject> SMP = MakeShared<FJsonObject>();
+						SMP->SetStringField(TEXT("system_path"), SystemPath);
+						SMP->SetStringField(TEXT("emitter"), EmitterId);
+						SMP->SetNumberField(TEXT("renderer_index"), RIdx);
+						SMP->SetStringField(TEXT("material"), RO->GetStringField(TEXT("material")));
+						FMonolithActionResult SRMR = HandleSetRendererMaterial(SMP);
+						if (!SRMR.bSuccess) { OutErrors.Add(FString::Printf(TEXT("set_renderer_material: %s"), *SRMR.ErrorMessage)); FailCount++; }
+					}
+					if (RO->HasField(TEXT("properties")))
+					{
+						TSharedPtr<FJsonObject> RProps = RO->GetObjectField(TEXT("properties"));
+						for (auto& RP : RProps->Values)
+						{
+							TSharedRef<FJsonObject> SRP = MakeShared<FJsonObject>();
+							SRP->SetStringField(TEXT("system_path"), SystemPath);
+							SRP->SetStringField(TEXT("emitter"), EmitterId);
+							SRP->SetNumberField(TEXT("renderer_index"), RIdx);
+							SRP->SetStringField(TEXT("property"), RP.Key);
+							SRP->SetField(TEXT("value"), RP.Value);
+							FMonolithActionResult SRPR = HandleSetRendererProperty(SRP);
+							if (!SRPR.bSuccess) { OutErrors.Add(FString::Printf(TEXT("set_renderer_property[%s]: %s"), *RP.Key, *SRPR.ErrorMessage)); FailCount++; }
+						}
+					}
+				}
+			}
+		}
+	}
+
+	return FailCount;
+}
+
+// ============================================================================
+// Action: import_system_spec
+// Overwrite an existing system with a spec (remove all, then apply fresh).
+// ============================================================================
+
+FMonolithActionResult FMonolithNiagaraActions::HandleImportSystemSpec(const TSharedPtr<FJsonObject>& Params)
+{
+	FString SystemPath = NA_GetAssetPath(Params);
+	if (SystemPath.IsEmpty())
+		return FMonolithActionResult::Error(TEXT("Missing required param: asset_path"));
+
+	// Parse spec (same logic as create_system_from_spec)
+	TSharedPtr<FJsonValue> SpecField = Params->TryGetField(TEXT("spec"));
+	if (!SpecField.IsValid())
+		return FMonolithActionResult::Error(TEXT("Missing required field: spec"));
+
+	TSharedPtr<FJsonObject> Spec;
+	if (SpecField->Type == EJson::Object)
+	{
+		Spec = SpecField->AsObject();
+	}
+	else if (SpecField->Type == EJson::String)
+	{
+		TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(SpecField->AsString());
+		if (!FJsonSerializer::Deserialize(Reader, Spec) || !Spec.IsValid())
+			return FMonolithActionResult::Error(TEXT("Failed to parse spec string"));
+	}
+	else
+	{
+		return FMonolithActionResult::Error(TEXT("'spec' must be an object"));
+	}
+
+	FString Mode = Params->HasField(TEXT("mode")) ? Params->GetStringField(TEXT("mode")) : TEXT("overwrite");
+	if (!Mode.Equals(TEXT("overwrite"), ESearchCase::IgnoreCase) && !Mode.Equals(TEXT("merge"), ESearchCase::IgnoreCase))
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Unsupported mode '%s' — use 'overwrite' or 'merge'"), *Mode));
+
+	UNiagaraSystem* System = LoadSystem(SystemPath);
+	if (!System)
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to load system '%s'"), *SystemPath));
+
+	TArray<FString> Errors;
+	int32 FailCount = 0;
+
+	if (Mode.Equals(TEXT("merge"), ESearchCase::IgnoreCase))
+	{
+		// MERGE MODE: Only add what's new, update what matches
+		// User parameters: add only if name doesn't exist
+		if (Spec->HasField(TEXT("user_parameters")))
+		{
+			FNiagaraUserRedirectionParameterStore& US = System->GetExposedParameters();
+			TArray<FNiagaraVariable> ExistingParams;
+			US.GetUserParameters(ExistingParams);
+
+			TSet<FString> ExistingNames;
+			for (const FNiagaraVariable& V : ExistingParams)
+			{
+				ExistingNames.Add(V.GetName().ToString());
+			}
+
+			const TArray<TSharedPtr<FJsonValue>>& ParamArr = Spec->GetArrayField(TEXT("user_parameters"));
+			for (const TSharedPtr<FJsonValue>& PVal : ParamArr)
+			{
+				const TSharedPtr<FJsonObject>* PObj = nullptr;
+				if (!PVal->TryGetObject(PObj) || !(*PObj).IsValid()) continue;
+
+				FString ParamName = (*PObj)->GetStringField(TEXT("name"));
+				if (!ParamName.StartsWith(TEXT("User."))) ParamName = TEXT("User.") + ParamName;
+
+				if (ExistingNames.Contains(ParamName))
+				{
+					continue; // Skip existing
+				}
+
+				// Add via existing flow
+				TSharedRef<FJsonObject> AddParams = MakeShared<FJsonObject>();
+				AddParams->SetStringField(TEXT("asset_path"), SystemPath);
+				AddParams->SetStringField(TEXT("name"), ParamName);
+				AddParams->SetStringField(TEXT("type"), (*PObj)->GetStringField(TEXT("type")));
+				if ((*PObj)->HasField(TEXT("default_value")))
+					AddParams->SetStringField(TEXT("default_value"), (*PObj)->GetStringField(TEXT("default_value")));
+				FMonolithActionResult R = HandleAddUserParameter(AddParams);
+				if (!R.bSuccess)
+				{
+					Errors.Add(FString::Printf(TEXT("Merge: failed to add param '%s': %s"), *ParamName, *R.ErrorMessage));
+					FailCount++;
+				}
+			}
+		}
+
+		// Emitters: add new ones, skip existing by name match
+		if (Spec->HasField(TEXT("emitters")))
+		{
+			TSet<FString> ExistingEmitterNames;
+			for (const FNiagaraEmitterHandle& Handle : System->GetEmitterHandles())
+			{
+				ExistingEmitterNames.Add(Handle.GetName().ToString());
+			}
+
+			// Apply spec — ApplySpecToSystem handles emitter creation and module setup
+			// For merge, we only apply emitters whose names don't already exist
+			TSharedRef<FJsonObject> FilteredSpec = MakeShared<FJsonObject>();
+			TArray<TSharedPtr<FJsonValue>> NewEmitters;
+			for (const TSharedPtr<FJsonValue>& EVal : Spec->GetArrayField(TEXT("emitters")))
+			{
+				const TSharedPtr<FJsonObject>* EObj = nullptr;
+				if (!EVal->TryGetObject(EObj) || !(*EObj).IsValid()) continue;
+				FString EmitterName = (*EObj)->GetStringField(TEXT("name"));
+				if (!ExistingEmitterNames.Contains(EmitterName))
+				{
+					NewEmitters.Add(EVal);
+				}
+			}
+
+			if (NewEmitters.Num() > 0)
+			{
+				FilteredSpec->SetArrayField(TEXT("emitters"), NewEmitters);
+				FailCount += ApplySpecToSystem(System, SystemPath, FilteredSpec, Errors);
+			}
+		}
+	}
+	else
+	{
+		// OVERWRITE MODE: Remove everything, apply fresh
+		GEditor->BeginTransaction(NSLOCTEXT("Monolith", "ImportSpec", "Import System Spec"));
+		System->Modify();
+
+		TSet<FGuid> AllHandleIds;
+		for (const FNiagaraEmitterHandle& Handle : System->GetEmitterHandles())
+		{
+			AllHandleIds.Add(Handle.GetId());
+		}
+		if (AllHandleIds.Num() > 0)
+		{
+			System->RemoveEmitterHandlesById(AllHandleIds);
+		}
+
+		// Remove all user parameters
+		FNiagaraUserRedirectionParameterStore& US = System->GetExposedParameters();
+		{
+			TArray<FNiagaraVariable> UP;
+			US.GetUserParameters(UP);
+			for (const FNiagaraVariable& P : UP)
+			{
+				US.RemoveParameter(P);
+			}
+		}
+
+		GEditor->EndTransaction();
+
+		// Rebuild graphs after mass removal
+		System->RequestCompile(true);
+		System->WaitForCompilationComplete();
+
+		FailCount = ApplySpecToSystem(System, SystemPath, Spec, Errors);
+	}
+
+	// Final compile
+	TSharedRef<FJsonObject> CP = MakeShared<FJsonObject>();
+	CP->SetStringField(TEXT("system_path"), SystemPath);
+	HandleRequestCompile(CP);
+
+	// Count emitters
+	System = LoadSystem(SystemPath); // Reload to get fresh state
+	int32 EmitterCount = System ? System->GetEmitterHandles().Num() : 0;
+
+	TSharedRef<FJsonObject> Final = MakeShared<FJsonObject>();
+	Final->SetBoolField(TEXT("success"), FailCount == 0);
+	Final->SetStringField(TEXT("asset_path"), SystemPath);
+	Final->SetStringField(TEXT("mode"), Mode);
+	Final->SetNumberField(TEXT("emitter_count"), EmitterCount);
+	Final->SetNumberField(TEXT("failed_steps"), FailCount);
+	if (Errors.Num() > 0)
+	{
+		TArray<TSharedPtr<FJsonValue>> ErrArr;
+		for (const FString& E : Errors)
+			ErrArr.Add(MakeShared<FJsonValueString>(E));
+		Final->SetArrayField(TEXT("errors"), ErrArr);
+	}
+	return NA_SuccessObj(Final);
+}
+
+// ============================================================================
+// Phase 9: Medium Priority Expansion
+// ============================================================================
+
+// ============================================================================
+// Action: get_di_properties — Inspect editable properties on a DI class via CDO
+// ============================================================================
+FMonolithActionResult FMonolithNiagaraActions::HandleGetDIProperties(const TSharedPtr<FJsonObject>& Params)
+{
+	FString DIClassName = Params->GetStringField(TEXT("di_class"));
+	if (DIClassName.IsEmpty())
+		return FMonolithActionResult::Error(TEXT("Missing required param: di_class"));
+
+	FString DIDiagnostic;
+	UClass* DIC = MonolithNiagaraHelpers::ResolveNiagaraDataInterfaceClass(DIClassName, &DIDiagnostic);
+	if (!DIC)
+		return FMonolithActionResult::Error(DIDiagnostic.IsEmpty()
+			? FString::Printf(TEXT("DI class '%s' not found or not a UNiagaraDataInterface subclass"), *DIClassName)
+			: DIDiagnostic);
+
+	UNiagaraDataInterface* CDO = Cast<UNiagaraDataInterface>(DIC->GetDefaultObject());
+	if (!CDO) return FMonolithActionResult::Error(TEXT("Failed to get CDO"));
+
+	// Collect editable properties
+	TArray<TSharedPtr<FJsonValue>> PropArr;
+	for (TFieldIterator<FProperty> It(DIC); It; ++It)
+	{
+		FProperty* Prop = *It;
+		if (!Prop->HasAnyPropertyFlags(CPF_Edit)) continue;
+
+		TSharedRef<FJsonObject> PO = MakeShared<FJsonObject>();
+		PO->SetStringField(TEXT("name"), Prop->GetName());
+		PO->SetStringField(TEXT("type"), Prop->GetCPPType());
+		PO->SetStringField(TEXT("category"), Prop->GetMetaData(TEXT("Category")));
+
+		FString ValueStr;
+		Prop->ExportTextItem_Direct(ValueStr, Prop->ContainerPtrToValuePtr<void>(CDO), nullptr, CDO, PPF_None);
+		if (ValueStr.Len() <= 200)
+		{
+			PO->SetStringField(TEXT("default_value"), ValueStr);
+		}
+
+		PropArr.Add(MakeShared<FJsonValueObject>(PO));
+	}
+
+	// Also get DI function signatures
+	TArray<FNiagaraFunctionSignature> Sigs;
+	CDO->GetFunctionSignatures(Sigs);
+
+	TArray<TSharedPtr<FJsonValue>> FuncArr;
+	for (const FNiagaraFunctionSignature& Sig : Sigs)
+	{
+		TSharedRef<FJsonObject> SO = MakeShared<FJsonObject>();
+		SO->SetStringField(TEXT("name"), Sig.Name.ToString());
+		SO->SetBoolField(TEXT("supports_gpu"), Sig.bSupportsGPU);
+		SO->SetBoolField(TEXT("supports_cpu"), Sig.bSupportsCPU);
+
+		FText Desc = Sig.GetDescription();
+		if (!Desc.IsEmpty()) SO->SetStringField(TEXT("description"), Desc.ToString());
+
+		FuncArr.Add(MakeShared<FJsonValueObject>(SO));
+	}
+
+	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
+	R->SetStringField(TEXT("di_class"), DIC->GetName());
+	R->SetNumberField(TEXT("property_count"), PropArr.Num());
+	R->SetArrayField(TEXT("properties"), PropArr);
+	R->SetNumberField(TEXT("function_count"), FuncArr.Num());
+	R->SetArrayField(TEXT("functions"), FuncArr);
+	return NA_SuccessObj(R);
+}
+
+// ============================================================================
+// Action: clear_emitter_modules — Remove all modules from an emitter by stage
+// ============================================================================
+FMonolithActionResult FMonolithNiagaraActions::HandleClearEmitterModules(const TSharedPtr<FJsonObject>& Params)
+{
+	FString SystemPath = NA_GetAssetPath(Params);
+	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
+	FString UsageFilter = Params->HasField(TEXT("usage")) ? Params->GetStringField(TEXT("usage")).ToLower() : TEXT("all");
+
+	UNiagaraSystem* System = LoadSystem(SystemPath);
+	if (!System) return FMonolithActionResult::Error(TEXT("Failed to load system"));
+
+	int32 EIdx = FindEmitterHandleIndex(System, EmitterHandleId);
+	if (EIdx == INDEX_NONE) return FMonolithActionResult::Error(TEXT("Emitter not found"));
+
+	// Determine which usages to clear
+	TArray<ENiagaraScriptUsage> TargetUsages;
+	if (UsageFilter == TEXT("all"))
+	{
+		TargetUsages.Add(ENiagaraScriptUsage::EmitterSpawnScript);
+		TargetUsages.Add(ENiagaraScriptUsage::EmitterUpdateScript);
+		TargetUsages.Add(ENiagaraScriptUsage::ParticleSpawnScript);
+		TargetUsages.Add(ENiagaraScriptUsage::ParticleUpdateScript);
+	}
+	else
+	{
+		ENiagaraScriptUsage SingleUsage;
+		if (!ResolveScriptUsage(UsageFilter, SingleUsage))
+			return FMonolithActionResult::Error(FString::Printf(TEXT("Unknown usage '%s'. Use: particle_update, particle_spawn, emitter_update, emitter_spawn, or all"), *UsageFilter));
+		TargetUsages.Add(SingleUsage);
+	}
+
+	FString HandleId = System->GetEmitterHandles()[EIdx].GetId().ToString();
+
+	// Collect all module nodes across target stages
+	TMap<FString, int32> PerStageCounts;
+	TArray<UNiagaraNodeFunctionCall*> AllModulesToRemove;
+
+	for (ENiagaraScriptUsage Usage : TargetUsages)
+	{
+		FString StageName = UsageToString(Usage);
+		UNiagaraNodeOutput* OutputNode = FindOutputNode(System, HandleId, Usage);
+		if (!OutputNode) continue;
+
+		TArray<UNiagaraNodeFunctionCall*> ModuleNodes;
+		MonolithNiagaraHelpers::GetOrderedModuleNodes(*OutputNode, ModuleNodes);
+
+		PerStageCounts.Add(StageName, ModuleNodes.Num());
+		AllModulesToRemove.Append(ModuleNodes);
+	}
+
+	if (AllModulesToRemove.Num() == 0)
+	{
+		TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
+		R->SetNumberField(TEXT("removed_count"), 0);
+		R->SetStringField(TEXT("note"), TEXT("No modules found in specified stage(s)"));
+		return NA_SuccessObj(R);
+	}
+
+	// Remove in REVERSE order to preserve upstream chain integrity
+	GEditor->BeginTransaction(NSLOCTEXT("Monolith", "ClearModules", "Clear Emitter Modules"));
+	System->Modify();
+
+	int32 RemovedCount = 0;
+	for (int32 i = AllModulesToRemove.Num() - 1; i >= 0; --i)
+	{
+		FGuid EmitterGuid = System->GetEmitterHandles()[EIdx].GetId();
+		if (MonolithNiagaraHelpers::RemoveModuleFromStack(*System, EmitterGuid, *AllModulesToRemove[i]))
+		{
+			RemovedCount++;
+		}
+	}
+
+	GEditor->EndTransaction();
+	System->RequestCompile(false);
+	System->MarkPackageDirty();
+
+	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
+	R->SetNumberField(TEXT("removed_count"), RemovedCount);
+
+	TSharedRef<FJsonObject> Breakdown = MakeShared<FJsonObject>();
+	for (const auto& Pair : PerStageCounts)
+	{
+		Breakdown->SetNumberField(Pair.Key, Pair.Value);
+	}
+	R->SetObjectField(TEXT("per_stage"), Breakdown);
+
+	return NA_SuccessObj(R);
+}
+
+// ============================================================================
+// Action: get_module_script_inputs — Pre-add introspection of a module script
+// ============================================================================
+FMonolithActionResult FMonolithNiagaraActions::HandleGetModuleScriptInputs(const TSharedPtr<FJsonObject>& Params)
+{
+	FString ScriptPath = Params->GetStringField(TEXT("script_path"));
+	if (ScriptPath.IsEmpty())
+		return FMonolithActionResult::Error(TEXT("Missing required param: script_path"));
+
+	UNiagaraScript* Script = LoadObject<UNiagaraScript>(nullptr, *ScriptPath);
+	if (!Script)
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to load script '%s'"), *ScriptPath));
+
+	// Get the latest source and cast to UNiagaraScriptSource to access the NodeGraph
+	UNiagaraScriptSourceBase* SourceBase = const_cast<UNiagaraScriptSourceBase*>(Script->GetLatestSource());
+	UNiagaraScriptSource* Source = Cast<UNiagaraScriptSource>(SourceBase);
+	if (!Source || !Source->NodeGraph)
+		return FMonolithActionResult::Error(TEXT("Script has no graph source"));
+
+	UNiagaraGraph* Graph = Source->NodeGraph;
+
+	// Manually iterate graph nodes to find input nodes — UNiagaraGraph::FindInputNodes
+	// is NOT exported (no NIAGARAEDITOR_API), so we replicate its logic inline.
+	// Only collect Parameter-usage input nodes, filtering duplicates by name.
+	TSet<FName> SeenNames;
+	TArray<TSharedPtr<FJsonValue>> InputArr;
+
+	for (UEdGraphNode* Node : Graph->Nodes)
+	{
+		UNiagaraNodeInput* InputNode = Cast<UNiagaraNodeInput>(Node);
+		if (!InputNode) continue;
+
+		// Only include parameters (not attributes, system constants, or translator constants)
+		if (InputNode->Usage != ENiagaraInputNodeUsage::Parameter) continue;
+
+		const FNiagaraVariable& InputVar = InputNode->Input;
+		FName FullName = InputVar.GetName();
+
+		// Filter duplicates
+		if (SeenNames.Contains(FullName)) continue;
+		SeenNames.Add(FullName);
+
+		FString InputName = FullName.ToString();
+
+		// Strip "Module." prefix for consistency with our other APIs
+		if (InputName.StartsWith(TEXT("Module.")))
+		{
+			InputName = InputName.Mid(7);
+		}
+
+		TSharedRef<FJsonObject> IO = MakeShared<FJsonObject>();
+		IO->SetStringField(TEXT("name"), InputName);
+		IO->SetStringField(TEXT("type"), InputVar.GetType().GetName());
+		IO->SetStringField(TEXT("usage"), TEXT("parameter"));
+		IO->SetBoolField(TEXT("is_parameter"), true);
+
+		InputArr.Add(MakeShared<FJsonValueObject>(IO));
+	}
+
+	// Get script metadata from latest version data
+	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
+	R->SetStringField(TEXT("script_path"), ScriptPath);
+	R->SetStringField(TEXT("script_name"), Script->GetName());
+	R->SetNumberField(TEXT("input_count"), InputArr.Num());
+	R->SetArrayField(TEXT("inputs"), InputArr);
+
+	// Module usage bitmask and metadata from versioned data
+	const FVersionedNiagaraScriptData* ScriptData = Script->GetScriptData(Script->GetExposedVersion().VersionGuid);
+	if (ScriptData)
+	{
+		R->SetNumberField(TEXT("module_usage_bitmask"), ScriptData->ModuleUsageBitmask);
+
+		// Decode bitmask to readable stages
+		TArray<TSharedPtr<FJsonValue>> ValidStages;
+		if (ScriptData->ModuleUsageBitmask & (1 << (int32)ENiagaraScriptUsage::ParticleSpawnScript))
+			ValidStages.Add(MakeShared<FJsonValueString>(TEXT("particle_spawn")));
+		if (ScriptData->ModuleUsageBitmask & (1 << (int32)ENiagaraScriptUsage::ParticleUpdateScript))
+			ValidStages.Add(MakeShared<FJsonValueString>(TEXT("particle_update")));
+		if (ScriptData->ModuleUsageBitmask & (1 << (int32)ENiagaraScriptUsage::EmitterSpawnScript))
+			ValidStages.Add(MakeShared<FJsonValueString>(TEXT("emitter_spawn")));
+		if (ScriptData->ModuleUsageBitmask & (1 << (int32)ENiagaraScriptUsage::EmitterUpdateScript))
+			ValidStages.Add(MakeShared<FJsonValueString>(TEXT("emitter_update")));
+		if (ScriptData->ModuleUsageBitmask & (1 << (int32)ENiagaraScriptUsage::SystemSpawnScript))
+			ValidStages.Add(MakeShared<FJsonValueString>(TEXT("system_spawn")));
+		if (ScriptData->ModuleUsageBitmask & (1 << (int32)ENiagaraScriptUsage::SystemUpdateScript))
+			ValidStages.Add(MakeShared<FJsonValueString>(TEXT("system_update")));
+		R->SetArrayField(TEXT("valid_stages"), ValidStages);
+
+		if (!ScriptData->Category.IsEmpty())
+			R->SetStringField(TEXT("category"), ScriptData->Category.ToString());
+
+		if (!ScriptData->Description.IsEmpty())
+			R->SetStringField(TEXT("description"), ScriptData->Description.ToString());
+
+		R->SetBoolField(TEXT("is_deprecated"), ScriptData->bDeprecated);
+		R->SetBoolField(TEXT("is_experimental"), (bool)ScriptData->bExperimental);
+		R->SetBoolField(TEXT("is_suggested"), ScriptData->bSuggested);
+	}
+
+	return NA_SuccessObj(R);
+}
+
+// ============================================================================
+// Action: get_scalability_settings — Read scalability from NiagaraEffectType
+// ============================================================================
+FMonolithActionResult FMonolithNiagaraActions::HandleGetScalabilitySettings(const TSharedPtr<FJsonObject>& Params)
+{
+	FString AssetPath = NA_GetAssetPath(Params);
+	if (AssetPath.IsEmpty())
+		return FMonolithActionResult::Error(TEXT("Missing required param: asset_path"));
+
+	UNiagaraEffectType* EffectType = LoadObject<UNiagaraEffectType>(nullptr, *AssetPath);
+	if (!EffectType)
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to load effect type '%s'"), *AssetPath));
+
+	const FNiagaraSystemScalabilitySettingsArray& SSArr = EffectType->GetSystemScalabilitySettings();
+
+	TArray<TSharedPtr<FJsonValue>> SettingsArr;
+	for (int32 i = 0; i < SSArr.Settings.Num(); i++)
+	{
+		const FNiagaraSystemScalabilitySettings& S = SSArr.Settings[i];
+
+		TSharedRef<FJsonObject> SO = MakeShared<FJsonObject>();
+		SO->SetNumberField(TEXT("index"), i);
+		SO->SetNumberField(TEXT("quality_level_mask"), S.Platforms.QualityLevelMask);
+		SO->SetBoolField(TEXT("cull_by_distance"), (bool)S.bCullByDistance);
+		SO->SetNumberField(TEXT("max_distance"), S.MaxDistance);
+		SO->SetBoolField(TEXT("cull_max_instance_count"), (bool)S.bCullMaxInstanceCount);
+		SO->SetNumberField(TEXT("max_instances"), S.MaxInstances);
+		SO->SetBoolField(TEXT("cull_per_system_max_instance_count"), (bool)S.bCullPerSystemMaxInstanceCount);
+		SO->SetNumberField(TEXT("max_system_instances"), S.MaxSystemInstances);
+		SO->SetNumberField(TEXT("max_system_proxies"), S.MaxSystemProxies);
+
+		FString CullProxyStr;
+		switch (S.CullProxyMode)
+		{
+		case ENiagaraCullProxyMode::None: CullProxyStr = TEXT("None"); break;
+		case ENiagaraCullProxyMode::Instanced_Rendered: CullProxyStr = TEXT("Instanced_Rendered"); break;
+		default: CullProxyStr = TEXT("Unknown"); break;
+		}
+		SO->SetStringField(TEXT("cull_proxy_mode"), CullProxyStr);
+
+		SettingsArr.Add(MakeShared<FJsonValueObject>(SO));
+	}
+
+	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
+	R->SetStringField(TEXT("asset_path"), AssetPath);
+	R->SetStringField(TEXT("effect_type"), EffectType->GetName());
+
+	// Top-level effect type properties
+	FString UpdateFreqStr;
+	switch (EffectType->UpdateFrequency)
+	{
+	case ENiagaraScalabilityUpdateFrequency::SpawnOnly: UpdateFreqStr = TEXT("SpawnOnly"); break;
+	case ENiagaraScalabilityUpdateFrequency::Low: UpdateFreqStr = TEXT("Low"); break;
+	case ENiagaraScalabilityUpdateFrequency::Medium: UpdateFreqStr = TEXT("Medium"); break;
+	case ENiagaraScalabilityUpdateFrequency::High: UpdateFreqStr = TEXT("High"); break;
+	case ENiagaraScalabilityUpdateFrequency::Continuous: UpdateFreqStr = TEXT("Continuous"); break;
+	default: UpdateFreqStr = TEXT("Unknown"); break;
+	}
+	R->SetStringField(TEXT("update_frequency"), UpdateFreqStr);
+
+	FString CullReactionStr;
+	switch (EffectType->CullReaction)
+	{
+	case ENiagaraCullReaction::Deactivate: CullReactionStr = TEXT("Deactivate"); break;
+	case ENiagaraCullReaction::DeactivateImmediate: CullReactionStr = TEXT("DeactivateImmediate"); break;
+	case ENiagaraCullReaction::DeactivateResume: CullReactionStr = TEXT("DeactivateResume"); break;
+	case ENiagaraCullReaction::DeactivateImmediateResume: CullReactionStr = TEXT("DeactivateImmediateResume"); break;
+	case ENiagaraCullReaction::PauseResume: CullReactionStr = TEXT("PauseResume"); break;
+	default: CullReactionStr = TEXT("Unknown"); break;
+	}
+	R->SetStringField(TEXT("cull_reaction"), CullReactionStr);
+	R->SetBoolField(TEXT("allow_culling_for_local_players"), EffectType->bAllowCullingForLocalPlayers);
+
+	R->SetNumberField(TEXT("setting_count"), SettingsArr.Num());
+	R->SetArrayField(TEXT("settings"), SettingsArr);
+	return NA_SuccessObj(R);
+}
+
+// ============================================================================
+// Action: set_scalability_settings — Write scalability on NiagaraEffectType
+// ============================================================================
+FMonolithActionResult FMonolithNiagaraActions::HandleSetScalabilitySettings(const TSharedPtr<FJsonObject>& Params)
+{
+	FString AssetPath = NA_GetAssetPath(Params);
+	if (AssetPath.IsEmpty())
+		return FMonolithActionResult::Error(TEXT("Missing required param: asset_path"));
+
+	UNiagaraEffectType* EffectType = LoadObject<UNiagaraEffectType>(nullptr, *AssetPath);
+	if (!EffectType)
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to load effect type '%s'"), *AssetPath));
+
+	const TArray<TSharedPtr<FJsonValue>>& SettingsJsonArr = Params->GetArrayField(TEXT("settings"));
+	if (SettingsJsonArr.Num() == 0)
+		return FMonolithActionResult::Error(TEXT("'settings' array is empty"));
+
+	GEditor->BeginTransaction(NSLOCTEXT("Monolith", "SetScalability", "Set Scalability Settings"));
+	EffectType->Modify();
+
+	TArray<FNiagaraSystemScalabilitySettings> NewSettings;
+	for (const TSharedPtr<FJsonValue>& SettingVal : SettingsJsonArr)
+	{
+		const TSharedPtr<FJsonObject>* SettingObjPtr = nullptr;
+		if (!SettingVal->TryGetObject(SettingObjPtr) || !SettingObjPtr || !(*SettingObjPtr).IsValid())
+			continue;
+
+		const TSharedPtr<FJsonObject>& SO = *SettingObjPtr;
+
+		FNiagaraSystemScalabilitySettings S;
+
+		// Build platform set from quality levels
+		if (SO->HasField(TEXT("quality_levels")))
+		{
+			int32 Mask = 0;
+			const TArray<TSharedPtr<FJsonValue>>& QLArr = SO->GetArrayField(TEXT("quality_levels"));
+			for (const TSharedPtr<FJsonValue>& QL : QLArr)
+			{
+				int32 Level = (int32)QL->AsNumber();
+				if (Level >= 0 && Level <= 4)
+					Mask |= (1 << Level);
+			}
+			S.Platforms = FNiagaraPlatformSet(Mask);
+		}
+		else if (SO->HasField(TEXT("quality_level_mask")))
+		{
+			S.Platforms = FNiagaraPlatformSet((int32)SO->GetNumberField(TEXT("quality_level_mask")));
+		}
+		else
+		{
+			// Default: all quality levels
+			S.Platforms = FNiagaraPlatformSet(INDEX_NONE);
+		}
+
+		if (SO->HasField(TEXT("max_distance")))
+		{
+			S.bCullByDistance = true;
+			S.MaxDistance = (float)SO->GetNumberField(TEXT("max_distance"));
+		}
+		if (SO->HasField(TEXT("max_instances")))
+		{
+			S.bCullMaxInstanceCount = true;
+			S.MaxInstances = (int32)SO->GetNumberField(TEXT("max_instances"));
+		}
+		if (SO->HasField(TEXT("max_system_instances")))
+		{
+			S.bCullPerSystemMaxInstanceCount = true;
+			S.MaxSystemInstances = (int32)SO->GetNumberField(TEXT("max_system_instances"));
+		}
+		if (SO->HasField(TEXT("max_system_proxies")))
+		{
+			S.MaxSystemProxies = (int32)SO->GetNumberField(TEXT("max_system_proxies"));
+		}
+
+		NewSettings.Add(S);
+	}
+
+	EffectType->SystemScalabilitySettings.Settings = NewSettings;
+
+	GEditor->EndTransaction();
+	EffectType->MarkPackageDirty();
+
+#if WITH_EDITOR
+	EffectType->PostEditChange();
+#endif
+
+	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
+	R->SetStringField(TEXT("asset_path"), AssetPath);
+	R->SetNumberField(TEXT("setting_count"), NewSettings.Num());
+	return NA_SuccessObj(R);
+}
+
+// ============================================================================
+// Action: list_systems — Search/list NiagaraSystem assets (clone of list_module_scripts)
+// ============================================================================
+FMonolithActionResult FMonolithNiagaraActions::HandleListSystems(const TSharedPtr<FJsonObject>& Params)
+{
+	FString Search = Params->HasField(TEXT("search")) ? Params->GetStringField(TEXT("search")) : TEXT("");
+	FString PathFilter = Params->HasField(TEXT("path")) ? Params->GetStringField(TEXT("path")) : TEXT("");
+	int32 Limit = Params->HasField(TEXT("limit")) ? static_cast<int32>(Params->GetNumberField(TEXT("limit"))) : 50;
+
+	IAssetRegistry& AR = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry")).Get();
+
+	FARFilter Filter;
+	Filter.ClassPaths.Add(UNiagaraSystem::StaticClass()->GetClassPathName());
+	Filter.bRecursiveClasses = true;
+	Filter.bRecursivePaths = true;
+
+	if (!PathFilter.IsEmpty())
+	{
+		Filter.PackagePaths.Add(FName(*PathFilter));
+	}
+
+	TArray<FAssetData> Assets;
+	AR.GetAssets(Filter, Assets);
+
+	TArray<TSharedPtr<FJsonValue>> Results;
+	for (const FAssetData& Asset : Assets)
+	{
+		FString AssetName = Asset.AssetName.ToString();
+		FString PackagePath = Asset.GetSoftObjectPath().ToString();
+
+		// Filter by search keyword
+		if (!Search.IsEmpty())
+		{
+			TArray<FString> Tokens;
+			Search.ParseIntoArray(Tokens, TEXT(" "), true);
+			bool bAllMatch = true;
+			for (const FString& Token : Tokens)
+			{
+				if (!AssetName.Contains(Token, ESearchCase::IgnoreCase)
+					&& !PackagePath.Contains(Token, ESearchCase::IgnoreCase))
+				{
+					bAllMatch = false;
+					break;
+				}
+			}
+			if (!bAllMatch) continue;
+		}
+
+		TSharedRef<FJsonObject> Entry = MakeShared<FJsonObject>();
+		Entry->SetStringField(TEXT("name"), AssetName);
+		Entry->SetStringField(TEXT("path"), PackagePath);
+
+		// Try to include effect type name if the system is loaded in memory
+		UNiagaraSystem* Sys = FindObject<UNiagaraSystem>(nullptr, *PackagePath);
+		if (Sys)
+		{
+			UNiagaraEffectType* ET = Sys->GetEffectType();
+			if (ET)
+			{
+				Entry->SetStringField(TEXT("effect_type"), ET->GetName());
+			}
+		}
+
+		Results.Add(MakeShared<FJsonValueObject>(Entry));
+		if (Results.Num() >= Limit) break;
+	}
+
+	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
+	R->SetNumberField(TEXT("count"), Results.Num());
+	R->SetNumberField(TEXT("total_scanned"), Assets.Num());
+	R->SetArrayField(TEXT("systems"), Results);
+	if (Search.IsEmpty() && Results.Num() >= Limit)
+	{
+		R->SetStringField(TEXT("note"), TEXT("Results truncated. Use 'search' to narrow down, or increase 'limit'."));
+	}
+	return NA_SuccessObj(R);
+}
+
+// ============================================================================
+// Phase 10: Low Priority & QoL
+// ============================================================================
+
+// ============================================================================
+// Action: duplicate_module
+// Composite: add_module (same script) + clone_module_overrides (copy all overrides)
+// ============================================================================
+FMonolithActionResult FMonolithNiagaraActions::HandleDuplicateModule(const TSharedPtr<FJsonObject>& Params)
+{
+	FString SystemPath = NA_GetAssetPath(Params);
+	FString SrcEmitter = Params->GetStringField(TEXT("source_emitter"));
+	FString SrcModuleGuid = Params->GetStringField(TEXT("source_module_node"));
+
+	if (SystemPath.IsEmpty() || SrcEmitter.IsEmpty() || SrcModuleGuid.IsEmpty())
+		return FMonolithActionResult::Error(TEXT("asset_path, source_emitter, and source_module_node are required"));
+
+	FString TgtEmitter = Params->HasField(TEXT("target_emitter")) ? Params->GetStringField(TEXT("target_emitter")) : SrcEmitter;
+	int32 TgtIndex = Params->HasField(TEXT("target_index")) ? static_cast<int32>(Params->GetNumberField(TEXT("target_index"))) : -1;
+
+	// Load system and find source module
+	UNiagaraSystem* System = LoadSystem(SystemPath);
+	if (!System) return FMonolithActionResult::Error(TEXT("Failed to load system"));
+
+	ENiagaraScriptUsage SrcUsage;
+	FGuid SrcUsageId;
+	UNiagaraNodeFunctionCall* SrcNode = FindModuleNode(System, SrcEmitter, SrcModuleGuid, &SrcUsage, &SrcUsageId);
+	if (!SrcNode) return FMonolithActionResult::Error(TEXT("Source module node not found"));
+
+	// Get the script path from the source module
+	if (!SrcNode->FunctionScript)
+		return FMonolithActionResult::Error(TEXT("Source module has no script"));
+	FString ScriptPath = SrcNode->FunctionScript->GetPathName();
+
+	// Determine target usage
+	FString TgtUsageStr;
+	if (Params->HasField(TEXT("target_usage")))
+	{
+		TgtUsageStr = Params->GetStringField(TEXT("target_usage"));
+	}
+	else
+	{
+		TgtUsageStr = UsageToString(SrcUsage);
+	}
+
+	// Step 1: Add the module with the same script
+	TSharedRef<FJsonObject> AddParams = MakeShared<FJsonObject>();
+	AddParams->SetStringField(TEXT("asset_path"), SystemPath);
+	AddParams->SetStringField(TEXT("emitter"), TgtEmitter);
+	AddParams->SetStringField(TEXT("usage"), TgtUsageStr);
+	AddParams->SetStringField(TEXT("module_script"), ScriptPath);
+	if (TgtIndex >= 0) AddParams->SetNumberField(TEXT("index"), TgtIndex);
+	if (Params->HasField(TEXT("target_stage_name"))) AddParams->SetStringField(TEXT("stage_name"), Params->GetStringField(TEXT("target_stage_name")));
+	if (Params->HasField(TEXT("usage_id"))) AddParams->SetStringField(TEXT("usage_id"), Params->GetStringField(TEXT("usage_id")));
+	if (Params->HasField(TEXT("stage_index"))) AddParams->SetNumberField(TEXT("stage_index"), Params->GetNumberField(TEXT("stage_index")));
+	if (SrcUsage == ENiagaraScriptUsage::ParticleSimulationStageScript && !Params->HasField(TEXT("usage_id"))
+		&& !Params->HasField(TEXT("target_stage_name")) && !Params->HasField(TEXT("stage_index")) && SrcUsageId.IsValid())
+	{
+		AddParams->SetStringField(TEXT("usage_id"), SrcUsageId.ToString());
+	}
+
+	FMonolithActionResult AddResult = HandleAddModule(AddParams);
+	if (!AddResult.bSuccess)
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to add module: %s"), *AddResult.ErrorMessage));
+
+	FString NewNodeGuid = AddResult.Result->GetStringField(TEXT("node_guid"));
+
+	// Step 2: Clone overrides from source to new module
+	TSharedRef<FJsonObject> CloneParams = MakeShared<FJsonObject>();
+	CloneParams->SetStringField(TEXT("asset_path"), SystemPath);
+	CloneParams->SetStringField(TEXT("source_emitter"), SrcEmitter);
+	CloneParams->SetStringField(TEXT("source_module"), SrcModuleGuid);
+	CloneParams->SetStringField(TEXT("target_emitter"), TgtEmitter);
+	CloneParams->SetStringField(TEXT("target_module"), NewNodeGuid);
+
+	FMonolithActionResult CloneResult = HandleCloneModuleOverrides(CloneParams);
+
+	// Build result
+	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
+	R->SetBoolField(TEXT("success"), true);
+	R->SetStringField(TEXT("new_node_guid"), NewNodeGuid);
+	R->SetStringField(TEXT("script"), ScriptPath);
+	R->SetStringField(TEXT("target_emitter"), TgtEmitter);
+	R->SetStringField(TEXT("target_usage"), TgtUsageStr);
+	if (CloneResult.bSuccess && CloneResult.Result.IsValid())
+	{
+		R->SetNumberField(TEXT("cloned_overrides"), CloneResult.Result->GetNumberField(TEXT("cloned_count")));
+		R->SetNumberField(TEXT("skipped_overrides"), CloneResult.Result->GetNumberField(TEXT("skipped_count")));
+	}
+	else
+	{
+		R->SetStringField(TEXT("clone_warning"), FString::Printf(TEXT("Module added but override cloning failed: %s"), *CloneResult.ErrorMessage));
+	}
+	return NA_SuccessObj(R);
+}
+
+// ============================================================================
+// Action: get_emitter_parent
+// Read-only: returns the parent emitter asset path, or null if no parent
+// ============================================================================
+FMonolithActionResult FMonolithNiagaraActions::HandleGetEmitterParent(const TSharedPtr<FJsonObject>& Params)
+{
+	FString SystemPath = NA_GetAssetPath(Params);
+	FString EmitterHandleId = Params->GetStringField(TEXT("emitter"));
+
+	if (SystemPath.IsEmpty() || EmitterHandleId.IsEmpty())
+		return FMonolithActionResult::Error(TEXT("asset_path and emitter are required"));
+
+	UNiagaraSystem* System = LoadSystem(SystemPath);
+	if (!System) return FMonolithActionResult::Error(TEXT("Failed to load system"));
+
+	int32 EIdx = FindEmitterHandleIndex(System, EmitterHandleId);
+	if (EIdx == INDEX_NONE) return FMonolithActionResult::Error(TEXT("Emitter not found"));
+
+	const FNiagaraEmitterHandle& Handle = System->GetEmitterHandles()[EIdx];
+	FVersionedNiagaraEmitter VersionedEmitter = Handle.GetInstance();
+	if (!VersionedEmitter.Emitter) return FMonolithActionResult::Error(TEXT("Emitter instance is null"));
+
+	const FVersionedNiagaraEmitterData* ED = VersionedEmitter.GetEmitterData();
+	if (!ED) return FMonolithActionResult::Error(TEXT("Emitter data is null"));
+
+	FVersionedNiagaraEmitter Parent = ED->GetParent();
+
+	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
+	R->SetStringField(TEXT("emitter"), Handle.GetName().ToString());
+
+	if (Parent.Emitter)
+	{
+		R->SetStringField(TEXT("parent_path"), Parent.Emitter->GetPathName());
+		R->SetStringField(TEXT("parent_name"), Parent.Emitter->GetName());
+		R->SetStringField(TEXT("parent_version"), Parent.Version.ToString());
+		R->SetBoolField(TEXT("has_parent"), true);
+	}
+	else
+	{
+		R->SetBoolField(TEXT("has_parent"), false);
+	}
+	return NA_SuccessObj(R);
+}
+
+// ============================================================================
+// Action: rename_user_parameter
+// Renames a user parameter and updates all module input bindings that reference it.
+// WARNING: Custom HLSL modules with string references to "User.OldName" will NOT be caught.
+// ============================================================================
+FMonolithActionResult FMonolithNiagaraActions::HandleRenameUserParameter(const TSharedPtr<FJsonObject>& Params)
+{
+	FString SystemPath = NA_GetAssetPath(Params);
+	FString OldName = Params->GetStringField(TEXT("old_name"));
+	FString NewName = Params->GetStringField(TEXT("new_name"));
+
+	if (SystemPath.IsEmpty() || OldName.IsEmpty() || NewName.IsEmpty())
+		return FMonolithActionResult::Error(TEXT("asset_path, old_name, and new_name are required"));
+
+	// Strip User. prefix for store lookups
+	FString OldSearch = OldName;
+	if (OldSearch.StartsWith(TEXT("User."))) OldSearch = OldSearch.Mid(5);
+	FString NewSearch = NewName;
+	if (NewSearch.StartsWith(TEXT("User."))) NewSearch = NewSearch.Mid(5);
+
+	if (OldSearch.Equals(NewSearch, ESearchCase::IgnoreCase))
+		return FMonolithActionResult::Error(TEXT("Old and new names are the same"));
+
+	UNiagaraSystem* System = LoadSystem(SystemPath);
+	if (!System) return FMonolithActionResult::Error(TEXT("Failed to load system"));
+
+	// Find the parameter in the user store
+	FNiagaraUserRedirectionParameterStore& US = System->GetExposedParameters();
+	TArray<FNiagaraVariable> UP;
+	US.GetUserParameters(UP);
+
+	FNiagaraVariable FoundVar;
+	bool bFound = false;
+	for (const FNiagaraVariable& P : UP)
+	{
+		if (P.GetName().ToString().Equals(OldSearch, ESearchCase::IgnoreCase))
+		{
+			FoundVar = P;
+			bFound = true;
+			break;
+		}
+	}
+	if (!bFound)
+		return FMonolithActionResult::Error(FString::Printf(TEXT("User parameter '%s' not found"), *OldName));
+
+	// Check new name doesn't already exist
+	for (const FNiagaraVariable& P : UP)
+	{
+		if (P.GetName().ToString().Equals(NewSearch, ESearchCase::IgnoreCase))
+			return FMonolithActionResult::Error(FString::Printf(TEXT("Parameter '%s' already exists"), *NewName));
+	}
+
+	FNiagaraTypeDefinition TD = FoundVar.GetType();
+	FString OldBindingName = FString::Printf(TEXT("User.%s"), *OldSearch);
+	FString NewBindingName = FString::Printf(TEXT("User.%s"), *NewSearch);
+
+	GEditor->BeginTransaction(NSLOCTEXT("Monolith", "RenameUP", "Rename User Parameter"));
+	System->Modify();
+
+	// Step 1: Add new parameter with same type
+	FNiagaraVariable NewVar = MakeUserVariable(NewSearch, TD);
+	NewVar.AllocateData();
+	// Copy raw data from old param
+	if (FoundVar.IsDataAllocated() && FoundVar.GetSizeInBytes() == NewVar.GetSizeInBytes())
+	{
+		FMemory::Memcpy(NewVar.GetData(), FoundVar.GetData(), FoundVar.GetSizeInBytes());
+	}
+	US.AddParameter(NewVar, true, true);
+
+	// Step 2: Walk all emitter graphs — find module bindings that reference old parameter
+	int32 UpdatedBindings = 0;
+	TArray<FString> Warnings;
+
+	for (int32 EIdx = 0; EIdx < System->GetEmitterHandles().Num(); EIdx++)
+	{
+		const FNiagaraEmitterHandle& Handle = System->GetEmitterHandles()[EIdx];
+		FString EmitterName = Handle.GetName().ToString();
+		FVersionedNiagaraEmitterData* ED = Handle.GetEmitterData();
+		if (!ED) continue;
+
+		// Check all script stages for this emitter
+		TArray<ENiagaraScriptUsage> Usages = {
+			ENiagaraScriptUsage::EmitterSpawnScript,
+			ENiagaraScriptUsage::EmitterUpdateScript,
+			ENiagaraScriptUsage::ParticleSpawnScript,
+			ENiagaraScriptUsage::ParticleUpdateScript
+		};
+
+		for (ENiagaraScriptUsage Usage : Usages)
+		{
+			UNiagaraNodeOutput* OutputNode = FindOutputNode(System, EmitterName, Usage);
+			if (!OutputNode) continue;
+
+			TArray<UNiagaraNodeFunctionCall*> ModuleNodes;
+			MonolithNiagaraHelpers::GetOrderedModuleNodes(*OutputNode, ModuleNodes);
+
+			for (UNiagaraNodeFunctionCall* ModNode : ModuleNodes)
+			{
+				if (!ModNode) continue;
+
+				// Check upstream override node for binding pins linked to NiagaraNodeInput
+				UEdGraphPin* PMInput = MonolithNiagaraHelpers::GetParameterMapPin(*ModNode, EGPD_Input);
+				if (!PMInput || PMInput->LinkedTo.Num() == 0) continue;
+
+				UEdGraphNode* OverrideNode = PMInput->LinkedTo[0]->GetOwningNode();
+				if (!OverrideNode || Cast<UNiagaraNodeFunctionCall>(OverrideNode)) continue;
+
+				for (UEdGraphPin* Pin : OverrideNode->Pins)
+				{
+					if (Pin->Direction != EGPD_Input) continue;
+					if (Pin->LinkedTo.Num() == 0) continue;
+
+					UNiagaraNodeInput* InputNode = Cast<UNiagaraNodeInput>(Pin->LinkedTo[0]->GetOwningNode());
+					if (!InputNode) continue;
+
+					FString BoundName = InputNode->Input.GetName().ToString();
+					if (BoundName.Equals(OldBindingName, ESearchCase::IgnoreCase))
+					{
+						// Update the binding to point to new parameter
+						InputNode->Modify();
+						FNiagaraVariable NewInput = InputNode->Input;
+						NewInput.SetName(FName(*NewBindingName));
+						InputNode->Input = NewInput;
+						UpdatedBindings++;
+					}
+				}
+			}
+		}
+	}
+
+	// Also check system-level scripts
+	{
+		TArray<ENiagaraScriptUsage> SysUsages = {
+			ENiagaraScriptUsage::SystemSpawnScript,
+			ENiagaraScriptUsage::SystemUpdateScript
+		};
+		for (ENiagaraScriptUsage Usage : SysUsages)
+		{
+			UNiagaraNodeOutput* OutputNode = FindOutputNode(System, TEXT(""), Usage);
+			if (!OutputNode) continue;
+
+			TArray<UNiagaraNodeFunctionCall*> ModuleNodes;
+			MonolithNiagaraHelpers::GetOrderedModuleNodes(*OutputNode, ModuleNodes);
+
+			for (UNiagaraNodeFunctionCall* ModNode : ModuleNodes)
+			{
+				if (!ModNode) continue;
+				UEdGraphPin* PMInput = MonolithNiagaraHelpers::GetParameterMapPin(*ModNode, EGPD_Input);
+				if (!PMInput || PMInput->LinkedTo.Num() == 0) continue;
+
+				UEdGraphNode* OverrideNode = PMInput->LinkedTo[0]->GetOwningNode();
+				if (!OverrideNode || Cast<UNiagaraNodeFunctionCall>(OverrideNode)) continue;
+
+				for (UEdGraphPin* Pin : OverrideNode->Pins)
+				{
+					if (Pin->Direction != EGPD_Input || Pin->LinkedTo.Num() == 0) continue;
+					UNiagaraNodeInput* InputNode = Cast<UNiagaraNodeInput>(Pin->LinkedTo[0]->GetOwningNode());
+					if (!InputNode) continue;
+
+					FString BoundName = InputNode->Input.GetName().ToString();
+					if (BoundName.Equals(OldBindingName, ESearchCase::IgnoreCase))
+					{
+						InputNode->Modify();
+						FNiagaraVariable NewInput = InputNode->Input;
+						NewInput.SetName(FName(*NewBindingName));
+						InputNode->Input = NewInput;
+						UpdatedBindings++;
+					}
+				}
+			}
+		}
+	}
+
+	// Step 3: Remove old parameter
+	US.RemoveParameter(FoundVar);
+
+	GEditor->EndTransaction();
+	System->RequestCompile(false);
+
+	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
+	R->SetBoolField(TEXT("success"), true);
+	R->SetStringField(TEXT("old_name"), OldBindingName);
+	R->SetStringField(TEXT("new_name"), NewBindingName);
+	R->SetStringField(TEXT("type"), TD.GetName());
+	R->SetNumberField(TEXT("updated_bindings"), UpdatedBindings);
+	if (Warnings.Num() > 0)
+	{
+		TArray<TSharedPtr<FJsonValue>> WarnArr;
+		for (const FString& W : Warnings) WarnArr.Add(MakeShared<FJsonValueString>(W));
+		R->SetArrayField(TEXT("warnings"), WarnArr);
+	}
+	R->SetStringField(TEXT("note"), TEXT("Custom HLSL modules referencing 'User.OldName' in string form are NOT automatically updated"));
+	return NA_SuccessObj(R);
+}
+
+// ============================================================================
+// Tranche 2 (#64): read-only Search & Discovery + per-system DI
+//
+// All seven actions are pure read-only traversal. Shared building blocks (all verified in-tree
+// and re-confirmed against the UE 5.7 offline source index):
+//   - ARFilter over UNiagaraSystem::StaticClass()->GetClassPathName()  (clone of HandleListSystems)
+//   - UNiagaraSystem::GetExposedParameters() -> FNiagaraUserRedirectionParameterStore&
+//        .ReadParameterVariables() -> TArrayView<const FNiagaraVariableWithOffset>   (cf. line ~233)
+//   - UNiagaraSystem::GetEmitterHandles() -> const TArray<FNiagaraEmitterHandle>&
+//        FNiagaraEmitterHandle::GetEmitterData() -> FVersionedNiagaraEmitterData*
+//        ED->SimTarget (ENiagaraSimTarget), ED->GetRenderers(), ED->GraphSource (UNiagaraScriptSource*)
+//   - Asset-time renderer material extraction by concrete-type cast: Sprite/Ribbon ->Material,
+//        Mesh ->OverrideMaterials[].ExplicitMat   (cf. lines ~8069, ~8620)
+//   - FNiagaraDataInterfaceUtilities::ForEachDataInterface(const UNiagaraSystem*, lambda) (header :43)
+//   - IAssetRegistry::GetReferencers(FName PackageName, TArray<FName>&, ...) (IAssetRegistry.h:592)
+// ============================================================================
+
+namespace
+{
+	// Build the AR + ARFilter for NiagaraSystem assets, optionally restricted to a content folder.
+	IAssetRegistry& GetNiagaraSystemFilter(const FString& FolderFilter, FARFilter& OutFilter)
+	{
+		IAssetRegistry& AR = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry")).Get();
+		OutFilter.ClassPaths.Add(UNiagaraSystem::StaticClass()->GetClassPathName());
+		OutFilter.bRecursiveClasses = true;
+		OutFilter.bRecursivePaths = true;
+		if (!FolderFilter.IsEmpty())
+		{
+			OutFilter.PackagePaths.Add(FName(*FolderFilter));
+		}
+		return AR;
+	}
+
+	FString ReadFolderFilter(const TSharedPtr<FJsonObject>& Params)
+	{
+		return Params->HasField(TEXT("folder")) ? Params->GetStringField(TEXT("folder")) : TEXT("");
+	}
+
+	int32 ReadLimit(const TSharedPtr<FJsonObject>& Params, int32 Default)
+	{
+		return Params->HasField(TEXT("limit")) ? static_cast<int32>(Params->GetNumberField(TEXT("limit"))) : Default;
+	}
+
+	// Extract the material referenced by a renderer-properties object at asset time (no runtime instance).
+	// Mirrors the proven Sprite/Ribbon/Mesh extraction at lines ~8069 / ~8620.
+	UMaterialInterface* GetRendererMaterialAssetTime(UNiagaraRendererProperties* Rend)
+	{
+		if (!Rend) return nullptr;
+		if (UNiagaraSpriteRendererProperties* S = Cast<UNiagaraSpriteRendererProperties>(Rend)) return S->Material;
+		if (UNiagaraRibbonRendererProperties* Rib = Cast<UNiagaraRibbonRendererProperties>(Rend)) return Rib->Material;
+		if (UNiagaraMeshRendererProperties* MR = Cast<UNiagaraMeshRendererProperties>(Rend))
+		{
+			if (MR->OverrideMaterials.Num() > 0 && MR->OverrideMaterials[0].ExplicitMat)
+			{
+				return MR->OverrideMaterials[0].ExplicitMat;
+			}
+		}
+		return nullptr;
+	}
+
+	// Collect the set of module-script asset paths used across all emitter graphs of a system.
+	// Used as the structural fingerprint for find_similar_systems / query_niagara has_module.
+	void CollectSystemModulePaths(UNiagaraSystem* System, TSet<FString>& OutModulePaths)
+	{
+		if (!System) return;
+		TSet<UNiagaraGraph*> Visited;
+		for (const FNiagaraEmitterHandle& Handle : System->GetEmitterHandles())
+		{
+			const FVersionedNiagaraEmitterData* ED = Handle.GetEmitterData();
+			if (!ED) continue;
+			UNiagaraScriptSource* Source = Cast<UNiagaraScriptSource>(ED->GraphSource);
+			if (!Source || !Source->NodeGraph) continue;
+			UNiagaraGraph* Graph = Source->NodeGraph;
+			if (Visited.Contains(Graph)) continue;
+			Visited.Add(Graph);
+			for (UEdGraphNode* N : Graph->Nodes)
+			{
+				UNiagaraNodeFunctionCall* FN = Cast<UNiagaraNodeFunctionCall>(N);
+				if (FN && FN->FunctionScript)
+				{
+					OutModulePaths.Add(FN->FunctionScript->GetPathName());
+				}
+			}
+		}
+	}
+
+	// Collect the set of renderer class names across all emitters of a system.
+	void CollectSystemRendererClasses(UNiagaraSystem* System, TSet<FString>& OutRendererClasses)
+	{
+		if (!System) return;
+		for (const FNiagaraEmitterHandle& Handle : System->GetEmitterHandles())
+		{
+			const FVersionedNiagaraEmitterData* ED = Handle.GetEmitterData();
+			if (!ED) continue;
+			for (UNiagaraRendererProperties* Rend : ED->GetRenderers())
+			{
+				if (Rend) OutRendererClasses.Add(Rend->GetClass()->GetName());
+			}
+		}
+	}
+
+	// Jaccard similarity of two string sets: |A n B| / |A u B| (empty/empty -> 1.0).
+	double JaccardSimilarity(const TSet<FString>& A, const TSet<FString>& B)
+	{
+		if (A.Num() == 0 && B.Num() == 0) return 1.0;
+		int32 Inter = 0;
+		for (const FString& E : A) { if (B.Contains(E)) Inter++; }
+		const int32 Uni = A.Num() + B.Num() - Inter;
+		return Uni > 0 ? static_cast<double>(Inter) / static_cast<double>(Uni) : 0.0;
+	}
+}
+
+// ----------------------------------------------------------------------------
+// search_by_parameter — systems exposing a user parameter matching a name (and optional type)
+// ----------------------------------------------------------------------------
+FMonolithActionResult FMonolithNiagaraActions::HandleSearchByParameter(const TSharedPtr<FJsonObject>& Params)
+{
+	const FString ParamQuery = Params->HasField(TEXT("parameter_name")) ? Params->GetStringField(TEXT("parameter_name")) : TEXT("");
+	if (ParamQuery.IsEmpty()) return FMonolithActionResult::Error(TEXT("Missing required field: parameter_name"));
+	const FString TypeQuery = Params->HasField(TEXT("parameter_type")) ? Params->GetStringField(TEXT("parameter_type")) : TEXT("");
+	const FString Folder = ReadFolderFilter(Params);
+	const int32 Limit = ReadLimit(Params, 50);
+
+	FARFilter Filter;
+	IAssetRegistry& AR = GetNiagaraSystemFilter(Folder, Filter);
+	TArray<FAssetData> Assets;
+	AR.GetAssets(Filter, Assets);
+
+	TArray<TSharedPtr<FJsonValue>> Results;
+	for (const FAssetData& Asset : Assets)
+	{
+		const FString PackagePath = Asset.GetSoftObjectPath().ToString();
+		UNiagaraSystem* Sys = LoadObject<UNiagaraSystem>(nullptr, *PackagePath);
+		if (!Sys) continue;
+
+		FNiagaraUserRedirectionParameterStore& US = Sys->GetExposedParameters();
+		TArrayView<const FNiagaraVariableWithOffset> Vars = US.ReadParameterVariables();
+		for (const FNiagaraVariableWithOffset& VWO : Vars)
+		{
+			const FNiagaraVariable& V = VWO; // upcast (matches in-tree idiom at line ~1756)
+			const FString VarName = V.GetName().ToString();
+			if (!VarName.Contains(ParamQuery, ESearchCase::IgnoreCase)) continue;
+
+			const FString VarType = V.GetType().GetName();
+			if (!TypeQuery.IsEmpty() && !VarType.Contains(TypeQuery, ESearchCase::IgnoreCase)) continue;
+
+			TSharedRef<FJsonObject> Entry = MakeShared<FJsonObject>();
+			Entry->SetStringField(TEXT("path"), PackagePath);
+			Entry->SetStringField(TEXT("param_name"), VarName);
+			Entry->SetStringField(TEXT("param_type"), VarType);
+			Results.Add(MakeShared<FJsonValueObject>(Entry));
+			break; // one hit per system is enough
+		}
+		if (Results.Num() >= Limit) break;
+	}
+
+	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
+	R->SetStringField(TEXT("parameter_name"), ParamQuery);
+	R->SetNumberField(TEXT("count"), Results.Num());
+	R->SetArrayField(TEXT("systems"), Results);
+	return NA_SuccessObj(R);
+}
+
+// ----------------------------------------------------------------------------
+// search_by_data_interface — systems using a DI whose class name matches the query
+// ----------------------------------------------------------------------------
+FMonolithActionResult FMonolithNiagaraActions::HandleSearchByDataInterface(const TSharedPtr<FJsonObject>& Params)
+{
+	const FString DIQuery = Params->HasField(TEXT("di_class")) ? Params->GetStringField(TEXT("di_class")) : TEXT("");
+	if (DIQuery.IsEmpty()) return FMonolithActionResult::Error(TEXT("Missing required field: di_class"));
+	const FString Folder = ReadFolderFilter(Params);
+	const int32 Limit = ReadLimit(Params, 50);
+
+	FARFilter Filter;
+	IAssetRegistry& AR = GetNiagaraSystemFilter(Folder, Filter);
+	TArray<FAssetData> Assets;
+	AR.GetAssets(Filter, Assets);
+
+	TArray<TSharedPtr<FJsonValue>> Results;
+	for (const FAssetData& Asset : Assets)
+	{
+		const FString PackagePath = Asset.GetSoftObjectPath().ToString();
+		UNiagaraSystem* Sys = LoadObject<UNiagaraSystem>(nullptr, *PackagePath);
+		if (!Sys) continue;
+
+		bool bMatched = false;
+		FString MatchedClass;
+		// Asset-time overload (NiagaraDataInterfaceUtilities.h:43). Return false to stop early.
+		FNiagaraDataInterfaceUtilities::ForEachDataInterface(Sys,
+			[&DIQuery, &bMatched, &MatchedClass](const FNiagaraDataInterfaceUtilities::FDataInterfaceUsageContext& Ctx) -> bool
+			{
+				if (Ctx.DataInterface)
+				{
+					const FString ClassName = Ctx.DataInterface->GetClass()->GetName();
+					if (ClassName.Contains(DIQuery, ESearchCase::IgnoreCase))
+					{
+						bMatched = true;
+						MatchedClass = ClassName;
+						return false; // stop iterating this system
+					}
+				}
+				return true; // continue
+			});
+
+		if (bMatched)
+		{
+			TSharedRef<FJsonObject> Entry = MakeShared<FJsonObject>();
+			Entry->SetStringField(TEXT("path"), PackagePath);
+			Entry->SetStringField(TEXT("di_class"), MatchedClass);
+			Results.Add(MakeShared<FJsonValueObject>(Entry));
+		}
+		if (Results.Num() >= Limit) break;
+	}
+
+	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
+	R->SetStringField(TEXT("di_class"), DIQuery);
+	R->SetNumberField(TEXT("count"), Results.Num());
+	R->SetArrayField(TEXT("systems"), Results);
+	return NA_SuccessObj(R);
+}
+
+// ----------------------------------------------------------------------------
+// query_niagara — deterministic structured-filter DSL over all systems
+//   Conditions (AND): emitters>N / emitters<N / emitters=N, sim_target=GPU|CPU, has_renderer=<name>
+//   Separators: comma and/or the literal "AND" (case-insensitive). NOT natural language.
+// ----------------------------------------------------------------------------
+FMonolithActionResult FMonolithNiagaraActions::HandleQueryNiagara(const TSharedPtr<FJsonObject>& Params)
+{
+	const FString QueryString = Params->HasField(TEXT("query_string")) ? Params->GetStringField(TEXT("query_string")) : TEXT("");
+	if (QueryString.IsEmpty()) return FMonolithActionResult::Error(TEXT("Missing required field: query_string"));
+	const FString Folder = ReadFolderFilter(Params);
+	const int32 Limit = ReadLimit(Params, 50);
+
+	// Parse conditions. Normalize "AND" to comma, then split on comma.
+	FString Normalized = QueryString;
+	Normalized.ReplaceInline(TEXT(" AND "), TEXT(","), ESearchCase::IgnoreCase);
+	Normalized.ReplaceInline(TEXT(" and "), TEXT(","), ESearchCase::IgnoreCase);
+	TArray<FString> RawConds;
+	Normalized.ParseIntoArray(RawConds, TEXT(","), true);
+
+	struct FCond { FString Key; FString Op; FString Value; };
+	TArray<FCond> Conds;
+	for (FString Raw : RawConds)
+	{
+		Raw.TrimStartAndEndInline();
+		if (Raw.IsEmpty()) continue;
+		FString Op;
+		int32 OpIdx = INDEX_NONE;
+		// Check multi-char operators before single-char so ">=" isn't truncated to ">".
+		for (const TCHAR* Candidate : { TEXT(">="), TEXT("<="), TEXT(">"), TEXT("<"), TEXT("=") })
+		{
+			if (Raw.Contains(Candidate, ESearchCase::CaseSensitive))
+			{
+				OpIdx = Raw.Find(Candidate, ESearchCase::CaseSensitive);
+				Op = Candidate;
+				break;
+			}
+		}
+		if (OpIdx == INDEX_NONE) continue; // malformed condition skipped
+		FCond C;
+		C.Key = Raw.Left(OpIdx).TrimStartAndEnd().ToLower();
+		C.Op = Op;
+		C.Value = Raw.Mid(OpIdx + Op.Len()).TrimStartAndEnd();
+		Conds.Add(C);
+	}
+
+	if (Conds.Num() == 0)
+	{
+		return FMonolithActionResult::Error(TEXT("No valid conditions parsed. Supported: emitters>N / emitters<N / emitters=N, sim_target=GPU|CPU, has_renderer=<name>"));
+	}
+
+	FARFilter Filter;
+	IAssetRegistry& AR = GetNiagaraSystemFilter(Folder, Filter);
+	TArray<FAssetData> Assets;
+	AR.GetAssets(Filter, Assets);
+
+	TArray<TSharedPtr<FJsonValue>> Matches;
+	for (const FAssetData& Asset : Assets)
+	{
+		const FString PackagePath = Asset.GetSoftObjectPath().ToString();
+		UNiagaraSystem* Sys = LoadObject<UNiagaraSystem>(nullptr, *PackagePath);
+		if (!Sys) continue;
+
+		const int32 EmitterCount = Sys->GetEmitterHandles().Num();
+		bool bHasGPU = false, bHasCPU = false;
+		TSet<FString> RendererClasses;
+		for (const FNiagaraEmitterHandle& Handle : Sys->GetEmitterHandles())
+		{
+			const FVersionedNiagaraEmitterData* ED = Handle.GetEmitterData();
+			if (!ED) continue;
+			if (ED->SimTarget == ENiagaraSimTarget::GPUComputeSim) bHasGPU = true; else bHasCPU = true;
+			for (UNiagaraRendererProperties* Rend : ED->GetRenderers())
+			{
+				if (Rend) RendererClasses.Add(Rend->GetClass()->GetName());
+			}
+		}
+
+		bool bAllMatch = true;
+		for (const FCond& C : Conds)
+		{
+			bool bThis = false;
+			if (C.Key == TEXT("emitters"))
+			{
+				const int32 N = FCString::Atoi(*C.Value);
+				if (C.Op == TEXT("=")) bThis = (EmitterCount == N);
+				else if (C.Op == TEXT(">")) bThis = (EmitterCount > N);
+				else if (C.Op == TEXT("<")) bThis = (EmitterCount < N);
+				else if (C.Op == TEXT(">=")) bThis = (EmitterCount >= N);
+				else if (C.Op == TEXT("<=")) bThis = (EmitterCount <= N);
+			}
+			else if (C.Key == TEXT("sim_target"))
+			{
+				const FString V = C.Value.ToUpper();
+				if (V.StartsWith(TEXT("GPU"))) bThis = bHasGPU;
+				else if (V.StartsWith(TEXT("CPU"))) bThis = bHasCPU;
+			}
+			else if (C.Key == TEXT("has_renderer"))
+			{
+				for (const FString& RC : RendererClasses)
+				{
+					if (RC.Contains(C.Value, ESearchCase::IgnoreCase)) { bThis = true; break; }
+				}
+			}
+			if (!bThis) { bAllMatch = false; break; }
+		}
+
+		if (bAllMatch)
+		{
+			TSharedRef<FJsonObject> Entry = MakeShared<FJsonObject>();
+			Entry->SetStringField(TEXT("path"), PackagePath);
+			Entry->SetNumberField(TEXT("emitter_count"), EmitterCount);
+			TArray<TSharedPtr<FJsonValue>> SimTargets;
+			if (bHasGPU) SimTargets.Add(MakeShared<FJsonValueString>(TEXT("GPU")));
+			if (bHasCPU) SimTargets.Add(MakeShared<FJsonValueString>(TEXT("CPU")));
+			Entry->SetArrayField(TEXT("sim_targets"), SimTargets);
+			Matches.Add(MakeShared<FJsonValueObject>(Entry));
+		}
+		if (Matches.Num() >= Limit) break;
+	}
+
+	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
+	R->SetStringField(TEXT("query"), QueryString);
+	R->SetNumberField(TEXT("count"), Matches.Num());
+	R->SetArrayField(TEXT("matches"), Matches);
+	return NA_SuccessObj(R);
+}
+
+// ----------------------------------------------------------------------------
+// find_similar_systems — rank systems by structural similarity to a reference system.
+//   Similarity metric (0..1): weighted blend of three structural signals
+//     0.34 * emitter-count proximity (1 - |dA-dB| / max(dA,dB,1))
+//     0.33 * Jaccard(renderer-class sets)
+//     0.33 * Jaccard(module-script-path sets)
+//   The reference scores exactly 1.0 against itself (identical on all three signals).
+// ----------------------------------------------------------------------------
+FMonolithActionResult FMonolithNiagaraActions::HandleFindSimilarSystems(const TSharedPtr<FJsonObject>& Params)
+{
+	const FString RefPath = NA_GetAssetPath(Params);
+	if (RefPath.IsEmpty()) return FMonolithActionResult::Error(TEXT("Missing required field: asset_path"));
+	const double Threshold = Params->HasField(TEXT("threshold")) ? Params->GetNumberField(TEXT("threshold")) : 0.5;
+	const int32 Limit = ReadLimit(Params, 10);
+
+	UNiagaraSystem* RefSys = LoadSystem(RefPath);
+	if (!RefSys) return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to load reference system '%s'"), *RefPath));
+
+	const int32 RefEmitters = RefSys->GetEmitterHandles().Num();
+	TSet<FString> RefRenderers; CollectSystemRendererClasses(RefSys, RefRenderers);
+	TSet<FString> RefModules; CollectSystemModulePaths(RefSys, RefModules);
+	const FString RefPackagePath = RefSys->GetPathName();
+
+	FARFilter Filter;
+	IAssetRegistry& AR = GetNiagaraSystemFilter(TEXT(""), Filter);
+	TArray<FAssetData> Assets;
+	AR.GetAssets(Filter, Assets);
+
+	struct FScored { FString Path; double Score; };
+	TArray<FScored> Scored;
+	for (const FAssetData& Asset : Assets)
+	{
+		const FString PackagePath = Asset.GetSoftObjectPath().ToString();
+		UNiagaraSystem* Sys = LoadObject<UNiagaraSystem>(nullptr, *PackagePath);
+		if (!Sys) continue;
+		const bool bIsSelf = (Sys == RefSys) || (Sys->GetPathName() == RefPackagePath);
+
+		const int32 Emitters = Sys->GetEmitterHandles().Num();
+		TSet<FString> Renderers; CollectSystemRendererClasses(Sys, Renderers);
+		TSet<FString> Modules; CollectSystemModulePaths(Sys, Modules);
+
+		const int32 MaxE = FMath::Max3(RefEmitters, Emitters, 1);
+		const double EmitterProx = 1.0 - (static_cast<double>(FMath::Abs(RefEmitters - Emitters)) / static_cast<double>(MaxE));
+		const double RendJac = JaccardSimilarity(RefRenderers, Renderers);
+		const double ModJac = JaccardSimilarity(RefModules, Modules);
+		const double Score = 0.34 * EmitterProx + 0.33 * RendJac + 0.33 * ModJac;
+
+		if (bIsSelf || Score >= Threshold)
+		{
+			Scored.Add({ PackagePath, bIsSelf ? 1.0 : Score });
+		}
+	}
+
+	Scored.Sort([](const FScored& A, const FScored& B) { return A.Score > B.Score; });
+
+	TArray<TSharedPtr<FJsonValue>> Matches;
+	for (const FScored& S : Scored)
+	{
+		if (Matches.Num() >= Limit) break;
+		TSharedRef<FJsonObject> Entry = MakeShared<FJsonObject>();
+		Entry->SetStringField(TEXT("path"), S.Path);
+		Entry->SetNumberField(TEXT("similarity"), S.Score);
+		Matches.Add(MakeShared<FJsonValueObject>(Entry));
+	}
+
+	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
+	R->SetStringField(TEXT("asset_path"), RefPath);
+	R->SetNumberField(TEXT("emitter_count"), RefEmitters);
+	R->SetNumberField(TEXT("module_count"), RefModules.Num());
+	R->SetNumberField(TEXT("count"), Matches.Num());
+	R->SetArrayField(TEXT("matches"), Matches);
+	return NA_SuccessObj(R);
+}
+
+// ----------------------------------------------------------------------------
+// search_by_material — systems whose emitter renderers reference a given material
+// ----------------------------------------------------------------------------
+FMonolithActionResult FMonolithNiagaraActions::HandleSearchByMaterial(const TSharedPtr<FJsonObject>& Params)
+{
+	FString MaterialPath = Params->HasField(TEXT("material_path")) ? Params->GetStringField(TEXT("material_path")) : TEXT("");
+	if (MaterialPath.IsEmpty()) return FMonolithActionResult::Error(TEXT("Missing required field: material_path"));
+	const FString Folder = ReadFolderFilter(Params);
+	const int32 Limit = ReadLimit(Params, 50);
+
+	// Normalize: compare on package-path prefix so /Game/M_Foo and /Game/M_Foo.M_Foo both match.
+	FString TargetObjPath = MaterialPath;
+	int32 DotIdx;
+	if (TargetObjPath.FindChar('.', DotIdx))
+	{
+		TargetObjPath = TargetObjPath.Left(DotIdx);
+	}
+
+	FARFilter Filter;
+	IAssetRegistry& AR = GetNiagaraSystemFilter(Folder, Filter);
+	TArray<FAssetData> Assets;
+	AR.GetAssets(Filter, Assets);
+
+	TArray<TSharedPtr<FJsonValue>> Results;
+	for (const FAssetData& Asset : Assets)
+	{
+		const FString PackagePath = Asset.GetSoftObjectPath().ToString();
+		UNiagaraSystem* Sys = LoadObject<UNiagaraSystem>(nullptr, *PackagePath);
+		if (!Sys) continue;
+
+		bool bMatched = false;
+		FString MatchedEmitter;
+		for (const FNiagaraEmitterHandle& Handle : Sys->GetEmitterHandles())
+		{
+			const FVersionedNiagaraEmitterData* ED = Handle.GetEmitterData();
+			if (!ED) continue;
+			for (UNiagaraRendererProperties* Rend : ED->GetRenderers())
+			{
+				UMaterialInterface* Mat = GetRendererMaterialAssetTime(Rend);
+				if (!Mat) continue;
+				FString MatPath = Mat->GetPathName();
+				int32 MDot;
+				if (MatPath.FindChar('.', MDot)) MatPath = MatPath.Left(MDot);
+				if (MatPath == TargetObjPath)
+				{
+					bMatched = true;
+					MatchedEmitter = Handle.GetName().ToString();
+					break;
+				}
+			}
+			if (bMatched) break;
+		}
+
+		if (bMatched)
+		{
+			TSharedRef<FJsonObject> Entry = MakeShared<FJsonObject>();
+			Entry->SetStringField(TEXT("path"), PackagePath);
+			Entry->SetStringField(TEXT("emitter"), MatchedEmitter);
+			Results.Add(MakeShared<FJsonValueObject>(Entry));
+		}
+		if (Results.Num() >= Limit) break;
+	}
+
+	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
+	R->SetStringField(TEXT("material_path"), MaterialPath);
+	R->SetNumberField(TEXT("count"), Results.Num());
+	R->SetArrayField(TEXT("systems"), Results);
+	return NA_SuccessObj(R);
+}
+
+// ----------------------------------------------------------------------------
+// find_niagara_references — assets referencing a given Niagara asset (AR referencer graph)
+// ----------------------------------------------------------------------------
+FMonolithActionResult FMonolithNiagaraActions::HandleFindNiagaraReferences(const TSharedPtr<FJsonObject>& Params)
+{
+	const FString AssetPath = NA_GetAssetPath(Params);
+	if (AssetPath.IsEmpty()) return FMonolithActionResult::Error(TEXT("Missing required field: asset_path"));
+	const int32 Limit = ReadLimit(Params, 100);
+
+	// Convert object path (/Game/VFX/NS_Foo or /Game/VFX/NS_Foo.NS_Foo) to long package name (/Game/VFX/NS_Foo).
+	FString PackageName = AssetPath;
+	int32 DotIdx;
+	if (PackageName.FindChar('.', DotIdx))
+	{
+		PackageName = PackageName.Left(DotIdx);
+	}
+
+	IAssetRegistry& AR = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry")).Get();
+
+	TArray<FName> Referencers;
+	// IAssetRegistry::GetReferencers(FName PackageName, TArray<FName>&, Category=Package) — verified IAssetRegistry.h:592
+	AR.GetReferencers(FName(*PackageName), Referencers);
+
+	TArray<TSharedPtr<FJsonValue>> Results;
+	for (const FName& Ref : Referencers)
+	{
+		if (Results.Num() >= Limit) break;
+		Results.Add(MakeShared<FJsonValueString>(Ref.ToString()));
+	}
+
+	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
+	R->SetStringField(TEXT("asset_path"), AssetPath);
+	R->SetStringField(TEXT("package_name"), PackageName);
+	R->SetNumberField(TEXT("count"), Results.Num());
+	R->SetNumberField(TEXT("total_referencers"), Referencers.Num());
+	R->SetArrayField(TEXT("referencers"), Results);
+	return NA_SuccessObj(R);
+}
+
+// ----------------------------------------------------------------------------
+// list_system_data_interfaces — DIs actually USED BY a given system (per-system traversal).
+//   Distinct from get_di_properties (CDO-class reflection only).
+// ----------------------------------------------------------------------------
+FMonolithActionResult FMonolithNiagaraActions::HandleListSystemDataInterfaces(const TSharedPtr<FJsonObject>& Params)
+{
+	const FString AssetPath = NA_GetAssetPath(Params);
+	if (AssetPath.IsEmpty()) return FMonolithActionResult::Error(TEXT("Missing required field: asset_path"));
+
+	UNiagaraSystem* Sys = LoadSystem(AssetPath);
+	if (!Sys) return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to load system '%s'"), *AssetPath));
+
+	TArray<TSharedPtr<FJsonValue>> DIs;
+	TSet<FString> Seen; // dedupe by variable+class so repeated DI bindings collapse
+	// Asset-time overload (NiagaraDataInterfaceUtilities.h:43). Return true to continue.
+	FNiagaraDataInterfaceUtilities::ForEachDataInterface(Sys,
+		[&DIs, &Seen](const FNiagaraDataInterfaceUtilities::FDataInterfaceUsageContext& Ctx) -> bool
+		{
+			if (Ctx.DataInterface)
+			{
+				const FString ClassName = Ctx.DataInterface->GetClass()->GetName();
+				const FString VarName = Ctx.Variable.GetName().ToString();
+				const FString Key = VarName + TEXT("|") + ClassName;
+				if (!Seen.Contains(Key))
+				{
+					Seen.Add(Key);
+					TSharedRef<FJsonObject> Entry = MakeShared<FJsonObject>();
+					Entry->SetStringField(TEXT("variable"), VarName);
+					Entry->SetStringField(TEXT("class"), ClassName);
+					if (Ctx.OwnerObject)
+					{
+						Entry->SetStringField(TEXT("owner"), Ctx.OwnerObject->GetName());
+					}
+					DIs.Add(MakeShared<FJsonValueObject>(Entry));
+				}
+			}
+			return true; // continue iterating
+		});
+
+	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
+	R->SetStringField(TEXT("asset_path"), AssetPath);
+	R->SetNumberField(TEXT("count"), DIs.Num());
+	R->SetArrayField(TEXT("data_interfaces"), DIs);
+	return NA_SuccessObj(R);
 }
